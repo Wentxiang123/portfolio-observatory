@@ -1,15 +1,87 @@
-"""Security regressions use disposable SQLite + PostgreSQL schemas, never real credentials."""
+"""Historical v0.4 auth regressions use an isolated FastAPI app + disposable SQLite/PG schemas."""
 import hashlib
-import json
+import os
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 import pyotp
 import pytest
+from fastapi import Depends, FastAPI, Response
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from app import auth, auth_store as store
-from app.main import app
-from app.db import Session, Setting
-from test_api import client, login, register, upload
+from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
+from app import auth, auth_store as store, main as main_module, market
+from app.db import engine, Base, Session, Setting, Account, request_owner
+from test_api import isolated_uploads, upload
 from test_domain import deposit, row
+
+def build_v04_auth_app():
+    legacy_app = FastAPI(title='持仓观测站 v0.4 历史认证测试')
+    legacy_app.add_middleware(TrustedHostMiddleware, allowed_hosts=os.environ.get('ALLOWED_HOSTS', '127.0.0.1,localhost,testserver').split(','))
+    legacy_app.include_router(auth.router)
+    legacy_app.include_router(main_module.workspace_router, dependencies=[Depends(auth.require_user)])
+    legacy_app.include_router(market.router, dependencies=[Depends(auth.require_user)])
+
+    @legacy_app.middleware('http')
+    async def v04_local_only(request, call_next):
+        if not auth.local_request(request):
+            return Response('Localhost access only', status_code=403)
+        origin = request.headers.get('origin')
+        if request.method not in {'GET', 'HEAD', 'OPTIONS'} and origin and origin not in set(os.environ.get('ALLOWED_ORIGINS', 'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8000,http://localhost:8000').split(',')):
+            return Response('Origin rejected', status_code=403)
+        owner = await run_in_threadpool(auth.identity, request)
+        context = request_owner.set(owner or '__anonymous__')
+        try:
+            return await call_next(request)
+        finally:
+            request_owner.reset(context)
+
+    @legacy_app.exception_handler(ValueError)
+    async def v04_validation_error(request, exc):
+        return JSONResponse({'detail': str(exc)}, status_code=422)
+
+    return legacy_app
+
+v04_app = build_v04_auth_app()
+
+@pytest.fixture
+def client(tmp_path, monkeypatch, isolated_uploads):
+    monkeypatch.setattr(store, 'AUTH_DIR', tmp_path / 'auth')
+    store.initialize()
+    with store.connection() as db:
+        db.execute("INSERT INTO metadata VALUES ('v03_imported','yes')")
+    schema = 'test_' + uuid.uuid4().hex
+    with engine.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    isolated = engine.execution_options(schema_translate_map={None: schema})
+    Base.metadata.create_all(isolated)
+    Session.configure(bind=isolated)
+    with Session.begin() as s:
+        s.add_all([
+            Setting(key='ledger_version', value={'n': 0}),
+            Setting(key='auth', value={}),
+            Account(id='test', name='test', platform='Other', currency='USD'),
+        ])
+    try:
+        with TestClient(v04_app, client=('127.0.0.1', 50000)) as c:
+            yield c
+    finally:
+        Session.configure(bind=engine)
+        Base.metadata.drop_all(isolated)
+        with engine.begin() as c:
+            c.execute(text(f'DROP SCHEMA {schema}'))
+
+def register(c, username='owner', password='Local-Test-Only-9384', **extra):
+    r = c.post('/api/auth/enroll/start', json={'username': username, 'password': password, **extra})
+    assert r.status_code == 200, r.status_code
+    secret = r.json()['manual_key']
+    r = c.post('/api/auth/enroll/confirm', json={'code': pyotp.TOTP(secret).at(auth.clock())})
+    assert r.status_code == 200, r.status_code
+    return secret, r.json()['recovery_codes']
+
+def login(c):
+    return register(c)
 
 PASSWORD='Local-Test-Only-9384'
 NEW_PASSWORD='Replacement-Test-Only-2934'
@@ -69,7 +141,7 @@ def test_two_steps_replay_and_parallel_consumption(client,tick):
     tick()
     challenge=c.cookies.get(auth.CHALLENGE)
     def attempt():
-        with TestClient(app,client=('127.0.0.1',50100)) as other:
+        with TestClient(v04_app,client=('127.0.0.1',50100)) as other:
             other.cookies.set(auth.CHALLENGE,challenge)
             return verify(other,secret).status_code
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:attempt(),range(2)))
@@ -163,7 +235,7 @@ def test_nonlocal_forwarded_origin_and_obsolete_routes(client):
     c=client;login(c)
     assert c.get('/api/accounts',headers={'X-Forwarded-For':'127.0.0.1'}).status_code==403
     assert c.post('/api/logout',headers={'Origin':'https://evil.invalid'}).status_code==403
-    with TestClient(app,client=('192.168.1.10',50000)) as remote:
+    with TestClient(v04_app,client=('192.168.1.10',50000)) as remote:
         assert remote.get('/api/auth').status_code==403
     for path in ['setup','code','register','reset','bind']:
         assert c.post('/api/auth/'+path,json={}).status_code==404
@@ -177,6 +249,9 @@ def test_users_cannot_read_or_change_another_portfolio(client):
     assert c.get('/api/dashboard/all').json()['event_count']==0
     assert c.get('/api/dashboard/all').json()['ledger_version']==0
     for path in ['/api/accounts','/api/batches','/api/audit']:assert c.get(path).json()==[]
+    other_reports=c.get('/api/research/reports').json()
+    assert other_reports['items']==[] and other_reports['total']==0 and other_reports['legacy_excerpts']==[]
+    assert c.get('/api/news/overview').json()['currencies']==[]
     for path in ['/api/dashboard/test',f'/api/batches/{bid}/source',f'/api/reports/{rid}/download','/api/research/sol-history']:assert c.get(path).status_code==404
     assert c.post(f'/api/batches/{bid}/retract',json={'version':2}).status_code==404
     assert c.put(f'/api/batches/{bid}',json={'version':1,'rows':[]}).status_code==404

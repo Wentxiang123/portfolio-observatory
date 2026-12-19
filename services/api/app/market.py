@@ -9,16 +9,17 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import exchange_calendars as xcals
 from sqlalchemy import select
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from .auth import require_user, throttle
-from .db import Account, Event, Quote, Instrument, Setting, Session, request_owner, now, uid
+from .local_mode import throttle
+from .db import Account, Event, Quote, Instrument, Setting, Session, request_owner, ledger_key, now, uid
 from .domain import compute, FIELDS, number
 
-router = APIRouter(dependencies=[Depends(require_user)])
+router = APIRouter()
 MARKETS = {'US':('XNYS','America/New_York','USD'), 'HK':('XHKG','Asia/Hong_Kong','HKD'),
            'CN_SH':('XSHG','Asia/Shanghai','CNY'), 'CN_SZ':('XSHG','Asia/Shanghai','CNY'),
-           'JP':('XTKS','Asia/Tokyo','JPY'), 'GB':('XLON','Europe/London','GBP')}
+           'JP':('XTKS','Asia/Tokyo','JPY'), 'GB':('XLON','Europe/London','GBP'),
+           'MY':('XKLS','Asia/Kuala_Lumpur','MYR')}
 
 @lru_cache(maxsize=8)
 def calendar(market): return xcals.get_calendar(MARKETS[market][0])
@@ -107,7 +108,7 @@ def position_rows(s, a):
 def discover():
     """Map confirmed user scope: OKX spot, moomoo US, Alipay daily NAV."""
     with Session.begin() as s:
-        s.scalar(select(Setting).where(Setting.key=='ledger_version').with_for_update())
+        s.scalar(select(Setting).where(Setting.key==ledger_key()).with_for_update())
         existing={(i.account_id,i.symbol) for i in s.scalars(select(Instrument))}
         for a in s.scalars(select(Account)):
             for p in position_rows(s,a):
@@ -177,7 +178,7 @@ def run_quote_once():
 
 class Mapping(BaseModel):
     asset_type: str = Field(pattern='^(crypto|stock|etf|fund)$')
-    market: str = Field(pattern='^(CRYPTO|FUND_CN|US|HK|CN_SH|CN_SZ|JP|GB)$')
+    market: str = Field(pattern='^(CRYPTO|FUND_CN|US|HK|CN_SH|CN_SZ|JP|GB|MY)$')
     provider_symbol: str = Field(pattern=r'^[A-Z0-9.^=-]{1,60}$')
     enabled: bool
 
@@ -222,7 +223,7 @@ def update_mapping(iid: str, body: Mapping):
 
 @router.post('/api/quotes/refresh')
 def refresh():
-    throttle('quote-refresh:'+request_owner.get(),1,30)
+    throttle('quote-refresh:'+(request_owner.get() or 'legacy'),1,30)
     discover()
     with Session.begin() as s:
         items=list(s.scalars(select(Instrument).where(Instrument.enabled==1)))

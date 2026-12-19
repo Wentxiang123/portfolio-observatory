@@ -38,3 +38,22 @@ tmp/
 *.pfx
 *.db
 *.db-*
+
+# Keep personal workspace and financial documents local
+/data/
+/output/
+/var/
+/tmp/
+/scripts/analyze_okx_*.py
+/*.md
+!/README.md
+!/VERSIONING.md
+!/CHANGELOG.md
+*.pdf
+*.csv
+*.xlsx
+*.xls
+*.7z
+*.rar
+*.sql.gz
+*.env.local

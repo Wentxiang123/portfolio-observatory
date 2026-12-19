@@ -1,43 +1,69 @@
 import hashlib, secrets, json, csv, io
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D, localcontext
+from urllib.parse import urlsplit
 from urllib.request import urlopen, Request as URLRequest
-from fastapi import FastAPI, Request, Response, HTTPException, UploadFile, File, Form, Depends
+from fastapi import FastAPI, APIRouter, Request, Response, HTTPException, UploadFile, File, Form, Depends, Query
 from fastapi.responses import FileResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from .db import Session, Setting, Account, Batch, Event, Quote, Job, Audit, SavedReport, now, uid
-from .config import PRIVATE, ROOT
+from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
+from .db import Session, Setting, Account, Batch, Event, Quote, Job, Audit, SavedReport, Instrument, request_owner, ledger_key, now, uid
+from .config import DATABASE_URL, PRIVATE, ROOT
 from .domain import FIELDS, validate, compute, number
-from .auth import router as auth_router, require_user, identity, local_request
-from .db import request_owner, ledger_key
-from .db import Instrument
+from .local_mode import allowed_hosts, local_request, origin_allowed, require_local_owner, throttle
 from .market import router as market_router, quote_status
-from starlette.concurrency import run_in_threadpool
-import os
-from contextlib import asynccontextmanager
+from .market_data import router as market_chart_router
+from .position_events import router as position_events_router
+from .trade_import import router as trade_import_router
+from .fx import router as fx_router, get_fx_rates
+from .pnl_calendar import router as calendar_router
+from .portfolio_live import router as portfolio_live_router
+from .calendar_scheduler import calendar_lifespan
+from .manual_holdings import (
+    CashBalanceInput, save_cash_balance,
+    AssetCode, LedgerExclusionInput, LinkInput, ManualBatch, ManualDeleteInput, ManualPreview,
+    ManualQuoteVerifyInput, ManualReferenceQuoteInput,
+    build_holding_view, delete_manual_holding, holding_history, parse_unassigned_currency,
+    resolve_link_account, save_batch, save_link, save_manual_reference_quote, set_ledger_exclusion,
+    validate_items, verify_manual_quotes,
+)
+from .portfolio_insights import build_portfolio_insights
+from .news_desk import (
+    build_news_overview,
+    list_research_reports,
+    load_legacy_sol_excerpt,
+    require_active_owner,
+)
+from .instrument_resolver import (
+    ResolveRequest,
+    load_owner_profiles_for_resolve,
+    resolve_instruments_with_profiles,
+)
+from .research_profiles import (
+    ProfileBatchUpsertRequest,
+    ProfilePatchInput,
+    ProfilePreferencesInput,
+    ProfileRebindRequest,
+    get_profile_detail,
+    list_profiles_snapshot,
+    patch_profile,
+    rebind_profile,
+    update_profile_preferences,
+    upsert_profiles_batch,
+)
 from sqlalchemy.dialects.postgresql import insert
 
-@asynccontextmanager
-async def lifespan(app):
-    from .auth_migration import migrate
-    await run_in_threadpool(migrate)
-    yield
-
-app=FastAPI(title='持仓观测站',version='0.4.0',lifespan=lifespan)
-app.add_middleware(TrustedHostMiddleware,allowed_hosts=os.environ.get('ALLOWED_HOSTS','127.0.0.1,localhost,testserver').split(','))
-app.include_router(auth_router)
-app.include_router(market_router)
+app=FastAPI(title='持仓观测站',version='0.4.0',lifespan=calendar_lifespan)
+app.add_middleware(TrustedHostMiddleware,allowed_hosts=allowed_hosts())
+workspace_router=APIRouter()
 
 @app.middleware('http')
-async def local_only(request, call_next):
+async def local_only(request: Request, call_next):
     if not local_request(request):return Response('Localhost access only',status_code=403)
-    origin=request.headers.get('origin')
-    if request.method not in {'GET','HEAD','OPTIONS'} and origin and origin not in set(os.environ.get('ALLOWED_ORIGINS','http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8000,http://localhost:8000').split(',')):
-        return Response('Origin rejected',status_code=403)
-    owner=await run_in_threadpool(identity,request)
-    context=request_owner.set(owner or '__anonymous__')
+    if not origin_allowed(request):return Response('Origin rejected',status_code=403)
+    context=request_owner.set('__no_owner__')
     try: result=await call_next(request)
     finally: request_owner.reset(context)
     result.headers['X-Content-Type-Options']='nosniff';result.headers['Cache-Control']='no-store'
@@ -49,12 +75,24 @@ async def validation_error(request, exc):
     from fastapi.responses import JSONResponse
     return JSONResponse({'detail':str(exc)},status_code=422)
 
+def _db_unavailable_detail() -> str:
+    port = urlsplit(DATABASE_URL).port
+    port_hint = f'（端口 {port}）' if port else ''
+    return (
+        f'本地数据库{port_hint}未启动或暂时无法连接，请先运行「平台：初始化数据库」'
+        '（scripts/setup.ps1）启动本地 PostgreSQL 后刷新页面。'
+    )
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(SATimeoutError)
+async def database_unavailable_error(request, exc):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({'detail': _db_unavailable_detail()}, status_code=503)
+
 @app.get('/api/health')
 def health():
     with Session() as s:s.execute(select(Setting.key).limit(1))
-    return {'status':'ok','version':'0.4.0','database':'postgresql','authentication':'local SQLite'}
-
-protected=[Depends(require_user)]
+    return {'status':'ok','version':'0.4.0','database':'postgresql','mode':'local-single-user','authentication':'none'}
 def ledger(s,lock=False):
     key=ledger_key()
     s.execute(insert(Setting).values(key=key,value={'n':0}).on_conflict_do_nothing(index_elements=['key']))
@@ -79,7 +117,7 @@ def snapshot(s,aid):
     instruments={i.symbol:i for i in s.scalars(select(Instrument).where(Instrument.account_id==aid))}
     for q in s.scalars(select(Quote).where(Quote.currency==a.currency).order_by(Quote.as_of.desc(),Quote.extra['retrieved_at'].as_string().desc().nulls_last())):
         instrument=instruments.get(q.symbol)
-        if q.extra.get('retired_mapping'):continue
+        if q.extra.get('retired_mapping') or q.extra.get('manual_reference_only'):continue
         if not q.instrument_id and instrument and instrument.mapping_revision:continue
         if q.instrument_id and (not instrument or q.instrument_id!=instrument.id):continue
         if q.symbol in quotes:continue
@@ -161,25 +199,108 @@ def portfolio_snapshot(s):
                 result['warnings'].append(f"{d['account']['platform']} / {d['currency']} 来源的单一资产占比 {D(d['concentration'])*100:.2f}%，存在集中持仓风险；不是全账户占比。")
         return result
 
-@app.get('/api/accounts',dependencies=protected)
+def account_response(account):
+    return {
+        'id': account.id, 'name': account.name, 'platform': account.platform,
+        'currency': account.currency, 'confirmed_at': account.confirmed_at,
+    }
+
+
+@workspace_router.get('/api/accounts')
 def accounts():
-    with Session() as s:return [{'id':a.id,'name':a.name,'platform':a.platform,'currency':a.currency,'confirmed_at':a.confirmed_at} for a in s.scalars(select(Account).order_by(Account.name))]
+    with Session() as s:
+        return [account_response(a) for a in s.scalars(select(Account).order_by(Account.name))]
 
 class NewAccount(BaseModel):
     name:str=Field(min_length=1,max_length=100)
     platform:str=Field(pattern='^(OKX|moomoo|Alipay|Other)$')
     currency:str=Field(pattern='^[A-Z]{2,10}$')
 
-@app.post('/api/accounts',dependencies=protected)
+@workspace_router.post('/api/accounts')
 def add_account(body:NewAccount):
     with Session.begin() as s:
-        a=Account(**body.model_dump());s.add(a);s.flush();return {'id':a.id}
+        a = Account(**body.model_dump())
+        s.add(a)
+        s.flush()
+        return account_response(a)
 
-@app.get('/api/dashboard/{aid}',dependencies=protected)
+@workspace_router.put('/api/portfolio/cash')
+def portfolio_cash(body: CashBalanceInput):
+    with Session.begin() as s:
+        return save_cash_balance(s, body)
+
+
+@workspace_router.get('/api/dashboard/{aid}')
 def dashboard(aid:str):
-    with Session() as s:return snapshot(s,aid)
+    with Session() as s:
+        data = snapshot(s, aid)
+        if aid == 'all':
+            holding_view = build_holding_view(s, data)
+            data['holding_view'] = holding_view
+            data['portfolio_insights'] = build_portfolio_insights(holding_view)
+            data['fx_rates'] = get_fx_rates(s)
+        return data
 
-@app.get('/api/batches',dependencies=protected)
+
+@workspace_router.post('/api/manual-holdings/preview')
+def preview_manual_holdings(body: ManualPreview):
+    with Session() as s:
+        validate_items(s, body.items, all_rows)
+        return {'saved': len(body.items)}
+
+
+@workspace_router.post('/api/manual-holdings/batch')
+def save_manual_holdings(body: ManualBatch):
+    with Session.begin() as s:
+        # Serialize current-version checks with other manual saves and ledger commits.
+        ledger(s, True)
+        return save_batch(s, body, all_rows)
+
+
+@workspace_router.post('/api/manual-holdings/delete')
+def remove_manual_holding(body: ManualDeleteInput):
+    with Session.begin() as s:
+        ledger(s, True)
+        return delete_manual_holding(s, body, all_rows)
+
+
+@workspace_router.post('/api/ledger-holdings/exclude')
+def exclude_ledger_holding(body: LedgerExclusionInput):
+    with Session.begin() as s:
+        ledger(s, True)
+        return set_ledger_exclusion(s, body, all_rows)
+
+
+@workspace_router.post('/api/manual-holdings/quotes/verify')
+def verify_manual_holding_quotes(body: ManualQuoteVerifyInput | None = None):
+    throttle('manual-quote-verify:' + (request_owner.get() or 'legacy'), 10, 60)
+    return verify_manual_quotes(Session, body.keys if body else None)
+
+
+@workspace_router.post('/api/manual-holdings/reference-quotes')
+def add_manual_reference_quote(body: ManualReferenceQuoteInput):
+    with Session.begin() as s:
+        ledger(s, True)
+        return save_manual_reference_quote(s, body)
+
+
+@workspace_router.get('/api/manual-holdings/{account_id}/{symbol:path}/history')
+def get_manual_holding_history(account_id: str, symbol: AssetCode):
+    with Session() as s:
+        unassigned_currency = parse_unassigned_currency(account_id)
+        if unassigned_currency is not None:
+            return holding_history(s, None, symbol, account_id=account_id, currency=unassigned_currency)
+        return holding_history(s, account(s, account_id), symbol)
+
+
+@workspace_router.put('/api/holding-links')
+def update_holding_link(body: LinkInput):
+    with Session.begin() as s:
+        target_account_id = resolve_link_account(s, body)
+        ledger(s, True)
+        return save_link(s, body, resolved_account_id=target_account_id)
+
+@workspace_router.get('/api/batches')
 def batches(aid:str='all'):
     with Session() as s:
         query=select(Batch)
@@ -190,7 +311,7 @@ def batches(aid:str='all'):
             result.append({**batch_dict(b),'platform':a.platform,'currency':a.currency,'source_name':a.name})
         return result
 
-@app.post('/api/import-source',dependencies=protected)
+@workspace_router.post('/api/import-source')
 async def upload_source(file:UploadFile=File(...),platform:str=Form(...),currency:str=Form(...)):
     # UI asks only which platform a statement came from, never asks to create accounts.
     import re
@@ -206,7 +327,7 @@ async def upload_source(file:UploadFile=File(...),platform:str=Form(...),currenc
         aid=a.id
     return await upload(aid,file)
 
-@app.post('/api/import/{aid}',dependencies=protected)
+@workspace_router.post('/api/import/{aid}')
 async def upload(aid:str,file:UploadFile=File(...)):
     from pathlib import Path
     suffix=Path(file.filename or '').suffix.lower()
@@ -230,7 +351,7 @@ def get_batch(s,bid,lock=False):
     if not b:raise HTTPException(404,'批次不存在。')
     return b
 
-@app.get('/api/batches/{bid}/source',dependencies=protected)
+@workspace_router.get('/api/batches/{bid}/source')
 def source(bid:str):
     with Session() as s:
         b=get_batch(s,bid);return FileResponse(PRIVATE/'uploads'/b.storage_key,filename=b.filename,content_disposition_type='inline')
@@ -239,7 +360,7 @@ class Review(BaseModel):
     version:int
     rows:list[dict]=Field(max_length=10000)
 
-@app.put('/api/batches/{bid}',dependencies=protected)
+@workspace_router.put('/api/batches/{bid}')
 def review(bid:str,body:Review):
     with Session.begin() as s:
         b=get_batch(s,bid,True)
@@ -280,7 +401,7 @@ def candidate(s,b):
                 raise ValueError(f'{symbol} 重建余额与原 PDF 期末余额不符，请补齐期初或遗漏流水后入账。')
     return new,{'new_count':len(new),'duplicate_count':duplicates,'cash':result['cash'],'positions':result['positions']}
 
-@app.post('/api/batches/{bid}/preview',dependencies=protected)
+@workspace_router.post('/api/batches/{bid}/preview')
 def preview(bid:str):
     with Session() as s:
         b=get_batch(s,bid)
@@ -289,7 +410,7 @@ def preview(bid:str):
 
 class Version(BaseModel):version:int
 
-@app.post('/api/batches/{bid}/commit',dependencies=protected)
+@workspace_router.post('/api/batches/{bid}/commit')
 def commit(bid:str,body:Version):
     with Session.begin() as s:
         ledger_state=ledger(s,True)
@@ -302,7 +423,7 @@ def commit(bid:str,body:Version):
         b.status='committed';b.version+=1;ledger_state.value={'n':ledger_state.value['n']+1}
         s.add(Audit(action='commit',target=bid,details=info));return {'ok':True,**info}
 
-@app.post('/api/batches/{bid}/retract',dependencies=protected)
+@workspace_router.post('/api/batches/{bid}/retract')
 def retract(bid:str,body:Version):
     with Session.begin() as s:
         ledger_state=ledger(s,True);b=get_batch(s,bid,True)
@@ -321,7 +442,7 @@ class Price(BaseModel):
     as_of:datetime
     source:str=Field(min_length=1,max_length=140)
 
-@app.post('/api/quotes',dependencies=protected)
+@workspace_router.post('/api/quotes')
 def add_quote(body:Price):
     p=number(body.price)
     if p<=0 or not body.as_of.tzinfo or body.as_of>now()+timedelta(minutes=5):raise ValueError('价格须大于0，时间须带时区且不能在未来。')
@@ -344,7 +465,7 @@ def add_quote(body:Price):
         s.add(Audit(action='quote',target=body.symbol,details={'source':body.source,'as_of':body.as_of.isoformat()}))
     return {'ok':True}
 
-@app.post('/api/quotes/okx/{aid}',dependencies=protected)
+@workspace_router.post('/api/quotes/okx/{aid}')
 def refresh_okx(aid:str):
     with Session() as s:
         if aid=='all':
@@ -371,7 +492,7 @@ def refresh_okx(aid:str):
     with Session.begin() as s:s.add_all(updated)
     return {'updated':len(updated)}
 
-@app.post('/api/accounts/{aid}/confirm',dependencies=protected)
+@workspace_router.post('/api/accounts/{aid}/confirm')
 def confirm_holdings(aid:str):
     with Session.begin() as s:
         targets=list(s.scalars(select(Account))) if aid=='all' else [account(s,aid)]
@@ -379,36 +500,127 @@ def confirm_holdings(aid:str):
         s.add(Audit(action='confirm_holdings',target=aid,details={'sources':[a.id for a in targets]}))
     return {'ok':True}
 
-@app.get('/api/template',dependencies=protected)
+@workspace_router.get('/api/template')
 def template(currency:str='USDT'):
     import re
     if not re.fullmatch('[A-Z]{2,10}',currency):raise ValueError('计价币格式不正确。')
-    symbol='SOL' if currency=='USDT' else 'AAPL' if currency=='USD' else 'FUND_CODE'
+    symbol='SOL' if currency=='USDT' else 'AAPL' if currency=='USD' else '1155' if currency=='MYR' else 'FUND_CODE'
     f=io.StringIO();w=csv.writer(f);w.writerow(FIELDS)
     w.writerow(['example-deposit','2026-10-14T09:00:00+08:00','DEPOSIT',currency,currency,'100','1','0',currency])
     w.writerow(['example-buy','2026-10-14T10:00:00+08:00','BUY',symbol,currency,'0.5','100','0',currency])
     return Response('\ufeff'+f.getvalue(),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=portfolio-template.csv'})
 
-def historical_research():
-    if request_owner.get() not in {None,'legacy'}:return None
-    path=ROOT/'output/reports/SOL持仓与交易分析_20261021.md'
-    if not path.exists():return None
-    content=path.read_text(encoding='utf-8')
-    section=content.split('### 3.3 ',1)
-    if len(section)!=2:return None
-    return {'as_of':'2026-10-21T01:49:51+08:00','sha256':hashlib.sha256(content.encode()).hexdigest(),'text':'### 3.3 '+section[1].split('## 4.',1)[0]}
+@workspace_router.get('/api/news/overview')
+def news_overview():
+    require_active_owner()
+    with Session() as s:
+        return build_news_overview(s, portfolio_snapshot(s))
 
-@app.get('/api/research/sol-history',dependencies=protected)
+
+def _live_assets_by_key(session) -> dict[str, dict]:
+    holding_view = build_holding_view(session, portfolio_snapshot(session))
+    return {a['key']: a for a in (holding_view.get('assets') or [])}
+
+
+@workspace_router.post('/api/instruments/resolve')
+def instruments_resolve(body: ResolveRequest):
+    owner = require_active_owner()
+    if body.allow_network:
+        throttle('instrument-resolve-net:' + owner, 20, 60)
+    with Session() as s:
+        owner_profiles = load_owner_profiles_for_resolve(s)
+    # Execute optional network calls strictly outside any DB session or write transaction.
+    return resolve_instruments_with_profiles(owner_profiles, body)
+
+
+@workspace_router.get('/api/instruments/profiles')
+def instruments_profiles_list(
+    keys: list[str] | None = Query(default=None),
+    include_history: bool = Query(default=False),
+):
+    require_active_owner()
+    parsed_keys: list[str] | None = None
+    if keys:
+        parsed_keys = []
+        for entry in keys:
+            for part in entry.split(','):
+                item = part.strip()
+                if item:
+                    parsed_keys.append(item)
+    with Session() as s:
+        return list_profiles_snapshot(
+            s,
+            _live_assets_by_key(s),
+            filter_keys=parsed_keys,
+            include_history=include_history,
+        )
+
+
+@workspace_router.get('/api/instruments/profiles/{profile_id}')
+def instruments_profile_get(profile_id: str):
+    require_active_owner()
+    with Session() as s:
+        return get_profile_detail(s, profile_id, _live_assets_by_key(s))
+
+
+@workspace_router.post('/api/instruments/profiles')
+def instruments_profiles_upsert(body: ProfileBatchUpsertRequest):
+    require_active_owner()
+    with Session.begin() as s:
+        ledger(s, True)
+        return upsert_profiles_batch(s, body, _live_assets_by_key(s))
+
+
+@workspace_router.patch('/api/instruments/profiles/{profile_id}')
+def instruments_profile_patch(profile_id: str, body: ProfilePatchInput):
+    require_active_owner()
+    with Session.begin() as s:
+        return patch_profile(s, profile_id, body, _live_assets_by_key(s))
+
+
+@workspace_router.post('/api/instruments/profiles/{profile_id}/rebind')
+def instruments_profile_rebind(profile_id: str, body: ProfileRebindRequest):
+    require_active_owner()
+    if body.confirm:
+        with Session.begin() as s:
+            ledger(s, True)
+            return rebind_profile(s, profile_id, body, _live_assets_by_key(s))
+    with Session() as s:
+        return rebind_profile(s, profile_id, body, _live_assets_by_key(s))
+
+
+@workspace_router.put('/api/news/profiles/{profile_id}/preferences')
+def news_profile_preferences_put(profile_id: str, body: ProfilePreferencesInput):
+    require_active_owner()
+    with Session.begin() as s:
+        return update_profile_preferences(s, profile_id, body, _live_assets_by_key(s))
+
+
+@workspace_router.get('/api/research/reports')
+def research_reports(
+    limit: int = Query(default=30, ge=1, le=100),
+    cursor: str | None = Query(default=None),
+):
+    require_active_owner()
+    with Session() as s:
+        return list_research_reports(s, limit=limit, cursor=cursor, root=ROOT)
+
+
+def historical_research():
+    return load_legacy_sol_excerpt(root=ROOT)
+
+
+@workspace_router.get('/api/research/sol-history')
 def research():
+    require_active_owner()
     data=historical_research()
     if not data:raise HTTPException(404,'本机暂无这份历史研究报告。')
     return Response('# 历史研究材料 · 非最新消息\n\n适用行情：'+data['as_of']+'\n\n'+data['text'],media_type='text/markdown; charset=utf-8',headers={'Content-Disposition':'attachment; filename=SOL-research-20261021.md'})
 
-@app.post('/api/reports/{aid}',dependencies=protected)
+@workspace_router.post('/api/reports/{aid}')
 def report(aid:str):
     with Session.begin() as s:
         d=snapshot(s,aid);a=d['attribution'];stamp=now().isoformat()
-        history=historical_research() if any(p['symbol']=='SOL' for p in d['positions']) else None
         lines=[f"# {d['account']['name']} 持仓报告",f'生成时间：{stamp}',f"账本版本：{d['ledger_version']}；计价币：{d['currency']}",
           f"已定价资产与现金：{d['known_value']}；估值完整：{d['complete_valuation']}",f"持仓成本：{d['cost']}；浮动盈亏：{d['unrealized']}；已实现盈亏：{d['realized']}",
           '## 盈利与亏损原因',f"持仓价格贡献：{a['market_appreciation']}；买入费用拖累：{a['trade_fee_drag']}",
@@ -420,18 +632,27 @@ def report(aid:str):
                 lines += [f"## {g['currency']}",f"已定价资产：{g['known_value']}；现金：{g['cash']}；估值完整：{g['complete_valuation']}",f"浮盈：{g['unrealized']}；已实现：{g['realized']}；持仓成本：{g['cost']}",
                   '### 盈利与亏损原因',f"价格贡献：{g['attribution']['market_appreciation']}；买入手续费拖累：{g['attribution']['trade_fee_drag']}",*g['attribution']['notes']]
             lines+=['## 数据范围与限制',*d['warnings']]
-        if history:
-            lines+=['## 历史市场背景附件（非当前行情归因）',f"以下材料来自本机既有报告，只对应 {history['as_of']} 的历史窗口；未在本次生成报告时重新核验新闻。来源文件 SHA-256：{history['sha256']}",history['text']]
         lines+=['## 冻结数据快照','```json',json.dumps(d,ensure_ascii=False,indent=2),'```']
         r=SavedReport(account_id=aid,ledger_version=d['ledger_version'],content='\n\n'.join(lines));s.add(r);s.flush();return {'id':r.id}
 
-@app.get('/api/reports/{rid}/download',dependencies=protected)
+@workspace_router.get('/api/reports/{rid}/download')
 def download_report(rid:str):
+    owner=require_active_owner()
     with Session() as s:
-        r=s.get(SavedReport,rid)
+        r=s.scalar(select(SavedReport).where(SavedReport.id==rid,SavedReport.owner_id==owner))
         if not r:raise HTTPException(404)
         return Response(r.content,media_type='text/markdown; charset=utf-8',headers={'Content-Disposition':f'attachment; filename=portfolio-{rid[:8]}.md'})
 
-@app.get('/api/audit',dependencies=protected)
+@workspace_router.get('/api/audit')
 def audit():
     with Session() as s:return [{'action':a.action,'target':a.target,'created_at':a.created_at.isoformat()} for a in s.scalars(select(Audit).order_by(Audit.created_at.desc()).limit(50))]
+
+local_access=[Depends(require_local_owner)]
+app.include_router(workspace_router,dependencies=local_access)
+app.include_router(market_router,dependencies=local_access)
+app.include_router(market_chart_router,dependencies=local_access)
+app.include_router(position_events_router,dependencies=local_access)
+app.include_router(trade_import_router,dependencies=local_access)
+app.include_router(fx_router,dependencies=local_access)
+app.include_router(calendar_router,dependencies=local_access)
+app.include_router(portfolio_live_router,dependencies=local_access)

@@ -1,0 +1,351 @@
+[
+  {
+    "raw_symbol": "AMZN",
+    "aliases": [
+      "AMZN"
+    ],
+    "display_name": "Amazon.com, Inc.",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "AMZN",
+    "provider_symbol": "AMZN",
+    "external_ids": {
+      "yahoo": "AMZN"
+    }
+  },
+  {
+    "raw_symbol": "QQQM",
+    "aliases": [
+      "QQQM"
+    ],
+    "display_name": "Invesco NASDAQ 100 ETF",
+    "asset_type": "etf",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "QQQM",
+    "provider_symbol": "QQQM",
+    "external_ids": {
+      "yahoo": "QQQM"
+    }
+  },
+  {
+    "raw_symbol": "AAPL",
+    "aliases": [
+      "AAPL"
+    ],
+    "display_name": "Apple Inc.",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "AAPL",
+    "provider_symbol": "AAPL",
+    "external_ids": {
+      "yahoo": "AAPL"
+    }
+  },
+  {
+    "raw_symbol": "MSFT",
+    "aliases": [
+      "MSFT"
+    ],
+    "display_name": "Microsoft Corporation",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "MSFT",
+    "provider_symbol": "MSFT",
+    "external_ids": {
+      "yahoo": "MSFT"
+    }
+  },
+  {
+    "raw_symbol": "NVDA",
+    "aliases": [
+      "NVDA"
+    ],
+    "display_name": "NVIDIA Corporation",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "NVDA",
+    "provider_symbol": "NVDA",
+    "external_ids": {
+      "yahoo": "NVDA"
+    }
+  },
+  {
+    "raw_symbol": "TSLA",
+    "aliases": [
+      "TSLA"
+    ],
+    "display_name": "Tesla, Inc.",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "TSLA",
+    "provider_symbol": "TSLA",
+    "external_ids": {
+      "yahoo": "TSLA"
+    }
+  },
+  {
+    "raw_symbol": "BRK-B",
+    "aliases": [
+      "BRK-B",
+      "BRK.B"
+    ],
+    "display_name": "Berkshire Hathaway Inc. Class B",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NYSE",
+    "currency": "USD",
+    "canonical_code": "BRK-B",
+    "provider_symbol": "BRK-B",
+    "external_ids": {
+      "yahoo": "BRK-B"
+    }
+  },
+  {
+    "raw_symbol": "VOO",
+    "aliases": [
+      "VOO"
+    ],
+    "display_name": "Vanguard S&P 500 ETF",
+    "asset_type": "etf",
+    "market": "US",
+    "exchange": "NYSE Arca",
+    "currency": "USD",
+    "canonical_code": "VOO",
+    "provider_symbol": "VOO",
+    "external_ids": {
+      "yahoo": "VOO"
+    }
+  },
+  {
+    "raw_symbol": "SPY",
+    "aliases": [
+      "SPY"
+    ],
+    "display_name": "SPDR S&P 500 ETF Trust",
+    "asset_type": "etf",
+    "market": "US",
+    "exchange": "NYSE Arca",
+    "currency": "USD",
+    "canonical_code": "SPY",
+    "provider_symbol": "SPY",
+    "external_ids": {
+      "yahoo": "SPY"
+    }
+  },
+  {
+    "raw_symbol": "QQQ",
+    "aliases": [
+      "QQQ"
+    ],
+    "display_name": "Invesco QQQ Trust",
+    "asset_type": "etf",
+    "market": "US",
+    "exchange": "NASDAQ",
+    "currency": "USD",
+    "canonical_code": "QQQ",
+    "provider_symbol": "QQQ",
+    "external_ids": {
+      "yahoo": "QQQ"
+    }
+  },
+  {
+    "raw_symbol": "000001",
+    "aliases": [
+      "000001",
+      "000001.SZ"
+    ],
+    "display_name": "平安银行",
+    "asset_type": "stock",
+    "market": "CN_SZ",
+    "exchange": "深交所 (SZSE)",
+    "currency": "CNY",
+    "canonical_code": "000001.SZ",
+    "provider_symbol": "000001.SZ",
+    "external_ids": {
+      "cninfo": "000001",
+      "yahoo": "000001.SZ"
+    }
+  },
+  {
+    "raw_symbol": "000001",
+    "aliases": [
+      "000001"
+    ],
+    "display_name": "华夏成长混合",
+    "asset_type": "fund",
+    "market": "FUND_CN",
+    "exchange": "境内场外公募基金",
+    "currency": "CNY",
+    "canonical_code": "000001",
+    "provider_symbol": "000001",
+    "external_ids": {
+      "fund_cn": "000001"
+    }
+  },
+  {
+    "raw_symbol": "600519",
+    "aliases": [
+      "600519",
+      "600519.SH",
+      "600519.SS"
+    ],
+    "display_name": "贵州茅台",
+    "asset_type": "stock",
+    "market": "CN_SH",
+    "exchange": "上交所 (SSE)",
+    "currency": "CNY",
+    "canonical_code": "600519.SS",
+    "provider_symbol": "600519.SS",
+    "external_ids": {
+      "cninfo": "600519",
+      "yahoo": "600519.SS"
+    }
+  },
+  {
+    "raw_symbol": "510300",
+    "aliases": [
+      "510300",
+      "510300.SH",
+      "510300.SS"
+    ],
+    "display_name": "华泰柏瑞沪深300ETF",
+    "asset_type": "etf",
+    "market": "CN_SH",
+    "exchange": "上交所 (SSE)",
+    "currency": "CNY",
+    "canonical_code": "510300.SS",
+    "provider_symbol": "510300.SS",
+    "external_ids": {
+      "cninfo": "510300",
+      "yahoo": "510300.SS"
+    }
+  },
+  {
+    "raw_symbol": "0700",
+    "aliases": [
+      "0700",
+      "00700",
+      "700",
+      "0700.HK",
+      "00700.HK"
+    ],
+    "display_name": "腾讯控股 (Tencent Holdings)",
+    "asset_type": "stock",
+    "market": "HK",
+    "exchange": "香港交易所 (HKEX)",
+    "currency": "HKD",
+    "canonical_code": "0700.HK",
+    "provider_symbol": "0700.HK",
+    "external_ids": {
+      "hkex_code": "00700",
+      "yahoo": "0700.HK"
+    }
+  },
+  {
+    "raw_symbol": "9988",
+    "aliases": [
+      "9988",
+      "09988",
+      "9988.HK"
+    ],
+    "display_name": "阿里巴巴-W (Alibaba Group)",
+    "asset_type": "stock",
+    "market": "HK",
+    "exchange": "香港交易所 (HKEX)",
+    "currency": "HKD",
+    "canonical_code": "9988.HK",
+    "provider_symbol": "9988.HK",
+    "external_ids": {
+      "hkex_code": "09988",
+      "yahoo": "9988.HK"
+    }
+  },
+  {
+    "raw_symbol": "BTC",
+    "aliases": [
+      "BTC",
+      "BTC-USDT",
+      "BTC/USDT",
+      "BTC-USD",
+      "BTC/USD"
+    ],
+    "display_name": "Bitcoin (BTC 现货)",
+    "asset_type": "crypto",
+    "market": "CRYPTO",
+    "exchange": "Crypto Spot",
+    "currency": "USDT",
+    "canonical_code": "BTC",
+    "provider_symbol": "BTC-USDT",
+    "external_ids": {
+      "spot_asset": "BTC"
+    }
+  },
+  {
+    "raw_symbol": "ETH",
+    "aliases": [
+      "ETH",
+      "ETH-USDT",
+      "ETH/USDT",
+      "ETH-USD",
+      "ETH/USD"
+    ],
+    "display_name": "Ethereum (ETH 现货)",
+    "asset_type": "crypto",
+    "market": "CRYPTO",
+    "exchange": "Crypto Spot",
+    "currency": "USDT",
+    "canonical_code": "ETH",
+    "provider_symbol": "ETH-USDT",
+    "external_ids": {
+      "spot_asset": "ETH"
+    }
+  },
+  {
+    "raw_symbol": "SOL",
+    "aliases": [
+      "SOL",
+      "SOL-USDT",
+      "SOL/USDT",
+      "SOL-USD",
+      "SOL/USD"
+    ],
+    "display_name": "Solana (SOL 现货)",
+    "asset_type": "crypto",
+    "market": "CRYPTO",
+    "exchange": "Crypto Spot",
+    "currency": "USDT",
+    "canonical_code": "SOL",
+    "provider_symbol": "SOL-USDT",
+    "external_ids": {
+      "spot_asset": "SOL"
+    }
+  },
+  {
+    "raw_symbol": "SOL",
+    "aliases": [
+      "SOL"
+    ],
+    "display_name": "Emeren Group Ltd. (NYSE: SOL)",
+    "asset_type": "stock",
+    "market": "US",
+    "exchange": "NYSE",
+    "currency": "USD",
+    "canonical_code": "SOL",
+    "provider_symbol": "SOL",
+    "external_ids": {
+      "yahoo": "SOL"
+    }
+  }
+]
