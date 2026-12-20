@@ -4,54 +4,45 @@ import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import quote as urlquote
-from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 import pandas as pd
 import exchange_calendars as xcals
 from sqlalchemy import select
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from . import market_sessions
 from .local_mode import throttle
 from .db import Account, Event, Quote, Instrument, Setting, Session, request_owner, ledger_key, now, uid
 from .domain import compute, FIELDS, number
 
 router = APIRouter()
-MARKETS = {'US':('XNYS','America/New_York','USD'), 'HK':('XHKG','Asia/Hong_Kong','HKD'),
-           'CN_SH':('XSHG','Asia/Shanghai','CNY'), 'CN_SZ':('XSHG','Asia/Shanghai','CNY'),
-           'JP':('XTKS','Asia/Tokyo','JPY'), 'GB':('XLON','Europe/London','GBP'),
-           'MY':('XKLS','Asia/Kuala_Lumpur','MYR')}
+MARKETS = market_sessions.MARKETS
 
-@lru_cache(maxsize=8)
-def calendar(market): return xcals.get_calendar(MARKETS[market][0])
+def calendar(market):
+    return market_sessions.calendar(market)
 
 def market_state(i, stamp=None):
     stamp=stamp or now()
-    if i.asset_type == 'crypto': return '全天交易'
-    if i.asset_type == 'fund': return '日终净值 · 等待基金公司公布'
-    if i.market not in MARKETS: return '待配置市场'
-    try: return '交易中' if calendar(i.market).is_open_on_minute(pd.Timestamp(stamp).floor('min')) else '休市 / 午间休市'
-    except (ValueError, IndexError): return '交易日历超出覆盖范围'
+    if isinstance(i, str):
+        return market_sessions.describe_market_state(asset_type='stock', market=i, stamp=stamp)
+    return market_sessions.describe_market_state(
+        asset_type=getattr(i, 'asset_type', None),
+        market=getattr(i, 'market', None),
+        symbol=getattr(i, 'provider_symbol', None) or getattr(i, 'symbol', None),
+        stamp=stamp,
+    )
 
 def next_poll(i, stamp):
-    if i.asset_type == 'crypto': return stamp+timedelta(seconds=30)
-    if i.asset_type == 'fund':
-        local=stamp.astimezone(ZoneInfo('Asia/Shanghai'))
-        # Daily final NAV only, including late/QDII publication; no intraday estimates.
-        return stamp+timedelta(minutes=60 if local.hour >= 16 or local.hour < 2 else 360)
-    cal=calendar(i.market); minute=pd.Timestamp(stamp).floor('min')
-    if cal.is_open_on_minute(minute): return stamp+timedelta(seconds=60)
-    close=cal.previous_close(minute+pd.Timedelta(minutes=1)).to_pydatetime()
-    if stamp-close < timedelta(minutes=45): return stamp+timedelta(minutes=5)
-    # During lunch use next trading minute; overnight/weekend wake exactly at next session.
-    return cal.minute_to_trading_minute(minute, direction='next').to_pydatetime()
+    return market_sessions.next_poll_time(
+        asset_type=getattr(i, 'asset_type', None),
+        market=getattr(i, 'market', None),
+        symbol=getattr(i, 'provider_symbol', None) or getattr(i, 'symbol', None),
+        stamp=stamp,
+    )
 
 def read_text(url, referer=None):
-    headers={'User-Agent':'Mozilla/5.0 PortfolioObservatory/0.3','Accept':'application/json,text/javascript,*/*'}
-    if referer: headers['Referer']=referer
-    with urlopen(Request(url, headers=headers), timeout=10) as response:
-        payload=response.read(8*1024*1024+1)
-        if len(payload)>8*1024*1024: raise ValueError('行情响应过大')
-        return payload.decode('utf-8-sig')
+    from .market_data.gateway import fetch_text
+    return fetch_text(url, referer=referer, timeout=10.0)
 
 def js_value(text, name):
     match=re.search(r'\bvar\s+'+re.escape(name)+r'\s*=\s*',text)
@@ -92,6 +83,9 @@ def fetch_quote(i):
         if currency!=i.currency: raise ValueError('行情币种与账单币种不一致')
         if meta.get('exchangeTimezoneName')!=MARKETS[i.market][1]: raise ValueError('行情市场时区与设置不一致')
         if meta.get('instrumentType') not in {'EQUITY','ETF'}: raise ValueError('当前数据不是股票或 ETF')
+        inferred_mkt=market_sessions.infer_market(symbol, hint_market=i.market, exchange_timezone=meta.get('exchangeTimezoneName'), instrument_type=meta.get('instrumentType'))
+        if inferred_mkt and inferred_mkt not in market_sessions.CONTINUOUS_MARKETS and inferred_mkt in MARKETS and MARKETS[inferred_mkt][1]!=MARKETS[i.market][1]:
+            raise ValueError('行情市场与设置不一致')
         price=number(str(meta['regularMarketPrice']))*number(scale)
         as_of=datetime.fromtimestamp(meta['regularMarketTime'],timezone.utc)
         extra.update(delay_label='公开参考行情 · 延迟未知 / 不保证实时',exchange=meta.get('exchangeName'),
@@ -137,10 +131,12 @@ def quote_status(i, q, stamp=None):
     elif i.asset_type=='crypto':
         stale=stamp-q.as_of>timedelta(minutes=2);freshness='行情可能过期' if stale else '近期行情'
     else:
-        try:
-            expected=stamp if state=='交易中' else calendar(i.market).previous_close(pd.Timestamp(stamp).floor('min')+pd.Timedelta(minutes=1)).to_pydatetime()
-            stale=q.as_of<expected-timedelta(minutes=30)
-        except (ValueError,IndexError,KeyError): stale=True
+        sess=market_sessions.get_session_info(i.market, stamp, symbol=getattr(i, 'provider_symbol', None) or getattr(i, 'symbol', None))
+        if sess.get('is_anomaly'):
+            stale=True
+        else:
+            expected=stamp if sess.get('is_open') else (sess.get('session_end_utc') or sess.get('session_close_utc'))
+            stale=(expected is None) or (q.as_of<expected-timedelta(minutes=30))
         freshness='行情滞后，注意价格时间' if stale else '最近交易时段价格'
     return {'market_state':state,'stale':stale,'freshness':freshness,'update_error':i.error}
 
@@ -187,7 +183,13 @@ def worker_status():
     with Session() as s:
         row=s.get(Setting,'quote_worker')
         heartbeat=row.value.get('heartbeat') if row else None
-        return {'heartbeat':heartbeat,'running':bool(heartbeat and now()-datetime.fromisoformat(heartbeat)<timedelta(seconds=90))}
+        alerts=market_sessions.get_calendar_coverage_alerts()
+        return {
+            'heartbeat':heartbeat,
+            'running':bool(heartbeat and now()-datetime.fromisoformat(heartbeat)<timedelta(seconds=90)),
+            'calendar_alerts':alerts,
+            'calendar_degraded':any(bool(a.get('degraded')) for a in alerts),
+        }
 
 @router.get('/api/instruments')
 def instruments():

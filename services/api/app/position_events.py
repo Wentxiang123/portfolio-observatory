@@ -23,7 +23,7 @@ from .manual_holdings import (
     source_free_discriminator,
     unassigned_account_id,
 )
-from .market import calendar as market_calendar
+from . import market_sessions
 from .news_desk import require_active_owner
 
 router = APIRouter()
@@ -85,6 +85,8 @@ def load_position_actions(session, owner: str) -> list[dict[str, Any]]:
 
 def save_position_actions(session, owner: str, items: list[dict[str, Any]]) -> None:
     _upsert_setting(session, _actions_key(owner), {'items': items, 'updated_at': now().isoformat()})
+    from . import v3_relational as _v3r
+    _v3r.sync_pos_actions_v3(session, owner, items)
 
 
 def load_dca_plans(session, owner: str) -> list[dict[str, Any]]:
@@ -97,6 +99,8 @@ def load_dca_plans(session, owner: str) -> list[dict[str, Any]]:
 
 def save_dca_plans(session, owner: str, items: list[dict[str, Any]]) -> None:
     _upsert_setting(session, _plans_key(owner), {'items': items, 'updated_at': now().isoformat()})
+    from . import v3_relational as _v3r
+    _v3r.sync_dca_plans_v3(session, owner, items)
 
 
 def load_dca_execs(session, owner: str) -> list[dict[str, Any]]:
@@ -109,27 +113,12 @@ def load_dca_execs(session, owner: str) -> list[dict[str, Any]]:
 
 def save_dca_execs(session, owner: str, items: list[dict[str, Any]]) -> None:
     _upsert_setting(session, _execs_key(owner), {'items': items, 'updated_at': now().isoformat()})
+    from . import v3_relational as _v3r
+    _v3r.sync_dca_execs_v3(session, owner, items)
 
 
 def is_market_trading_day(market: str, d: date) -> bool:
-    mkt = (market or '').strip().upper()
-    if mkt == 'CRYPTO':
-        return True
-    if mkt == 'FUND_CN':
-        cal = market_calendar('CN_SH')
-        if cal is not None:
-            try:
-                return bool(cal.is_session(d.isoformat()))
-            except Exception:
-                pass
-        return d.weekday() < 5
-    cal = market_calendar(mkt)
-    if cal is not None:
-        try:
-            return bool(cal.is_session(d.isoformat()))
-        except Exception:
-            pass
-    return d.weekday() < 5
+    return market_sessions.is_trading_day(market, d)
 
 
 def next_trading_day(market: str, d: date, *, inclusive: bool = True) -> date:
@@ -175,6 +164,8 @@ def _adjust_manual_cash(session, currency: str, delta: Decimal) -> Decimal:
     updated = max(Decimal(0), current + delta)
     balances[currency] = decimal_text(updated)
     _upsert_setting(session, ck, balances)
+    from . import v3_relational as _v3r
+    _v3r.sync_cash_balance_v3(session, ck[len('portfolio_cash:'):], currency, updated)
     return updated
 
 
@@ -472,6 +463,8 @@ def record_position_action(
         )
         session.add(snap_row)
         session.flush()
+        from . import v3_relational as _v3r
+        _v3r.sync_position_baseline_v3(session, snap_row, currency=cur)
 
     new_cash: Decimal | None = None
     if cash_delta != 0 and not skip_cash_adjustment:
@@ -638,6 +631,8 @@ def settle_position_action(
         )
         session.add(snap_row)
         session.flush()
+        from . import v3_relational as _v3r
+        _v3r.sync_position_baseline_v3(session, snap_row, currency=cur)
 
         # NEVER deduct cash twice or duplicate external inflow! Only adjust delta if confirmed outlay changed.
         if at == 'buy_cash' and outlay_diff != 0:
@@ -741,6 +736,8 @@ def revert_position_action(session, owner: str, action_id: str) -> dict[str, Any
             )
             session.add(snap_row)
             session.flush()
+            from . import v3_relational as _v3r
+            _v3r.sync_position_baseline_v3(session, snap_row, currency=target.get('currency'))
 
         cd = _d(target.get('cash_delta')) or Decimal(0)
         if cd != 0:

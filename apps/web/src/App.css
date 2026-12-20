@@ -5959,6 +5959,16 @@ footer {
   font-size: 12px;
 }
 
+.live-cal-reminder {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(196, 128, 12, 0.06);
+  border: 1px solid rgba(196, 128, 12, 0.22);
+  color: #8a5a08;
+  font-size: 12px;
+}
+
 .live-coverage-bar {
   display: flex;
   align-items: center;
@@ -6184,6 +6194,118 @@ footer {
 
 .live-feeder-review-table {
   border-top: 1px solid var(--border);
+}
+
+.live-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 76, 129, 0.12);
+  color: #0f4c81;
+}
+
+.live-sub-active-btn {
+  border-color: #0f4c81 !important;
+  color: #0f4c81 !important;
+  background: rgba(15, 76, 129, 0.08) !important;
+  font-weight: 600;
+}
+
+.live-sub-picker {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(15, 35, 55, 0.02);
+}
+
+.live-sub-picker-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.live-sub-picker-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-sub-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-sub-chip {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  cursor: pointer;
+  font-size: 12px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.live-sub-chip input {
+  margin-top: 2px;
+}
+
+.live-sub-chip.checked {
+  border-color: #0f4c81;
+  background: rgba(15, 76, 129, 0.07);
+}
+
+.live-sub-chip.unvalued {
+  border-style: dashed;
+}
+
+.live-sub-chip-main {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+
+.live-sub-chip-meta {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.live-sub-invalid-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-sub-invalid-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.live-hover-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.live-reset-view-btn {
+  padding: 2px 8px !important;
+  font-size: 11px !important;
+  border-color: #0f4c81 !important;
+  color: #0f4c81 !important;
 }
 
 .link-inline.warn {

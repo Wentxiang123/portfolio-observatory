@@ -123,10 +123,12 @@ export function InstrumentPicker({
   const onChangeProfileDraftRef = useRef(onChangeProfileDraft)
   const profileDraftRef = useRef(profileDraft)
 
-  latestIdentityRef.current = currentIdentity
-  latestSignatureRef.current = currentSignature
-  onChangeProfileDraftRef.current = onChangeProfileDraft
-  profileDraftRef.current = profileDraft
+  useEffect(() => {
+    latestIdentityRef.current = currentIdentity
+    latestSignatureRef.current = currentSignature
+    onChangeProfileDraftRef.current = onChangeProfileDraft
+    profileDraftRef.current = profileDraft
+  })
 
   useEffect(() => {
     return () => {

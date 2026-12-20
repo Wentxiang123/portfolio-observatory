@@ -1,15 +1,19 @@
-"""Platform-owned refresh loop. No browser, OS task or external agent is needed."""
+"""Platform-owned single-process local refresh loop (no browser, OS task, or external middleware)."""
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import os
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from zoneinfo import ZoneInfo
 
 from .local_mode import resolve_local_owner
+from . import live_quote_engine as live_eng
+from . import market_sessions
 
 BEIJING = ZoneInfo('Asia/Shanghai')
 log = logging.getLogger('uvicorn.error')
+_LIFESPAN_LOCK = Lock()
+_LIFESPAN_ACTIVE = False
 
 
 def refresh_slot(stamp: datetime) -> datetime:
@@ -30,10 +34,11 @@ def evening_nav_slot(stamp: datetime) -> datetime | None:
 
 
 def live_sample_slot(stamp: datetime) -> datetime:
-    """30-second live portfolio sampling slot (Beijing Time) for continuous spot updates."""
-    local = stamp.astimezone(BEIJING)
-    sec_bucket = (local.second // 30) * 30
-    return local.replace(second=sec_bucket, microsecond=0)
+    """Absolute-timestamp persisted history curve sampling slot (Beijing Time)."""
+    interval = max(1, int(live_eng.PERSIST_INTERVAL_SEC))
+    epoch_sec = int(stamp.timestamp())
+    bucket_epoch = (epoch_sec // interval) * interval
+    return datetime.fromtimestamp(bucket_epoch, timezone.utc).astimezone(BEIJING)
 
 
 def _has_pending_fund_nav() -> bool:
@@ -72,6 +77,14 @@ def run_loop(stop, refresh=refresh_portfolio, clock=lambda: datetime.now(BEIJING
     effective_live_sample = sample_live_portfolio if (live_sample is None and refresh is refresh_portfolio) else live_sample
     while not stop.is_set():
         now_bj = clock()
+        try:
+            cal_chk = market_sessions.run_daily_calendar_check_if_needed(now_bj.date())
+            if cal_chk and cal_chk.get('extended_calendars'):
+                from .portfolio_live import HISTORY_INTEGRITY_DAYS, trigger_background_integrity_check
+                trigger_background_integrity_check(resolve_local_owner(), days=HISTORY_INTEGRITY_DAYS, force=True)
+            market_sessions.emit_daily_calendar_alerts_if_needed(now_bj.date())
+        except Exception:
+            pass
         slot = refresh_slot(now_bj)
         nav_slot = evening_nav_slot(now_bj)
         l_slot = live_sample_slot(now_bj)
@@ -101,21 +114,89 @@ def run_loop(stop, refresh=refresh_portfolio, clock=lambda: datetime.now(BEIJING
                 log.exception('Live portfolio sample tick failed; will retry next minute.')
             completed_live_slot = l_slot
         # Recheck wall time after a sleep/resume or a long backfill.
-        next_wake = min(slot + timedelta(hours=1), l_slot + timedelta(seconds=30))
+        next_wake = min(slot + timedelta(hours=1), l_slot + timedelta(seconds=live_eng.PERSIST_INTERVAL_SEC))
         seconds = (next_wake - clock()).total_seconds()
         stop.wait(max(1, min(15, seconds)))
 
 
 @asynccontextmanager
 async def calendar_lifespan(app):
-    if 'PYTEST_CURRENT_TEST' in os.environ or os.environ.get('CALENDAR_AUTO_REFRESH', 'true').lower() == 'false':
+    """Single-process local background scheduler, legacy quote takeover, bounded import consumer & live-engine lifespan."""
+    global _LIFESPAN_ACTIVE
+    if 'PYTEST_CURRENT_TEST' in os.environ:
         yield
         return
+    auto_calendar = os.environ.get('CALENDAR_AUTO_REFRESH', 'true').lower() != 'false'
+    auto_import = os.environ.get('IMPORT_AUTO_WORKER', 'true').lower() != 'false'
+    auto_quotes = os.environ.get('AUTO_QUOTES', 'true').lower() != 'false'
+    if not auto_calendar and not auto_import and not auto_quotes:
+        yield
+        return
+    with _LIFESPAN_LOCK:
+        if _LIFESPAN_ACTIVE:
+            log.warning('Calendar/live scheduler already active in this process; skipping duplicate start.')
+            already_running = True
+        else:
+            _LIFESPAN_ACTIVE = True
+            already_running = False
+    if already_running:
+        yield
+        return
+
+    from .import_jobs import (
+        run_import_loop,
+        run_legacy_quote_takeover_loop,
+    )
+    from .portfolio_live import (
+        HISTORY_INTEGRITY_DAYS,
+        _notify_subscribers,
+        trigger_background_integrity_check,
+        trigger_background_sample,
+    )
     stop = Event()
-    worker = Thread(target=run_loop, args=(stop,), daemon=True, name='portfolio-calendar')
-    worker.start()
+    worker = Thread(target=run_loop, args=(stop,), daemon=True, name='portfolio-calendar') if auto_calendar else None
+    import_worker = Thread(target=run_import_loop, args=(stop,), daemon=True, name='import-jobs') if auto_import else None
+    quote_worker = (
+        Thread(target=run_legacy_quote_takeover_loop, args=(stop,), daemon=True, name='quote-legacy-takeover')
+        if (auto_calendar or auto_quotes)
+        else None
+    )
+    live_threads: list[Thread] = []
+    try:
+        if worker is not None:
+            worker.start()
+        if import_worker is not None:
+            import_worker.start()
+        if quote_worker is not None:
+            quote_worker.start()
+        if auto_calendar:
+            live_threads = live_eng.start_live_engine(stop, notify_fn=_notify_subscribers)
+            # Kick off immediate non-blocking initial live baseline so OKX WS & 2s recompute connect right after boot
+            try:
+                boot_owner = resolve_local_owner()
+                trigger_background_sample(boot_owner, force_live=False)
+                trigger_background_integrity_check(boot_owner, days=HISTORY_INTEGRITY_DAYS, force=False)
+            except Exception:
+                pass
+    except Exception:
+        stop.set()
+        live_eng.stop_live_engine(timeout=1.0)
+        for t in (quote_worker, import_worker, worker):
+            if t is not None and t.is_alive():
+                t.join(timeout=1.0)
+        with _LIFESPAN_LOCK:
+            _LIFESPAN_ACTIVE = False
+        raise
     try:
         yield
     finally:
         stop.set()
-        worker.join(timeout=1)
+        live_eng.stop_live_engine(timeout=1.5)
+        for t in (quote_worker, import_worker, worker):
+            if t is not None and t.is_alive():
+                t.join(timeout=1.5)
+        for t in live_threads:
+            if t.is_alive():
+                t.join(timeout=0.5)
+        with _LIFESPAN_LOCK:
+            _LIFESPAN_ACTIVE = False

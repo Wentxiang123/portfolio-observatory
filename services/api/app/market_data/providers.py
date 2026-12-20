@@ -81,18 +81,8 @@ def _dec_str(d: Decimal | None) -> str | None:
 
 
 def _http_get_json(url: str, timeout: int = HTTP_TIMEOUT_SEC) -> dict[str, Any]:
-    req = Request(
-        url,
-        headers={
-            'User-Agent': 'Mozilla/5.0 PortfolioObservatory/0.4',
-            'Accept': 'application/json',
-        },
-    )
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(4 * 1024 * 1024 + 1)
-        if len(raw) > 4 * 1024 * 1024:
-            raise ValueError('行情响应超出限制')
-        return json.loads(raw.decode('utf-8-sig'))
+    from .gateway import fetch_json
+    return fetch_json(url, timeout=float(timeout), cache_ttl=15.0)
 
 
 def validate_and_sort_bars(raw_bars: list[dict[str, Any]], daily: bool = False) -> list[dict[str, Any]]:

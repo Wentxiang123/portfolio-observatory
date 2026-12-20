@@ -279,17 +279,28 @@ def test_public_quote_success_failure_and_stale_rejection(client, monkeypatch):
             r['symbol'] = 'USDT'
     bid = upload(c, rows)
     assert c.post(f'/api/batches/{bid}/commit', json={'version': 1}).status_code == 200
-    def response(ts):
-        return io.BytesIO(json.dumps({'code': '0', 'data': [{'last': '110', 'open24h': '105', 'ts': str(ts)}]}).encode())
-    monkeypatch.setattr(main, 'urlopen', lambda *a, **k: response(int(now().timestamp() * 1000)))
+    def _mock_client(ts=None, exc=None):
+        from unittest.mock import MagicMock
+        client = MagicMock()
+        if exc is not None:
+            client.get.side_effect = exc
+        else:
+            raw = json.dumps({'code': '0', 'data': [{'last': '110', 'open24h': '105', 'ts': str(ts)}]}).encode()
+            resp = MagicMock(status_code=200, content=raw)
+            resp.raise_for_status = lambda: None
+            client.get.return_value = resp
+        return client
+    from app.market_data import gateway as gw
+    gw.reset_gateway_state()
+    monkeypatch.setattr(gw, 'get_http_client', lambda: _mock_client(int(now().timestamp() * 1000)))
     assert c.post('/api/quotes/okx/test').json()['updated'] == 1
     before = c.get('/api/dashboard/test').json()['positions'][0]['quote']
-    monkeypatch.setattr(main, 'urlopen', lambda *a, **k: response(0))
+    gw.reset_gateway_state()
+    monkeypatch.setattr(gw, 'get_http_client', lambda: _mock_client(0))
     assert c.post('/api/quotes/okx/test').status_code == 502
     assert c.get('/api/dashboard/test').json()['positions'][0]['quote'] == before
-    def fail(*args, **kwargs):
-        raise TimeoutError()
-    monkeypatch.setattr(main, 'urlopen', fail)
+    gw.reset_gateway_state()
+    monkeypatch.setattr(gw, 'get_http_client', lambda: _mock_client(exc=TimeoutError()))
     assert c.post('/api/quotes/okx/test').status_code == 502
     assert c.get('/api/dashboard/test').json()['positions'][0]['quote'] == before
 

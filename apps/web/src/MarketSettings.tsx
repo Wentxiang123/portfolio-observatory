@@ -31,7 +31,7 @@ export function MarketSettings() {
     setItems(data); setHeartbeat(state.running)
   }
   useEffect(() => { void Promise.resolve().then(load).catch(e => setMessage(e.message)); const timer = setInterval(() => void load().catch(e => setMessage(e.message)), 15000); return () => clearInterval(timer) }, [])
-  return <section className="card"><div className="section-heading"><h2>自动行情与资产关联</h2><span className="pill">{heartbeat ? '行情 Worker 运行中' : '行情 Worker 未运行或无心跳'}</span></div>
+  return <section className="card"><div className="section-heading"><h2>自动行情与资产关联</h2><span className="pill">{heartbeat ? '后台行情调度运行中' : '后台行情调度未运行或无心跳'}</span></div>
     <p className="muted">加密货币全天更新；股票和场内 ETF 按所属市场常规交易时段更新。支付宝基金只显示已公布日终单位净值，当天未公布时保留上一期，QDII 可能更晚。</p>
     <p className="muted">免费股票行情延迟未知，不保证实时。代码示例：AAPL、0700.HK、600519.SS、000001.SZ、1155.KL、7203.T、SOL-USDT；支付宝基金填六位基金代码。自动关联依据来源平台，请核对市场与代码。</p>
     <button className="secondary" onClick={async () => { try { const r = await api<{ message: string }>('/quotes/refresh', {}); setMessage(r.message); await load() } catch (e) { setMessage(e instanceof Error ? e.message : '更新失败') } }}>发现持仓并请求更新</button>

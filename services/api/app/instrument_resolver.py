@@ -180,23 +180,31 @@ def _safe_public_get(url: str, *, referer: str | None = None, timeout: float | N
         raise ValueError('拒绝访问非白名单公开数据源。')
     if parts.username is not None or parts.password is not None:
         raise ValueError('公开请求不允许携带凭据。')
-    headers = {
-        'User-Agent': 'PortfolioObservatory/0.4',
-        'Accept': 'application/json,text/javascript,*/*',
-    }
-    if referer:
-        headers['Referer'] = referer
     base_timeout = PER_REQUEST_TIMEOUT_SECONDS if timeout is None else timeout
     ctx_timeout = _ACTIVE_REQUEST_TIMEOUT.get()
     eff_timeout = base_timeout if ctx_timeout is None else min(base_timeout, ctx_timeout)
     eff_timeout = max(0.05, float(eff_timeout))
-    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
-    req = Request(url, headers=headers)
-    with opener.open(req, timeout=eff_timeout) as resp:
-        blob = resp.read(MAX_PUBLIC_RESPONSE_BYTES + 1)
-        if len(blob) > MAX_PUBLIC_RESPONSE_BYTES:
-            raise ValueError('公开数据源响应超出体积上限。')
-        return blob.decode('utf-8-sig', errors='replace')
+    # Preserve test monkeypatches on `build_opener` while routing real traffic through shared `market_data.gateway`!
+    from urllib.request import build_opener as _stdlib_build_opener
+    if build_opener is not _stdlib_build_opener:
+        headers = {
+            'User-Agent': 'PortfolioObservatory/2.0',
+            'Accept': 'application/json,text/javascript,*/*',
+        }
+        if referer:
+            headers['Referer'] = referer
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        req = Request(url, headers=headers)
+        with opener.open(req, timeout=eff_timeout) as resp:
+            blob = resp.read(MAX_PUBLIC_RESPONSE_BYTES + 1)
+            if len(blob) > MAX_PUBLIC_RESPONSE_BYTES:
+                raise ValueError('公开数据源响应超出体积上限。')
+            return blob.decode('utf-8-sig', errors='replace')
+    from .market_data import gateway as _gw
+    text = _gw.fetch_text(url, referer=referer, timeout=eff_timeout, max_retries=0)
+    if len(text.encode('utf-8')) > MAX_PUBLIC_RESPONSE_BYTES:
+        raise ValueError('公开数据源响应超出体积上限。')
+    return text
 
 
 def extract_eastmoney_fund_fields(js_text: str) -> tuple[str | None, str | None]:

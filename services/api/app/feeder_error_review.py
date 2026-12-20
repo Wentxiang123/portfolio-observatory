@@ -30,6 +30,7 @@ from sqlalchemy.orm import sessionmaker
 
 from .db import Session, Setting, request_owner
 from . import pnl_calendar as cal
+from . import valuation_core as vc
 from .manual_holdings import decimal_text
 
 BJ_TZ = ZoneInfo('Asia/Shanghai')
@@ -50,7 +51,7 @@ def review_setting_key(owner: str) -> str:
 
 
 def _d(val: Any) -> Decimal | None:
-    return cal._to_decimal(val)
+    return vc.to_decimal(val)
 
 
 def _fmt_pp(val: Decimal | None, places: int = 3) -> str | None:
@@ -232,10 +233,10 @@ def _make_sample_record(
 
 def _get_warm_daily_closes(proxy_sym: str) -> dict[date, Decimal]:
     """Read ONLY already-cached unadjusted daily closes in memory (0ms, zero network)."""
-    hit = cal._YAHOO_DAILY_CLOSE_CACHE.get(proxy_sym.strip().upper())
+    hit = cal.get_yahoo_daily_close_cache_entry(proxy_sym.strip().upper())
     if not hit:
         return {}
-    if (cal.now() - hit[0]).total_seconds() >= cal._YAHOO_DAILY_CLOSE_TTL_SEC:
+    if (cal.now() - hit[0]).total_seconds() >= cal.YAHOO_DAILY_CLOSE_TTL_SEC:
         return {}
     return dict(hit[1])
 
@@ -266,7 +267,7 @@ def accumulate_feeder_review_samples(
         fcode = str(meta.get('fund_code') or '')
         d_str = str(meta.get('date') or '')
         p_time_iso = meta.get('proxy_last_time')
-        p_dt = cal._parse_iso_bj(p_time_iso)
+        p_dt = vc.parse_iso_bj(p_time_iso)
         try:
             d_obj = date.fromisoformat(d_str)
         except ValueError:
@@ -312,7 +313,7 @@ def accumulate_feeder_review_samples(
                 continue
             if d_obj not in nav_map or prev_d not in nav_map:
                 continue
-            if cal._cn_trading_days_between(prev_d, d_obj):
+            if cal.cn_trading_days_between(prev_d, d_obj):
                 continue
             nav_cur = nav_map[d_obj]
             nav_prev = nav_map[prev_d]
@@ -483,7 +484,7 @@ def accumulate_feeder_review_samples(
                 continue
             if not cal.is_market_trading_day('CN_SH', d_cur):
                 continue
-            if cal._cn_trading_days_between(d_prev, d_cur):
+            if cal.cn_trading_days_between(d_prev, d_cur):
                 continue
             if d_prev in conflict_days or d_cur in conflict_days:
                 if d_prev in conflict_days and d_cur not in conflict_days:
@@ -529,7 +530,7 @@ def accumulate_feeder_review_samples(
                 ctx.prec = 36
                 raw_ret = p_cur / p_prev - Decimal('1')
                 adj_ret = (p_cur + div_d) / p_prev - Decimal('1')
-                if div_d == 0 and abs(raw_ret) > cal._ANOMALOUS_ETF_RETURN_THRESHOLD:
+                if div_d == 0 and abs(raw_ret) > cal.ANOMALOUS_ETF_RETURN_THRESHOLD:
                     if existing_s is not None and existing_s.get('sample_source') == 'backtest_close':
                         del f_samples[d_str]
                         changed = True

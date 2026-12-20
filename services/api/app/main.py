@@ -1,8 +1,7 @@
-import hashlib, secrets, json, csv, io
+import asyncio, hashlib, secrets, json, csv, io, re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D, localcontext
 from urllib.parse import urlsplit
-from urllib.request import urlopen, Request as URLRequest
 from fastapi import FastAPI, APIRouter, Request, Response, HTTPException, UploadFile, File, Form, Depends, Query
 from fastapi.responses import FileResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -11,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
 from .db import Session, Setting, Account, Batch, Event, Quote, Job, Audit, SavedReport, Instrument, request_owner, ledger_key, now, uid
 from .config import DATABASE_URL, PRIVATE, ROOT
+from .version import APP_VERSION
 from .domain import FIELDS, validate, compute, number
 from .local_mode import allowed_hosts, local_request, origin_allowed, require_local_owner, throttle
 from .market import router as market_router, quote_status
@@ -55,7 +55,7 @@ from .research_profiles import (
 )
 from sqlalchemy.dialects.postgresql import insert
 
-app=FastAPI(title='持仓观测站',version='0.4.0',lifespan=calendar_lifespan)
+app=FastAPI(title='持仓观测站',version=APP_VERSION,lifespan=calendar_lifespan)
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=allowed_hosts())
 workspace_router=APIRouter()
 
@@ -91,8 +91,18 @@ async def database_unavailable_error(request, exc):
 
 @app.get('/api/health')
 def health():
+    from .local_mode import resolve_local_owner
+    from .portfolio_live import owner_fingerprint
     with Session() as s:s.execute(select(Setting.key).limit(1))
-    return {'status':'ok','version':'0.4.0','database':'postgresql','mode':'local-single-user','authentication':'none'}
+    oid = request_owner.get() or resolve_local_owner()
+    return {
+        'status':'ok',
+        'version':APP_VERSION,
+        'database':'postgresql',
+        'mode':'local-single-user',
+        'authentication':'none',
+        'owner_fingerprint': owner_fingerprint(oid),
+    }
 def ledger(s,lock=False):
     key=ledger_key()
     s.execute(insert(Setting).values(key=key,value={'n':0}).on_conflict_do_nothing(index_elements=['key']))
@@ -311,38 +321,212 @@ def batches(aid:str='all'):
             result.append({**batch_dict(b),'platform':a.platform,'currency':a.currency,'source_name':a.name})
         return result
 
-@workspace_router.post('/api/import-source')
-async def upload_source(file:UploadFile=File(...),platform:str=Form(...),currency:str=Form(...)):
-    # UI asks only which platform a statement came from, never asks to create accounts.
-    import re
-    if platform not in {'OKX','moomoo','Alipay','Other'} or not re.fullmatch('[A-Z]{2,10}',currency):
-        raise ValueError('请选择有效的平台来源与计价币。')
+def _normalize_tz_offset(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    tz_s = raw.strip()
+    if not tz_s:
+        return None
+    if tz_s == 'Z':
+        tz_s = '+00:00'
+    if not re.fullmatch(r'[+-](?:0\d|1[0-4]):[0-5]\d', tz_s):
+        raise ValueError('时区偏移格式无效，请使用如 +08:00、-04:00 或 -05:00。')
+    return tz_s
+
+
+def _canonical_record_only_asset_key(
+    symbol: str,
+    currency: str,
+    market: str | None,
+    platform: str | None,
+    *,
+    asset_type: str | None = None,
+) -> tuple[str, str, str]:
+    """Return canonical `(asset_type, market, asset_key)` matching `manual_holdings` / `trade_import`."""
+    sym = str(symbol or '').strip().upper()
+    cur = str(currency or '').strip().upper()
+    plat = str(platform or '').strip().upper()
+    mkt = str(market or '').strip().upper()
+    atype = str(asset_type or '').strip().lower()
+    if atype == 'crypto' or mkt == 'CRYPTO' or plat == 'OKX':
+        return 'crypto', 'CRYPTO', f'crypto:CRYPTO:{cur}:{sym}'
+    if atype == 'fund' or mkt == 'FUND_CN' or plat == 'ALIPAY':
+        return 'fund', 'FUND_CN', f'fund:FUND_CN:{cur}:{sym}'
+    if not mkt:
+        mkt = {
+            'USD': 'US',
+            'HKD': 'HK',
+            'CNY': 'CN_SH',
+            'MYR': 'MY',
+            'JPY': 'JP',
+            'GBP': 'GB',
+        }.get(cur, 'US')
+    eff_type = atype if atype in {'stock', 'etf'} else 'stock'
+    return eff_type, mkt, f'{eff_type}:{mkt}:{cur}:{sym}'
+
+
+def _apply_batch_timezone_payload(
+    payload: dict,
+    *,
+    currency: str,
+    tz_off: str | None,
+    timezone_confirmed: bool | None,
+) -> dict:
+    """Apply timezone offset & confirmation idempotently from `raw_local_dt` without invalidating `reconciled`."""
+    new_payload = dict(payload or {})
+    if tz_off:
+        updated_rows = []
+        for r in new_payload.get('rows') or []:
+            ev = dict(r.get('evidence') if isinstance(r.get('evidence'), dict) else {})
+            item = {**r, 'evidence': ev}
+            raw_local = ev.get('raw_local_dt')
+            if isinstance(raw_local, str) and raw_local.strip():
+                item['occurred_at'] = raw_local.strip() + tz_off
+            elif isinstance(item.get('occurred_at'), str) and item['occurred_at'].strip():
+                raw_wall = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', item['occurred_at'].strip())
+                ev['raw_local_dt'] = raw_wall
+                item['occurred_at'] = raw_wall + tz_off
+            vrow = validate(item, currency)
+            if ev.get('raw_local_dt'):
+                merged_ev = dict(vrow.get('evidence') or {})
+                merged_ev['raw_local_dt'] = ev['raw_local_dt']
+                vrow['evidence'] = merged_ev
+            updated_rows.append(vrow)
+        new_payload['rows'] = updated_rows
+        new_payload['timezone_offset'] = tz_off
+        if isinstance(new_payload.get('closing_at'), str) and new_payload['closing_at'].strip():
+            raw_close = new_payload.get('raw_closing_at')
+            if not isinstance(raw_close, str) or not raw_close:
+                raw_close = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', new_payload['closing_at'].strip())
+                new_payload['raw_closing_at'] = raw_close
+            new_payload['closing_at'] = raw_close + tz_off
+    if timezone_confirmed is not None:
+        new_payload['timezone_confirmed'] = bool(timezone_confirmed)
+    return new_payload
+
+
+async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool = True) -> dict:
+    from pathlib import Path
+    suffix = Path(file.filename or '').suffix.lower()
+    if suffix not in {'.csv', '.xlsx', '.pdf', '.png', '.jpg', '.jpeg', '.webp'}:
+        raise HTTPException(422, '请选择CSV/XLSX/PDF/PNG/JPG/WebP文件；ZIP请先解压。')
+    blob = await file.read(20 * 1024 * 1024 + 1)
+    if not blob or len(blob) > 20 * 1024 * 1024:
+        raise HTTPException(422, '文件须为1字节至20MB。')
+    digest = hashlib.sha256(blob).hexdigest()
     with Session.begin() as s:
-        ledger(s,True)
-        matches=list(s.scalars(select(Account).where(Account.platform==platform,Account.currency==currency).order_by(Account.id)))
-        canonical={'OKX':'okx','moomoo':'moomoo','Alipay':'alipay'}.get(platform)
-        a=next((a for a in matches if a.id==canonical),matches[0] if matches else None)
+        account(s, aid)
+        ledger(s, True)
+        existing = s.scalar(select(Batch).where(Batch.account_id == aid, Batch.sha256 == digest))
+        if existing:
+            return batch_dict(existing)
+        key = uid() + suffix
+        folder = PRIVATE / 'uploads'
+        folder.mkdir(exist_ok=True)
+        (folder / key).write_bytes(blob)
+        b = Batch(account_id=aid, filename=Path(file.filename).name[:255], sha256=digest, storage_key=key)
+        s.add(b)
+        s.flush()
+        s.add(Job(batch_id=b.id))
+        res = batch_dict(b)
+    if signal_worker:
+        from .import_jobs import signal_import_job_ready
+        signal_import_job_ready()
+    return res
+
+
+@workspace_router.post('/api/import-source')
+async def upload_source(
+    file: UploadFile = File(...),
+    platform: str = Form(...),
+    currency: str = Form(...),
+    sync_parse: bool = Form(default=False),
+    auto_commit: bool = Form(default=False),
+    commit_mode: str = Form(default='auto'),
+    timezone_offset: str | None = Form(default=None),
+    timezone_confirmed: bool = Form(default=False),
+):
+    # UI asks only which platform a statement came from, never asks to create accounts.
+    if platform not in {'OKX', 'moomoo', 'Alipay', 'Other'} or not re.fullmatch('[A-Z]{2,10}', currency):
+        raise ValueError('请选择有效的平台来源与计价币。')
+    eff_commit_mode_pref = (commit_mode or 'auto').strip().lower()
+    if eff_commit_mode_pref not in {'auto', 'ledger', 'record_only'}:
+        raise ValueError('导入模式仅支持 auto、ledger 或 record_only。')
+    tz_off = _normalize_tz_offset(timezone_offset)
+    want_sync = bool(sync_parse or auto_commit)
+
+    with Session.begin() as s:
+        ledger(s, True)
+        matches = list(s.scalars(select(Account).where(Account.platform == platform, Account.currency == currency).order_by(Account.id)))
+        canonical = {'OKX': 'okx', 'moomoo': 'moomoo', 'Alipay': 'alipay'}.get(platform)
+        a = next((a for a in matches if a.id == canonical), matches[0] if matches else None)
         if a is None:
-            a=Account(name=f'{platform} · {currency}',platform=platform,currency=currency);s.add(a);s.flush()
-        aid=a.id
-    return await upload(aid,file)
+            a = Account(name=f'{platform} · {currency}', platform=platform, currency=currency)
+            s.add(a)
+            s.flush()
+        aid = a.id
+
+    res = await _store_upload_batch(aid, file, signal_worker=not want_sync)
+    if not want_sync:
+        return res
+
+    bid = res['id']
+    if res.get('status') == 'queued':
+        from .import_jobs import run_import_job_for_batch, signal_import_job_ready
+        ran = await asyncio.to_thread(run_import_job_for_batch, bid)
+        if not ran:
+            signal_import_job_ready()
+
+    auto_committed = False
+    resolved_mode: str | None = None
+    commit_result: dict | None = None
+    skipped_reason: str | None = None
+
+    with Session.begin() as s:
+        if auto_commit:
+            ledger(s, True)
+        b = get_batch(s, bid, True)
+        acct = account(s, b.account_id)
+        if b.status == 'review' and (tz_off is not None or timezone_confirmed):
+            b.payload = _apply_batch_timezone_payload(
+                b.payload,
+                currency=acct.currency,
+                tz_off=tz_off,
+                timezone_confirmed=True if timezone_confirmed else None,
+            )
+            b.version += 1
+        if auto_commit and b.status == 'review':
+            parser_name = (b.payload.get('statement_summary') or {}).get('parser')
+            eff_mode = (
+                ('record_only' if parser_name == 'moomoo_english_pdf' else 'ledger')
+                if eff_commit_mode_pref == 'auto'
+                else eff_commit_mode_pref
+            )
+            resolved_mode = eff_mode
+            try:
+                with s.begin_nested():
+                    commit_result = _commit_batch_in_session(s, b, eff_mode)
+                auto_committed = True
+            except ValueError as exc:
+                skipped_reason = str(exc)
+        elif b.status == 'committed':
+            resolved_mode = b.payload.get('commit_mode', 'ledger')
+        out = {
+            **batch_dict(b),
+            'platform': acct.platform,
+            'currency': acct.currency,
+            'source_name': acct.name,
+            'auto_committed': auto_committed,
+            'commit_mode': resolved_mode,
+            'commit_result': commit_result,
+            'auto_commit_skipped_reason': skipped_reason,
+        }
+    return out
+
 
 @workspace_router.post('/api/import/{aid}')
-async def upload(aid:str,file:UploadFile=File(...)):
-    from pathlib import Path
-    suffix=Path(file.filename or '').suffix.lower()
-    if suffix not in {'.csv','.xlsx','.pdf','.png','.jpg','.jpeg','.webp'}:raise HTTPException(422,'请选择CSV/XLSX/PDF/PNG/JPG/WebP文件；ZIP请先解压。')
-    blob=await file.read(20*1024*1024+1)
-    if not blob or len(blob)>20*1024*1024:raise HTTPException(422,'文件须为1字节至20MB。')
-    digest=hashlib.sha256(blob).hexdigest()
-    with Session.begin() as s:
-        account(s,aid)
-        ledger(s,True)
-        existing=s.scalar(select(Batch).where(Batch.account_id==aid,Batch.sha256==digest))
-        if existing:return batch_dict(existing)
-        key=uid()+suffix;folder=PRIVATE/'uploads';folder.mkdir(exist_ok=True);(folder/key).write_bytes(blob)
-        b=Batch(account_id=aid,filename=Path(file.filename).name[:255],sha256=digest,storage_key=key)
-        s.add(b);s.flush();s.add(Job(batch_id=b.id));return batch_dict(b)
+async def upload(aid: str, file: UploadFile = File(...)):
+    return await _store_upload_batch(aid, file, signal_worker=True)
 
 def get_batch(s,bid,lock=False):
     query=select(Batch).where(Batch.id==bid)
@@ -359,24 +543,152 @@ def source(bid:str):
 class Review(BaseModel):
     version:int
     rows:list[dict]=Field(max_length=10000)
+    timezone_confirmed:bool|None=None
+    timezone_offset:str|None=None
+    reconciliation_acknowledged:bool|None=None
 
 @workspace_router.put('/api/batches/{bid}')
 def review(bid:str,body:Review):
+    import re
+    tz_off = None
+    if body.timezone_offset is not None:
+        tz_s = body.timezone_offset.strip()
+        if tz_s == 'Z': tz_s = '+00:00'
+        if not re.fullmatch(r'[+-](?:0\d|1[0-4]):[0-5]\d', tz_s):
+            raise ValueError('时区偏移格式无效，请使用如 +08:00、-04:00 或 -05:00。')
+        tz_off = tz_s
     with Session.begin() as s:
         b=get_batch(s,bid,True)
         if b.status not in {'review','failed'} or b.version!=body.version:raise HTTPException(409,'批次状态或版本已变化，请刷新。')
         a=account(s,b.account_id)
-        original={r.get('source_id'):r.get('evidence',{}) for r in b.payload.get('rows',[])}
-        rows=[validate({**r,'evidence':original.get(r.get('source_id'),{'manual':True})},a.currency) for r in body.rows]
-        b.payload={**b.payload,'rows':rows,'issues':[]};b.version+=1;b.status='review'
-        s.add(Audit(action='review',target=bid,details={'version':b.version,'rows':rows}))
+        prev_rows = b.payload.get('rows', [])
+        original={r.get('source_id'):r.get('evidence',{}) for r in prev_rows}
+        prepared=[]
+        for r in body.rows:
+            ev = dict(original.get(r.get('source_id'),{'manual':True}))
+            item={**r,'evidence':ev}
+            if tz_off:
+                raw_local = ev.get('raw_local_dt')
+                if isinstance(raw_local, str) and raw_local.strip():
+                    # Always convert from ORIGINAL naive wall-clock timestamp so repeated saves are 100% idempotent!
+                    item['occurred_at'] = raw_local.strip() + tz_off
+                elif isinstance(item.get('occurred_at'), str) and item['occurred_at'].strip():
+                    oa = item['occurred_at'].strip()
+                    raw_wall = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', oa)
+                    ev['raw_local_dt'] = raw_wall
+                    item['occurred_at'] = raw_wall + tz_off
+            prepared.append(validate(item, a.currency))
+        # Detect substantive edits (excluding pure tz offset rewrites) to invalidate stale `reconciled=True`!
+        def _row_sig(lst):
+            return [
+                (r.get('source_id'), r.get('kind'), r.get('symbol'), r.get('currency'),
+                 str(D(str(r.get('quantity') or '0'))), str(D(str(r.get('price') or '0'))), str(D(str(r.get('fee') or '0'))))
+                for r in lst
+            ]
+        rows_modified = _row_sig(prepared) != _row_sig(prev_rows)
+        new_payload={**b.payload,'rows':prepared,'issues':[]}
+        if rows_modified:
+            new_payload['rows_modified'] = True
+            new_payload['reconciled'] = False
+            new_payload['reconciliation_acknowledged'] = bool(body.reconciliation_acknowledged)
+            if not body.reconciliation_acknowledged:
+                cur_ri = list(new_payload.get('reconciliation_issues') or [])
+                msg = '候选记录已人工修改，原账单自动对账结果已失效，请确认核对无误后勾选人工复核。'
+                if msg not in cur_ri:
+                    cur_ri.append(msg)
+                new_payload['reconciliation_issues'] = cur_ri
+        elif body.reconciliation_acknowledged is not None:
+            new_payload['reconciliation_acknowledged'] = bool(body.reconciliation_acknowledged)
+        if tz_off:
+            new_payload['timezone_offset'] = tz_off
+            raw_close = new_payload.get('raw_closing_at')
+            if isinstance(new_payload.get('closing_at'), str) and new_payload['closing_at'].strip():
+                if not isinstance(raw_close, str) or not raw_close:
+                    raw_close = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', new_payload['closing_at'].strip())
+                    new_payload['raw_closing_at'] = raw_close
+                new_payload['closing_at'] = raw_close + tz_off
+        if body.timezone_confirmed is not None:
+            new_payload['timezone_confirmed'] = bool(body.timezone_confirmed)
+        b.payload=new_payload;b.version+=1;b.status='review'
+        s.add(Audit(action='review',target=bid,details={'version':b.version,'rows':prepared,'timezone_confirmed':new_payload.get('timezone_confirmed'),'rows_modified':rows_modified}))
         return batch_dict(b)
 
-def candidate(s,b):
+@workspace_router.post('/api/batches/{bid}/retry')
+def retry_batch(bid:str):
+    from .import_jobs import retry_failed_batch, signal_import_job_ready
+    with Session.begin() as s:
+        # Read-only existence/owner check FIRST so helper preserves strict Job -> Batch lock order!
+        get_batch(s,bid,False)
+        try:
+            retry_failed_batch(s,bid)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        b=get_batch(s,bid,False)
+        res=batch_dict(b)
+    signal_import_job_ready()
+    return res
+
+@workspace_router.delete('/api/batches/{bid}')
+def delete_batch(bid:str):
+    from .import_jobs import finalize_deleted_batch_file, safe_delete_uncommitted_batch
+    uploads_dir = PRIVATE / 'uploads'
+    with Session.begin() as s:
+        ledger(s,True)
+        # Read-only existence/owner check FIRST so helper preserves strict Job -> Batch lock order!
+        get_batch(s,bid,False)
+        try:
+            res = safe_delete_uncommitted_batch(s,bid,uploads_dir=uploads_dir)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+    # Strictly unlink physical file ONLY AFTER DB commit succeeds!
+    return finalize_deleted_batch_file(res, uploads_dir=uploads_dir)
+
+def _check_batch_review_gates(b):
+    if b.payload.get('issues'):
+        raise ValueError('请修正解析问题并保存核对结果。')
+    if b.payload.get('requires_timezone_confirm') and not b.payload.get('timezone_confirmed'):
+        raise ValueError('原文件未标注明确时区，请在核对弹窗中勾选确认原账单时区后再入账。')
+    recon_issues = b.payload.get('reconciliation_issues') or []
+    if recon_issues and not b.payload.get('reconciliation_acknowledged'):
+        raise ValueError('账单存在未平账或核对差异，禁止静默入账：' + '；'.join(str(x) for x in recon_issues[:3]))
+
+def candidate(s,b,*,mode:str='ledger'):
     a=account(s,b.account_id)
     rows=[validate(r,a.currency) for r in b.payload.get('rows',[])]
     if not rows:raise ValueError('请先补充有效流水。')
-    if b.payload.get('issues'):raise ValueError('请修正解析问题并保存核对结果。')
+    _check_batch_review_gates(b)
+    if mode == 'record_only':
+        # Check idempotency against existing `pos_actions` AND active ledger `Event` rows without touching cash/holdings!
+        from .position_events import load_position_actions
+        owner = request_owner.get() or 'legacy'
+        existing_actions = [x for x in load_position_actions(s, owner) if not x.get('reverted')]
+        existing_refs = {str(act.get('external_ref') or '') for act in existing_actions if act.get('external_ref')}
+        active_ev_refs = {
+            str(e.source_id)
+            for e in s.scalars(select(Event).where(Event.account_id == a.id, Event.active == 1))
+        }
+        seen_batch: set[str] = set()
+        new_rows = []
+        dup_cnt = 0
+        for r in rows:
+            sid = r['source_id']
+            if sid in seen_batch:
+                raise ValueError(f'同一批次记录ID重复（{sid}），禁止重复导入。')
+            seen_batch.add(sid)
+            if r['kind'] not in {'BUY', 'SELL'}:
+                raise ValueError(f'record_only 模式仅支持 BUY/SELL 成交记录，已拒绝非成交类型：{r["kind"]}（{sid}）。')
+            if sid in existing_refs or sid in active_ev_refs:
+                dup_cnt += 1
+            else:
+                new_rows.append(r)
+        return new_rows, {
+            'mode': 'record_only',
+            'new_count': len(new_rows),
+            'duplicate_count': dup_cnt,
+            'cash': None,
+            'positions': [],
+            'note': '仅记录交易明细（不改持仓与现金，不虚构入金），可随时在交易记录页面查阅。',
+        }
     existing={e.source_id:e for e in s.scalars(select(Event).where(Event.account_id==a.id))}
     new=[];seen=set();duplicates=0
     for r in rows:
@@ -399,40 +711,142 @@ def candidate(s,b):
         for symbol,expected in b.payload['closing_balances'].items():
             if abs(quantities.get(symbol,D(0))-D(expected))>D('1e-8'):
                 raise ValueError(f'{symbol} 重建余额与原 PDF 期末余额不符，请补齐期初或遗漏流水后入账。')
-    return new,{'new_count':len(new),'duplicate_count':duplicates,'cash':result['cash'],'positions':result['positions']}
+    return new,{'mode':'ledger','new_count':len(new),'duplicate_count':duplicates,'cash':result['cash'],'positions':result['positions']}
+
+class PreviewReq(BaseModel):
+    mode:str='ledger'
 
 @workspace_router.post('/api/batches/{bid}/preview')
-def preview(bid:str):
+def preview(bid:str,body:PreviewReq|None=None):
+    mode = (body.mode if body else 'ledger') or 'ledger'
+    if mode not in {'ledger', 'record_only'}:
+        raise ValueError('预览模式仅支持 ledger 或 record_only。')
     with Session() as s:
         b=get_batch(s,bid)
         if b.status!='review':raise HTTPException(409,'请等待解析完成后再核对。')
-        return candidate(s,b)[1]
+        return candidate(s,b,mode=mode)[1]
 
-class Version(BaseModel):version:int
+class Version(BaseModel):
+    version:int
+    mode:str='ledger'
+
+def _commit_batch_in_session(s, b: Batch, mode: str) -> dict:
+    """Commit a reviewed batch inside an active transaction (shared by `/commit` and `auto_commit`)."""
+    ledger_state = ledger(s, True)
+    rows, info = candidate(s, b, mode=mode)
+    if mode == 'record_only':
+        from .position_events import load_position_actions, save_position_actions
+        owner = request_owner.get() or 'legacy'
+        actions = load_position_actions(s, owner)
+        a = account(s, b.account_id)
+        for r in rows:
+            ev = r.get('evidence') if isinstance(r.get('evidence'), dict) else {}
+            atype, eff_mkt, canonical_key = _canonical_record_only_asset_key(
+                r['symbol'],
+                r['currency'],
+                ev.get('market'),
+                a.platform,
+                asset_type=ev.get('asset_type'),
+            )
+            act_type = 'buy_external' if r['kind'] == 'BUY' else 'sell_withdraw'
+            qty_d = D(r['quantity'])
+            px_d = D(r['price'])
+            actions.append({
+                'id': uid(),
+                'action_type': act_type,
+                'record_only': True,
+                'source': 'batch_record_only',
+                'source_batch_id': b.id,
+                'source_filename': b.filename,
+                'external_ref': r['source_id'],
+                'platform': a.platform,
+                'account_id': a.id,
+                'symbol': r['symbol'],
+                'currency': r['currency'],
+                'market': eff_mkt,
+                'asset_type': atype,
+                'asset_key': canonical_key,
+                'quantity': r['quantity'],
+                'price': r['price'],
+                'amount': str((qty_d * px_d).quantize(D('0.01'))),
+                'fee': r['fee'],
+                'fee_currency': r['fee_currency'],
+                'occurred_at': r['occurred_at'],
+                'settlement_status': 'settled',
+                'reverted': False,
+                'note': f'来自凭证 {b.filename}（仅记录交易明细）',
+                'created_at': now().isoformat(),
+            })
+        save_position_actions(s, owner, actions)
+        b.payload = {**b.payload, 'commit_mode': 'record_only'}
+        b.status = 'committed'
+        b.version += 1
+        s.add(Audit(action='commit_record_only', target=bid_or_id(b), details=info))
+        return {'ok': True, **info}
+    from . import v3_relational as _v3r
+    for r in rows:
+        ev_row = Event(account_id=b.account_id, batch_id=b.id, **{**r, 'occurred_at': datetime.fromisoformat(r['occurred_at'])})
+        s.add(ev_row)
+        s.flush()
+        _v3r.sync_ledger_event_v3(s, ev_row)
+    b.payload = {**b.payload, 'commit_mode': 'ledger'}
+    b.status = 'committed'
+    b.version += 1
+    ledger_state.value = {'n': ledger_state.value['n'] + 1}
+    s.add(Audit(action='commit', target=bid_or_id(b), details=info))
+    return {'ok': True, **info}
+
+
+def bid_or_id(b: Batch) -> str:
+    return str(b.id)
+
 
 @workspace_router.post('/api/batches/{bid}/commit')
-def commit(bid:str,body:Version):
+def commit(bid: str, body: Version):
+    mode = (body.mode or 'ledger').strip()
+    if mode not in {'ledger', 'record_only'}:
+        raise ValueError('入账模式仅支持 ledger 或 record_only。')
     with Session.begin() as s:
-        ledger_state=ledger(s,True)
-        b=get_batch(s,bid,True)
-        if b.status=='committed':return {'ok':True,'already_committed':True}
-        if b.status!='review' or b.version!=body.version:raise HTTPException(409,'状态或版本已变化，请重新预览。')
-        rows,info=candidate(s,b)
-        for r in rows:
-            s.add(Event(account_id=b.account_id,batch_id=b.id,**{**r,'occurred_at':datetime.fromisoformat(r['occurred_at'])}))
-        b.status='committed';b.version+=1;ledger_state.value={'n':ledger_state.value['n']+1}
-        s.add(Audit(action='commit',target=bid,details=info));return {'ok':True,**info}
+        ledger(s, True)
+        b = get_batch(s, bid, True)
+        if b.status == 'committed':
+            return {'ok': True, 'already_committed': True, 'mode': b.payload.get('commit_mode', 'ledger')}
+        if b.status != 'review' or b.version != body.version:
+            raise HTTPException(409, '状态或版本已变化，请重新预览。')
+        return _commit_batch_in_session(s, b, mode)
 
 @workspace_router.post('/api/batches/{bid}/retract')
 def retract(bid:str,body:Version):
     with Session.begin() as s:
         ledger_state=ledger(s,True);b=get_batch(s,bid,True)
         if b.status!='committed' or b.version!=body.version:raise HTTPException(409,'请刷新批次后重试。')
+        commit_mode = b.payload.get('commit_mode', 'ledger')
+        reverted_actions = 0
+        if commit_mode == 'record_only':
+            # Transactionally revert all `record_only` pos_actions belonging to this batch + owner; NEVER touch ledger!
+            from .position_events import load_position_actions, save_position_actions
+            owner = request_owner.get() or 'legacy'
+            actions = load_position_actions(s, owner)
+            stamp = now().isoformat()
+            for act in actions:
+                if act.get('source_batch_id') == bid and not act.get('reverted'):
+                    act['reverted'] = True
+                    act['reverted_at'] = stamp
+                    act['revert_reason'] = 'batch_retracted'
+                    reverted_actions += 1
+            if reverted_actions > 0:
+                save_position_actions(s, owner, actions)
+            b.status='retracted';b.version+=1
+            s.add(Audit(action='retract',target=bid,details={'version':b.version,'commit_mode':'record_only','reverted_actions':reverted_actions}))
+            return {'ok':True,'commit_mode':'record_only','reverted_actions':reverted_actions}
         rows=[r for r in all_rows(s,b.account_id) if r['batch_id']!=bid]
         compute(rows,{},account(s,b.account_id).currency)
-        for e in s.scalars(select(Event).where(Event.batch_id==bid)):e.active=0
+        from . import v3_relational as _v3r
+        for e in s.scalars(select(Event).where(Event.batch_id==bid)):
+            e.active=0
+            _v3r.sync_ledger_event_v3(s, e)
         b.status='retracted';b.version+=1;ledger_state.value={'n':ledger_state.value['n']+1}
-        s.add(Audit(action='retract',target=bid,details={'version':b.version}));return {'ok':True}
+        s.add(Audit(action='retract',target=bid,details={'version':b.version,'commit_mode':'ledger'}));return {'ok':True,'commit_mode':'ledger'}
 
 class Price(BaseModel):
     account_id:str|None=None
@@ -482,8 +896,8 @@ def refresh_okx(aid:str):
             symbol=p['symbol']
             import re
             if not re.fullmatch('[A-Z0-9]{1,20}',symbol):continue
-            url='https://www.okx.com/api/v5/market/ticker?instId='+symbol+'-USDT'
-            with urlopen(URLRequest(url,headers={'User-Agent':'PortfolioLocal/0.1'}),timeout=8) as r:data=json.load(r)
+            from .market_data.gateway import fetch_okx_ticker
+            data=fetch_okx_ticker(f'{symbol}-USDT', timeout=8.0, cache_ttl=2.0)
             if data.get('code')!='0' or not data.get('data'):raise ValueError('Invalid ticker')
             ticker=data['data'][0];price=number(ticker['last']);opened=number(ticker['open24h']);as_of=datetime.fromtimestamp(int(ticker['ts'])/1000,timezone.utc)
             if price<=0 or opened<=0 or abs((now()-as_of).total_seconds())>3600:raise ValueError('Stale ticker')
@@ -509,6 +923,160 @@ def template(currency:str='USDT'):
     w.writerow(['example-deposit','2026-10-14T09:00:00+08:00','DEPOSIT',currency,currency,'100','1','0',currency])
     w.writerow(['example-buy','2026-10-14T10:00:00+08:00','BUY',symbol,currency,'0.5','100','0',currency])
     return Response('\ufeff'+f.getvalue(),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=portfolio-template.csv'})
+
+@workspace_router.get('/api/trades/unified')
+def api_unified_trades(
+    q: str = '',
+    source_kind: str = 'all',
+    currency: str = 'all',
+    action: str = 'all',
+    status: str = 'all',
+    date_from: str = '',
+    date_to: str = '',
+    page: int = 1,
+    page_size: int = 50,
+):
+    from .trades_unified import collect_unified_trades, filter_and_summarize_unified_trades
+    owner = require_active_owner()
+    with Session() as s:
+        all_rows = collect_unified_trades(s, owner)
+        return filter_and_summarize_unified_trades(
+            all_rows,
+            q=q,
+            source_kind=source_kind,
+            currency=currency,
+            action=action,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            page=page,
+            page_size=page_size,
+        )
+
+
+@workspace_router.get('/api/trades/unified/export.csv')
+def api_unified_trades_csv(
+    q: str = '',
+    source_kind: str = 'all',
+    currency: str = 'all',
+    action: str = 'all',
+    status: str = 'all',
+    date_from: str = '',
+    date_to: str = '',
+):
+    from .trades_unified import collect_unified_trades, filter_and_summarize_unified_trades, render_unified_trades_csv
+    owner = require_active_owner()
+    with Session() as s:
+        all_rows = collect_unified_trades(s, owner)
+        filtered = filter_and_summarize_unified_trades(
+            all_rows,
+            q=q,
+            source_kind=source_kind,
+            currency=currency,
+            action=action,
+            status=status,
+            date_from=date_from,
+            date_to=date_to,
+            include_all=True,
+        )
+        # Re-export ALL matching rows without pagination cap
+        csv_rows = filtered['items']
+        csv_text = render_unified_trades_csv(csv_rows)
+        return Response(
+            csv_text,
+            media_type='text/csv; charset=utf-8',
+            headers={'Content-Disposition': 'attachment; filename=unified-trades.csv'},
+        )
+
+
+@workspace_router.get('/api/holdings/export.csv')
+def api_holdings_csv():
+    from .trades_unified import render_holdings_and_cash_csv
+    require_active_owner()
+    with Session() as s:
+        hv = build_holding_view(s, portfolio_snapshot(s))
+        csv_text = render_holdings_and_cash_csv(hv)
+        return Response(
+            csv_text,
+            media_type='text/csv; charset=utf-8',
+            headers={'Content-Disposition': 'attachment; filename=holdings-and-cash.csv'},
+        )
+
+
+@workspace_router.get('/api/system/status')
+def api_system_status():
+    from .system_status import build_system_status
+    owner = require_active_owner()
+    with Session() as s:
+        hv = build_holding_view(s, portfolio_snapshot(s))
+        return build_system_status(s, owner, holding_view=hv)
+
+
+@workspace_router.get('/api/system/v3-parity')
+def api_system_v3_parity():
+    from .v3_relational import verify_v3_parity
+    owner = require_active_owner()
+    with Session() as s:
+        return verify_v3_parity(s, owner_filter=owner)
+
+
+@workspace_router.post('/api/system/v3-sync')
+def api_system_v3_sync():
+    from .v3_relational import backfill_all_v3_tables, verify_v3_parity
+    owner = require_active_owner()
+    with Session.begin() as s:
+        synced = backfill_all_v3_tables(s, owner_filter=owner, include_backups_dir=PRIVATE / 'backups')
+        parity = verify_v3_parity(s, owner_filter=owner)
+        s.add(Audit(action='v3_sync', target=owner, details={'ok': parity.get('ok'), 'diffs': len(parity.get('diffs') or [])}))
+    return {'ok': bool(parity.get('ok')), 'synced': synced, 'parity': parity}
+
+
+import threading as _threading  # noqa: E402
+_BACKUP_LOCK = _threading.Lock()
+
+
+@workspace_router.post('/api/system/backup')
+async def api_system_backup():
+    """Trigger a safe local MVCC backup (pg_dump + uploads/data_sources) with zero secrets included."""
+    owner = require_active_owner()
+    if not _BACKUP_LOCK.acquire(blocking=False):
+        raise HTTPException(409, '已有备份任务正在执行，请稍后再试。')
+    try:
+        def _exec_backup() -> dict:
+            from .backup_service import run_backup
+            return run_backup(
+                db_url=DATABASE_URL,
+                uploads_dir=PRIVATE / 'uploads',
+                data_sources_dir=ROOT / 'data' / 'sources',
+            )
+
+        res = await asyncio.to_thread(_exec_backup)
+        manifest = res.get('manifest') or {}
+        metrics = manifest.get('metrics') or {}
+        db_info = manifest.get('database') or {}
+        from pathlib import Path as _Path
+        backup_id = _Path(res['backup_dir']).name
+        summary = {
+            'id': backup_id,
+            'manifest_sha256': res.get('manifest_sha256'),
+            'app_version': manifest.get('app_version'),
+            'created_at_bj': manifest.get('created_at_bj'),
+            'alembic_revision': db_info.get('alembic_revision'),
+            'total_bytes': metrics.get('total_bytes'),
+            'file_count': metrics.get('file_count'),
+        }
+        from . import v3_relational as _v3r
+        with Session.begin() as s:
+            _v3r.sync_backup_record_v3(s, {**summary, 'created_at_utc': manifest.get('created_at_utc')})
+            s.add(Audit(action='backup_create', target=backup_id, details={'owner': owner, 'total_bytes': metrics.get('total_bytes'), 'file_count': metrics.get('file_count')}))
+        return {'ok': True, **summary}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f'本地备份失败：{exc}') from exc
+    finally:
+        _BACKUP_LOCK.release()
+
 
 @workspace_router.get('/api/news/overview')
 def news_overview():

@@ -6,15 +6,16 @@ import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/comp
 import { CanvasRenderer } from 'echarts/renderers'
 import { api } from './api'
 import { ASSET_TYPE_LABELS, formatDateTime, formatFlexibleNumber } from './holdings'
-import { PortfolioLiveChartCard } from './PortfolioLiveChartCard'
+import { CalendarAlertBanner, PortfolioLiveChartCard } from './PortfolioLiveChartCard'
 import { resolveAssetDisplay, type ResearchProfile } from './researchProfiles'
+import type { CalendarCoverageAlert } from './PortfolioLiveChartCard'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
 type CalendarDaySummary = {
   date: string
   currency: string
-  status: 'final' | 'provisional' | 'partial' | 'missing' | 'closed' | 'empty' | 'future'
+  status: 'final' | 'provisional' | 'partial' | 'missing' | 'closed' | 'empty' | 'future' | 'degraded'
   is_provisional: boolean
   is_estimated: boolean
   pnl: string | null
@@ -66,6 +67,8 @@ type CalendarMonthResponse = {
   flat_days?: number
   days: CalendarDaySummary[]
   last_job_run: { last_run_at?: string; dates?: string[]; updated_records?: number } | null
+  calendar_alerts?: CalendarCoverageAlert[]
+  calendar_degraded?: boolean
 }
 
 type CalendarCurrencyRow = {
@@ -139,9 +142,12 @@ type CalendarDayDetail = {
   display_currency?: string
   currency: string
   timezone: string
-  status: 'final' | 'provisional' | 'partial' | 'missing' | 'closed' | 'empty' | 'future'
+  status: 'final' | 'provisional' | 'partial' | 'missing' | 'closed' | 'empty' | 'future' | 'degraded'
   is_provisional: boolean
   is_estimated: boolean
+  calendar_degraded?: boolean
+  settlement_allowed?: boolean
+  calendar_alerts?: CalendarCoverageAlert[]
   opening_total?: string | null
   closing_total?: string | null
   is_complete_portfolio?: boolean
@@ -263,6 +269,7 @@ function pnlTone(val: string | null | undefined): string {
 
 function statusBadgeLabel(status: string, isProvisional: boolean, isEstimated: boolean): string | null {
   if (status === 'future') return null
+  if (status === 'degraded') return '降级'
   if (status === 'closed') return '休市'
   if (status === 'missing') return '缺失'
   if (status === 'partial') return '部分'
@@ -684,6 +691,14 @@ export function PnlCalendar({
           按各时点汇率折算为 {activeCurrency}（含汇率波动影响）；默认展示剔除外部转入/定投本金后的「净收益」。北京时间每小时 05 分自动计算，晚间 19:30–23:00 每 15 分钟自动复查场外基金官方净值；ETF 联接基金在 15:00 收盘后优先展示「收盘估值（暂估）」，官方净值公布后自动转正。
           {monthData?.last_job_run?.last_run_at ? ` 最近更新：${formatDateTime(monthData.last_job_run.last_run_at)}。` : ''}
         </div>
+        {monthData?.calendar_alerts && monthData.calendar_alerts.length > 0 && (
+          <CalendarAlertBanner
+            alerts={monthData.calendar_alerts}
+            degraded={monthData.calendar_degraded}
+            onChecked={() => { void loadMonth(month, activeCurrency, true) }}
+            marginTop={8}
+          />
+        )}
       </section>
 
       <section className="card pnl-cal-grid-card">

@@ -677,14 +677,27 @@ def test_p1_curve_gap_breakpoints_vs_trusted_backfill_and_closed_sessions(client
     assert any(p['backfilled'] for p in view_bf['points'])
     assert all(p['gap_before'] is False for p in view_bf['points'])
 
-    # Now backend goes offline again from 10:45 -> 11:25 with NO bars recovered -> genuine breakpoint!
+    # Now backend goes offline again from 10:45 -> 11:25 with NO bars recovered in 10:50..11:20.
+    # P3-A: If upstream ONLY returns stale 10:45 cache, backend MUST NOT fabricate a fake 11:25 point!
     t_1125 = datetime(2026, 12, 18, 11, 25, 0, tzinfo=BJ_TZ).astimezone(timezone.utc)
     monkeypatch.setattr(pnl_calendar, 'now', lambda: t_1125)
     monkeypatch.setattr(fx_mod, 'now', lambda: t_1125)
     monkeypatch.setattr(portfolio_live, 'now', lambda: t_1125)
     portfolio_live._clear_shared_quote_cache()
-    # Yahoo only has bars up to 10:45 (missing 10:50..11:20)
     monkeypatch.setattr(pnl_calendar, 'fetch_yahoo_intraday', lambda sym, range_str='10d': (bars_1045, Decimal('1.068')))
+    with Session.begin() as s:
+        doc_stale = portfolio_live.sample_and_persist_live_day(s, 'legacy', target_day=d18, force_live=True, allow_network=True)
+        view_stale = portfolio_live._convert_stored_live_doc(doc_stale, 'CNY')
+    assert view_stale['points'][-1]['ts'] == int(t_1045.timestamp())
+    assert view_stale['data_quality']['gap_segments'] == []
+    assert any('未生成虚假行情点' in w for w in view_stale['data_quality']['stale_warnings'])
+
+    # Now upstream resumes with a FRESH quote at 11:25 (still missing 10:50..11:20) -> genuine 40m gap breakpoint!
+    bars_1125_gap = list(bars_1045) + [
+        (datetime(2026, 12, 18, 11, 25, 0, tzinfo=BJ_TZ), Decimal('1.080')),
+    ]
+    portfolio_live._clear_shared_quote_cache()
+    monkeypatch.setattr(pnl_calendar, 'fetch_yahoo_intraday', lambda sym, range_str='10d': (bars_1125_gap, Decimal('1.068')))
     with Session.begin() as s:
         doc_gap = portfolio_live.sample_and_persist_live_day(s, 'legacy', target_day=d18, force_live=True, allow_network=True)
         view_gap = portfolio_live._convert_stored_live_doc(doc_gap, 'CNY')

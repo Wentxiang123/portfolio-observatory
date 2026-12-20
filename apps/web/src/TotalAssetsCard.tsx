@@ -57,13 +57,10 @@ export function TotalAssetsCard({
     const convertedHoldings: string[] = []
     const convertedCash: string[] = []
     const missingFxCurrencies: string[] = []
-    let totalHoldingCount = 0
-    let allValuationComplete = true
+    const totalHoldingCount = groups.reduce((acc, g) => acc + g.count, 0)
+    const allValuationComplete = groups.every((g) => g.complete)
 
     const breakdown = groups.map((g) => {
-      totalHoldingCount += g.count
-      if (!g.complete) allValuationComplete = false
-
       const rate = getFxCrossRate(g.currency, targetCur, rates)
       const totalConv = convertCurrencyAmount(g.total_value, g.currency, targetCur, rates)
       const marketConv = convertCurrencyAmount(g.market_value, g.currency, targetCur, rates)

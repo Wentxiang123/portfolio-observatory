@@ -727,10 +727,36 @@ def _extract_json(text: str) -> tuple[list[dict[str, Any]], list[str]]:
 
 def _extract_pdf(blob: bytes, default_currency: str) -> tuple[list[dict[str, Any]], list[str]]:
     import pdfplumber
+    from .moomoo_pdf import is_moomoo_english_statement, parse_moomoo_english_statement_pages
     notes: list[str] = []
     with pdfplumber.open(io.BytesIO(blob)) as pdf:
         if len(pdf.pages) > 60:
             raise HTTPException(422, '单次 PDF 最多支持 60 页，请拆分后导入。')
+        page_texts = [p.extract_text() or '' for p in pdf.pages if hasattr(p, 'extract_text')]
+        if page_texts and is_moomoo_english_statement(page_texts):
+            mm = parse_moomoo_english_statement_pages(page_texts, account_currency=default_currency)
+            out: list[dict[str, Any]] = []
+            for idx, r in enumerate(mm.get('rows') or [], 1):
+                ev = r.get('evidence') or {}
+                out.append({
+                    '_row_no': idx,
+                    'symbol': r['symbol'],
+                    'currency': r['currency'],
+                    'asset_type': 'stock',
+                    'market': str(ev.get('market') or 'US'),
+                    'action': 'buy' if r['kind'] == 'BUY' else 'sell',
+                    'occurred_at': r['occurred_at'],
+                    'quantity': r['quantity'],
+                    'price': r['price'],
+                    'amount': str(ev.get('amount') or ''),
+                    'fee': r['fee'],
+                    'external_ref': r['source_id'],
+                    'note': f"moomoo PDF {ev.get('direction') or r['kind']} (page {ev.get('page')})",
+                })
+            mm_notes = list(mm.get('notes') or [])
+            for ri in mm.get('reconciliation_issues') or []:
+                mm_notes.append(f'核对警告：{ri}')
+            return out, mm_notes
         okx_records: list[dict[str, Any]] = []
         generic_matrices: list[list[list[Any]]] = []
         for page_no, page in enumerate(pdf.pages, 1):

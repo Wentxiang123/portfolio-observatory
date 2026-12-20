@@ -42,6 +42,11 @@ def _get_fx_http_client() -> httpx.Client:
 
 
 def _http_get_json(url: str, timeout: int = 5) -> dict:
+    from .market_data.gateway import ALLOWED_HOSTS, fetch_json
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or '').lower()
+    if host in ALLOWED_HOSTS:
+        return fetch_json(url, timeout=float(timeout), cache_ttl=2.0)
     resp = _get_fx_http_client().get(
         url,
         timeout=httpx.Timeout(float(timeout), connect=min(3.0, float(timeout))),
@@ -194,6 +199,8 @@ def _save_cached_fx(snapshot: dict) -> None:
             set_={'value': snapshot},
         )
         s.execute(stmt)
+        from . import v3_relational as _v3r
+        _v3r.sync_fx_snapshot_v3(s, snapshot)
         if hist_snapshot['rates']:
             hstmt = insert(Setting).values(key=f'{FX_HIST_PREFIX}{today_bj}', value=hist_snapshot)
             hstmt = hstmt.on_conflict_do_update(
@@ -201,6 +208,7 @@ def _save_cached_fx(snapshot: dict) -> None:
                 set_={'value': hist_snapshot},
             )
             s.execute(hstmt)
+            _v3r.sync_fx_snapshot_v3(s, hist_snapshot)
 
 
 def _fetch_okx_historical_stablecoin_rate(inst_id: str, target_day: date) -> str | None:
@@ -272,6 +280,8 @@ def save_historical_fx_day(session, target_day: date, snapshot: dict) -> None:
     stmt = insert(Setting).values(key=key, value=snapshot)
     stmt = stmt.on_conflict_do_update(index_elements=['key'], set_={'value': snapshot})
     session.execute(stmt)
+    from . import v3_relational as _v3r
+    _v3r.sync_fx_snapshot_v3(session, snapshot)
 
 
 def get_historical_fx_rates(session, target_day: date, *, allow_fetch: bool = False) -> dict | None:

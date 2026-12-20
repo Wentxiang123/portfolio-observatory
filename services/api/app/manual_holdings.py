@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased
 from .db import Account, HoldingLink, Instrument, ManualSnapshot, ManualSubmission, Quote, Setting, now, request_owner
 from .domain import compute
 from . import market as market_mod
+from . import market_sessions
 
 
 AssetCode = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r'^[A-Za-z0-9._:/-]{1,40}$')]
@@ -606,7 +607,11 @@ def save_batch(session, body, load_rows):
             fields['cost'] = effective_input_cost
         fields['account_id'] = resolved_id
         choice = item.source_choice if item.symbol in ledger_symbols.get(resolved_id, set()) and not item.archived else None
-        session.add(ManualSnapshot(**fields, source_choice=choice))
+        snap_row = ManualSnapshot(**fields, source_choice=choice)
+        session.add(snap_row)
+        session.flush()
+        from . import v3_relational as _v3r
+        _v3r.sync_position_baseline_v3(session, snap_row, currency=item.currency)
     session.add(ManualSubmission(request_id=request_id, digest=digest, saved=len(body.items)))
     return {'saved': len(body.items), 'replayed': False}
 
@@ -639,8 +644,11 @@ def delete_manual_holding(session, body: ManualDeleteInput, load_rows):
         ManualSnapshot.account_id == body.account_id,
         ManualSnapshot.symbol == body.symbol,
     )))
+    deleted_ids = [row.id for row in rows]
     for row in rows:
         session.delete(row)
+    from . import v3_relational as _v3r
+    _v3r.delete_position_baselines_v3(session, deleted_ids)
 
     has_ledger = bool(
         acc is not None
@@ -880,27 +888,24 @@ def evaluate_reference_quote(
     elif kind in {'stock', 'etf'} and mkt in market_mod.MARKETS:
         probe = SimpleNamespace(asset_type=kind, market=mkt, error=None)
         state = market_mod.market_state(probe, stamp)
-        try:
-            if state == '交易中':
-                expected = stamp
-            else:
-                expected = market_mod.calendar(mkt).previous_close(
-                    pd.Timestamp(stamp).floor('min') + pd.Timedelta(minutes=1)
-                ).to_pydatetime()
-            stale = quote_row.as_of < expected - timedelta(minutes=30)
-        except (ValueError, IndexError, KeyError):
-            stale = stamp - quote_row.as_of > timedelta(days=4)
+        sess = market_sessions.get_session_info(mkt, stamp)
+        if sess.get('is_anomaly'):
+            stale = True
+        else:
+            expected = stamp if sess.get('is_open') else (sess.get('session_end_utc') or sess.get('session_close_utc'))
+            stale = (expected is None) or (quote_row.as_of < expected - timedelta(minutes=30))
+        is_open_state = bool(sess.get('is_open'))
         if manual_entry:
             if stale:
                 freshness = '手动参考价已过期（早于最近交易日收盘），未用于估算与对账'
-            elif state == '交易中':
+            elif is_open_state:
                 freshness = '手动输入参考价 · 交易时段有效'
             else:
                 freshness = '手动输入参考价 · 休市/最近交易日有效'
         else:
             if stale:
                 freshness = '参考行情已过期（早于最近交易日收盘），未用于估算与对账'
-            elif state == '交易中':
+            elif is_open_state:
                 freshness = '交易时段参考行情'
             else:
                 freshness = '休市 · 最近交易日收盘参考'
@@ -1440,16 +1445,15 @@ def _aggregate_assets(positions):
             total_profit = first['profit']
             total_return = first['return']
             profit_kind = first['profit_kind']
-        elif all(r['profit_kind'] == 'holding' and r['profit'] is not None for r in rows):
-            pnl = sum((Decimal(r['profit']) for r in rows), Decimal(0))
-            total_profit = decimal_text(pnl)
-            total_return = decimal_text(pnl / total_cost) if (all_cost and total_cost is not None and total_cost > 0) else None
-            profit_kind = 'holding'
-        elif value_complete and all_cost:
-            pnl = total_value - total_cost
-            total_profit = decimal_text(pnl)
-            total_return = decimal_text(pnl / total_cost) if total_cost > 0 else None
-            profit_kind = 'holding'
+        elif all(r['profit_kind'] == 'holding' and r['profit'] is not None for r in rows) or (value_complete and all_cost):
+            from .holding_timeline import compute_holding_pnl_and_return
+            total_profit, total_return, profit_kind = compute_holding_pnl_and_return(
+                rows=rows,
+                total_value=total_value,
+                total_cost=total_cost,
+                value_complete=value_complete,
+                all_cost=all_cost,
+            )
         else:
             total_return = None
             kinds = {r['profit_kind'] for r in rows}
@@ -1596,6 +1600,8 @@ def save_cash_balance(session, body: CashBalanceInput):
     else:
         values[body.currency] = decimal_text(Decimal(body.amount))
     record.value = values
+    from . import v3_relational as _v3r
+    _v3r.sync_cash_balance_v3(session, key[len('portfolio_cash:'):], body.currency, values.get(body.currency))
     return {'currency': body.currency, 'amount': values.get(body.currency)}
 
 

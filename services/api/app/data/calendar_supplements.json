@@ -1,0 +1,15 @@
+{
+  "_schema": {
+    "description": "Official local exchange calendar supplements keyed by MIC (e.g. XSHG). Add official holiday schedules only from verified exchange announcements.",
+    "example": {
+      "XSHG": {
+        "source": "上海证券交易所官方休市安排",
+        "official_url": "https://www.sse.com.cn/",
+        "coverage_end": "2027-12-31",
+        "holidays": ["2027-01-01"],
+        "extra_sessions": [],
+        "half_days": {}
+      }
+    }
+  }
+}

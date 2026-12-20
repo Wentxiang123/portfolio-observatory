@@ -15,27 +15,25 @@ def run_calendar_job(*, owner: str, days: int = DEFAULT_BACKFILL_DAYS):
         with Session.begin() as session:
             from . import feeder_error_review as fer
             from .position_events import scan_dca_executions
-            from .portfolio_live import _notify_subscribers, sample_and_persist_live_day
+            from .portfolio_live import sample_and_persist_live_day
             dca_meta = scan_dca_executions(session, owner, allow_network=True)
             meta = refresh_calendar_range(session, owner=owner, target_dates=dates)
             try:
-                yesterday = today - timedelta(days=1)
-                if yesterday in dates:
-                    sample_and_persist_live_day(
-                        session, owner, target_day=yesterday,
+                with session.begin_nested():
+                    yesterday = today - timedelta(days=1)
+                    if yesterday in dates:
+                        sample_and_persist_live_day(
+                            session, owner, target_day=yesterday,
+                            force_live=False, allow_network=True, sync_calendar_on_settle=False,
+                        )
+                    live_doc = sample_and_persist_live_day(
+                        session, owner, target_day=today,
                         force_live=False, allow_network=True, sync_calendar_on_settle=False,
+                        review_backfill_out=backfill_ctx,
                     )
-                live_doc = sample_and_persist_live_day(
-                    session, owner, target_day=today,
-                    force_live=False, allow_network=True, sync_calendar_on_settle=False,
-                    review_backfill_out=backfill_ctx,
-                )
-                live_meta = {'date': live_doc['date'], 'seq': live_doc['latest_seq']}
+                    live_meta = {'date': live_doc['date'], 'seq': live_doc['latest_seq']}
             except Exception:
                 live_meta = None
-        # Notify SSE clients strictly AFTER transaction commit!
-        if live_meta is not None:
-            _notify_subscribers(owner, {'type': 'update', 'date': live_meta['date'], 'seq': live_meta['seq']})
         if backfill_ctx.get('fund_details'):
             fer.trigger_background_daily_backfill(
                 owner,

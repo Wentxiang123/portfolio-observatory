@@ -386,9 +386,10 @@ def test_a3_zero_outbound_network_on_news_and_research_reads(client, monkeypatch
     def forbid_network(*args, **kwargs):
         raise AssertionError('Outbound network request is strictly forbidden during local news/research reads')
 
+    from app.market_data import gateway as gw_mod
+
     monkeypatch.setattr(urllib.request, 'urlopen', forbid_network)
-    monkeypatch.setattr(main_mod, 'urlopen', forbid_network)
-    monkeypatch.setattr(market_mod, 'urlopen', forbid_network)
+    monkeypatch.setattr(gw_mod, 'get_http_client', forbid_network)
 
     assert c.get('/api/dashboard/all').status_code == 200
     assert c.get('/api/news/overview').status_code == 200

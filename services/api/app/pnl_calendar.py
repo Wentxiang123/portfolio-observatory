@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
+from functools import lru_cache
 import json
 from hashlib import sha256
 import re
@@ -22,12 +23,15 @@ from urllib.parse import quote as urlquote
 from zoneinfo import ZoneInfo
 
 import httpx
+import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .db import Event, ManualSnapshot, Setting, Session, now, request_owner
+from . import market as market_mod
+from . import market_sessions
 from . import fx as fx_mod
 from .manual_holdings import EQUITY_MARKETS, build_holding_view, decimal_text, parse_unassigned_currency, source_free_discriminator
 from .news_desk import require_active_owner
@@ -142,80 +146,73 @@ _HTTP_CLIENT: httpx.Client | None = None
 
 
 def _get_http_client() -> httpx.Client:
-    global _HTTP_CLIENT
-    with _HTTP_CLIENT_LOCK:
-        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
-            _HTTP_CLIENT = httpx.Client(
-                timeout=httpx.Timeout(HTTP_TIMEOUT_SEC, connect=3.5),
-                limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
-                follow_redirects=True,
-                headers={'User-Agent': 'Mozilla/5.0 PortfolioObservatory/0.4'},
-            )
-        return _HTTP_CLIENT
+    from .market_data import gateway as _gw
+    return _gw.get_http_client()
+
+
+def get_http_client() -> httpx.Client:
+    """Public pooled HTTP client accessor (delegates to shared market_data.gateway)."""
+    return _get_http_client()
 
 
 def _http_get_json(url: str, timeout: int = HTTP_TIMEOUT_SEC, *, extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
-    headers = {'Accept': 'application/json, */*'}
-    if extra_headers:
-        headers.update(extra_headers)
-    resp = _get_http_client().get(url, headers=headers, timeout=httpx.Timeout(float(timeout), connect=min(3.5, float(timeout))))
-    resp.raise_for_status()
-    raw = resp.content
-    if len(raw) > 4 * 1024 * 1024:
-        raise ValueError('行情响应体积超出限制')
-    return json.loads(raw.decode('utf-8-sig'))
+    from .market_data import gateway as _gw
+    referer = (extra_headers or {}).get('Referer')
+    return _gw.fetch_json(url, referer=referer, timeout=float(timeout))
 
 
 def _to_decimal(val: Any) -> Decimal | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        d = Decimal(str(val))
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-    if not d.is_finite():
-        return None
-    return d
+    from . import valuation_core as _vc
+    return _vc.to_decimal(val)
 
 
 def _fmt_money(d: Decimal | None, places: int = 8) -> str | None:
-    if d is None:
-        return None
-    q = Decimal(10) ** -places
-    rounded = d.quantize(q)
-    return decimal_text(rounded)
+    from . import valuation_core as _vc
+    return _vc.fmt_money(d, places)
 
 
 def _resolve_yahoo_symbol(asset: dict[str, Any]) -> str | None:
     market = str(asset.get('market') or '').upper()
-    if market not in EQUITY_MARKETS:
+    if market not in EQUITY_MARKETS and market not in market_sessions.YAHOO_MARKETS:
         return None
     raw = str(asset.get('market_symbol') or asset.get('symbol') or '').strip().upper()
     if not raw:
         return None
     if market == 'US':
-        return raw.replace('.', '-')
+        return raw.replace('.', '-') if not raw.startswith('^') and '=' not in raw else raw
     if market == 'HK':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-3] if raw.endswith('.HK') else raw
         if base.isdigit() and int(base) > 0:
             return f'{str(int(base)).zfill(4)}.HK'
         return raw if raw.endswith('.HK') else None
     if market == 'CN_SH':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-3] if raw.endswith(('.SS', '.SH')) else raw
         return f'{base}.SS' if len(base) == 6 and base.isdigit() else None
     if market == 'CN_SZ':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-3] if raw.endswith('.SZ') else raw
         return f'{base}.SZ' if len(base) == 6 and base.isdigit() else None
     if market == 'JP':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-2] if raw.endswith('.T') else raw
         return f'{base}.T' if len(base) == 4 and base.isdigit() else None
     if market == 'GB':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-2] if raw.endswith('.L') else raw
         return f'{base}.L' if base else None
     if market == 'MY':
+        if raw.startswith('^'):
+            return raw
         base = raw[:-3] if raw.endswith('.KL') else raw
         return f'{base}.KL' if base else None
-    return None
+    return raw
 
 
 def _resolve_okx_inst_id(asset: dict[str, Any]) -> str | None:
@@ -296,16 +293,9 @@ def fetch_eastmoney_fund_nav_history(code: str, *, include_full_history: bool = 
         navs_by_day = merged
     elif include_full_history or not navs_by_day:
         try:
-            url = f'https://fund.eastmoney.com/pingzhongdata/{code}.js'
-            resp = _get_http_client().get(
-                url,
-                headers={'Accept': 'application/javascript, text/javascript, */*'},
-                timeout=httpx.Timeout(HTTP_TIMEOUT_SEC, connect=3.5),
-            )
-            resp.raise_for_status()
-            raw = resp.content
-            if len(raw) <= 4 * 1024 * 1024:
-                text = raw.decode('utf-8-sig', errors='replace')
+            from .market_data import gateway as _gw
+            text = _gw.fetch_eastmoney_pingzhong(code, timeout=float(HTTP_TIMEOUT_SEC), cache_ttl=60.0)
+            if len(text.encode('utf-8')) <= 4 * 1024 * 1024:
                 m = re.search(r'Data_netWorthTrend\s*=\s*(\[.*?\])\s*;', text, re.S)
                 if m:
                     pz_map: dict[date, Decimal] = {}
@@ -353,15 +343,8 @@ def _price_at_or_before(bars: list[tuple[datetime, Decimal]], cutoff_bj: datetim
 
 
 def _parse_iso_bj(val: Any) -> datetime | None:
-    if not val:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(val).replace('Z', '+00:00'))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=BJ_TZ)
-        return dt.astimezone(BJ_TZ)
-    except ValueError:
-        return None
+    from . import valuation_core as _vc
+    return _vc.parse_iso_bj(val)
 
 
 def _divide_fixed_shares(snapshot_value: Decimal, snapshot_price: Decimal) -> Decimal:
@@ -539,13 +522,71 @@ def get_etf_corporate_action(
     return {'dividend': Decimal(0), 'source': None, 'evidence_url': None, 'conflict': False, 'reason': None}
 
 
-def fetch_yahoo_intraday(symbol: str, range_str: str = '10d') -> tuple[list[tuple[datetime, Decimal]], Decimal | None]:
-    """Fetch unadjusted 5m intraday close bars from Yahoo Finance and cache div/split events.
+def _infer_yahoo_market(
+    symbol: str,
+    exchange_tz_name: str | None = None,
+    *,
+    instrument_type: str | None = None,
+    hint_market: str | None = None,
+) -> str | None:
+    return market_sessions.infer_market(
+        symbol,
+        hint_market=hint_market,
+        exchange_timezone=exchange_tz_name,
+        instrument_type=instrument_type,
+    )
+
+
+def _exchange_session_bounds_utc(
+    mkt: str,
+    local_day: date,
+) -> tuple[datetime, datetime | None, datetime | None, datetime] | None:
+    """Return `(open_utc, break_start_utc, break_end_utc, close_utc)` for `(mkt, local_day)`, or None if holiday/weekend."""
+    b = market_sessions.get_session_bounds_utc(mkt, local_day)
+    if b is None:
+        return None
+    return b.open_utc, b.break_start_utc, b.break_end_utc, b.close_utc
+
+
+def _clamp_yahoo_bar_end_utc(
+    dt_utc: datetime,
+    *,
+    is_5m_aligned: bool,
+    mkt: str | None,
+    interval_sec: int | None = None,
+    auction_extension_until_utc: datetime | None = None,
+    symbol: str | None = None,
+    now_utc: datetime | None = None,
+) -> datetime | None:
+    """Clamp/filter a Yahoo regular-session bar/tick timestamp via unified `market_sessions`."""
+    eff_iv = interval_sec if interval_sec is not None else (300 if is_5m_aligned else 0)
+    return market_sessions.clamp_bar_end_utc(
+        dt_utc,
+        mkt=mkt,
+        interval_sec=eff_iv,
+        is_tick=(interval_sec is None and not is_5m_aligned),
+        auction_extension_until_utc=auction_extension_until_utc,
+        symbol=symbol,
+        now_utc=now_utc,
+    )
+
+
+def fetch_yahoo_intraday(
+    symbol: str,
+    range_str: str = '10d',
+    *,
+    interval: str = '5m',
+) -> tuple[list[tuple[datetime, Decimal]], Decimal | None]:
+    """Fetch unadjusted intraday close bars (5m or 1m) from Yahoo Finance and cache div/split events.
 
     Fails over quickly from query1 to query2 on fast connect/HTTP errors without doubling read timeouts.
+    Clamps/filters bar end timestamps strictly via `market_sessions` (honoring HK CAS +8..10m incl. half-days,
+    LSE closing auction +5m & evidenced extension, CN weekday degraded hours, and non-equity =F/=X/crypto).
     Returns (sorted [(bj_datetime, close_price), ...], chart_previous_close).
     """
-    qs = f'{urlquote(symbol, safe="")}?interval=5m&range={range_str}&includePrePost=false&events=div%2Csplit'
+    eff_interval = interval if interval in {'1m', '5m'} else '5m'
+    iv_sec = 60 if eff_interval == '1m' else 300
+    qs = f'{urlquote(symbol.strip(), safe="")}?interval={eff_interval}&range={range_str}&includePrePost=false&events=div%2Csplit'
     url1 = f'https://query1.finance.yahoo.com/v8/finance/chart/{qs}'
     try:
         payload = _http_get_json(url1, timeout=HTTP_TIMEOUT_SEC)
@@ -563,28 +604,87 @@ def fetch_yahoo_intraday(symbol: str, range_str: str = '10d') -> tuple[list[tupl
     res = results[0] or {}
     meta = res.get('meta') or {}
     prev_close = _to_decimal(meta.get('chartPreviousClose') or meta.get('previousClose'))
+    ex_mkt = _infer_yahoo_market(
+        symbol,
+        meta.get('exchangeTimezoneName'),
+        instrument_type=meta.get('instrumentType'),
+    )
     # Always cache parsed events (including empty events) so downstream callers don't make a 2nd serial HTTP call
     _YAHOO_EVENTS_CACHE[symbol.strip().upper()] = (now(), _parse_yahoo_events(res.get('events')))
     timestamps = res.get('timestamp') or []
     quote_list = ((res.get('indicators') or {}).get('quote') or [{}])
     closes = (quote_list[0] or {}).get('close') or []
+    cur_bj_now = bj_now()
+    cur_utc_now = cur_bj_now.astimezone(timezone.utc)
+    ex_tz = (
+        ZoneInfo(market_sessions.ALL_CALENDAR_MARKETS[ex_mkt][1])
+        if ex_mkt in market_sessions.ALL_CALENDAR_MARKETS
+        else None
+    )
+    ext_until = market_sessions.extract_auction_extension_evidence(meta, ex_mkt, cur_utc_now)
+    ext_local_day: date | None = None
+    if ext_until is not None and ex_tz is not None:
+        ext_local_day = ext_until.astimezone(ex_tz).date()
+        market_sessions.record_auction_extension_evidence(symbol, ext_local_day, ext_until)
     bars: list[tuple[datetime, Decimal]] = []
     for ts, close_val in zip(timestamps, closes):
         price = _to_decimal(close_val)
         if price is None or price <= 0:
             continue
-        dt_bj = datetime.fromtimestamp(int(ts), timezone.utc).astimezone(BJ_TZ)
-        if dt_bj <= bj_now():
-            end = dt_bj + timedelta(minutes=5, microseconds=-1) if int(ts) % 300 == 0 else dt_bj
-            bars.append((min(end, bj_now()), price))
-    # Append latest live regularMarketPrice spot tick when newer than the last 5m candle (avoids 5m lag!)
+        ts_i = int(ts)
+        dt_utc = datetime.fromtimestamp(ts_i, timezone.utc)
+        dt_bj = dt_utc.astimezone(BJ_TZ)
+        if dt_bj > cur_bj_now:
+            continue
+        bar_ext = (
+            ext_until
+            if (ext_until is not None and ex_tz is not None and dt_utc.astimezone(ex_tz).date() == ext_local_day)
+            else market_sessions.extract_auction_extension_evidence(meta, ex_mkt, dt_utc)
+        )
+        end_utc = _clamp_yahoo_bar_end_utc(
+            dt_utc,
+            is_5m_aligned=(eff_interval == '5m' and ts_i % 300 == 0),
+            mkt=ex_mkt,
+            interval_sec=iv_sec,
+            auction_extension_until_utc=bar_ext,
+            symbol=symbol,
+            now_utc=cur_utc_now,
+        )
+        if end_utc is None:
+            continue
+        end_bj = min(end_utc.astimezone(BJ_TZ), cur_bj_now)
+        if bars and bars[-1][0] == end_bj:
+            bars[-1] = (end_bj, price)
+        else:
+            bars.append((end_bj, price))
+    # Append latest live regularMarketPrice spot tick ONLY when inside regular session / closing auction / official close
     rmp = _to_decimal(meta.get('regularMarketPrice'))
     rmt = meta.get('regularMarketTime')
     if rmp is not None and rmp > 0 and rmt is not None:
         try:
-            rmt_bj = datetime.fromtimestamp(int(rmt), timezone.utc).astimezone(BJ_TZ)
-            if rmt_bj <= bj_now() + timedelta(seconds=60) and (not bars or rmt_bj > bars[-1][0]):
-                bars.append((min(rmt_bj, bj_now()), rmp))
+            rmt_utc = datetime.fromtimestamp(int(rmt), timezone.utc)
+            rmt_ext = (
+                ext_until
+                if (ext_until is not None and ex_tz is not None and rmt_utc.astimezone(ex_tz).date() == ext_local_day)
+                else market_sessions.extract_auction_extension_evidence(meta, ex_mkt, rmt_utc)
+            )
+            rmt_clamped_utc = _clamp_yahoo_bar_end_utc(
+                rmt_utc,
+                is_5m_aligned=False,
+                mkt=ex_mkt,
+                interval_sec=0,
+                auction_extension_until_utc=rmt_ext,
+                symbol=symbol,
+                now_utc=cur_utc_now,
+            )
+            if rmt_clamped_utc is not None:
+                rmt_bj = rmt_clamped_utc.astimezone(BJ_TZ)
+                if rmt_bj <= cur_bj_now + timedelta(seconds=60):
+                    eff_rmt_bj = min(rmt_bj, cur_bj_now)
+                    if not bars or eff_rmt_bj > bars[-1][0]:
+                        bars.append((eff_rmt_bj, rmp))
+                    elif eff_rmt_bj == bars[-1][0]:
+                        bars[-1] = (eff_rmt_bj, rmp)
         except Exception:
             pass
     bars.sort(key=lambda item: item[0])
@@ -669,31 +769,9 @@ def _ledger_quantity_timeline(
     day_start: datetime,
     day_end: datetime,
 ) -> tuple[Decimal, list[tuple[datetime, Decimal, Decimal | None]]]:
-    """Return (qty_at_day_start, [(event_dt_bj, qty_delta), ...]) for a ledger holding."""
-    rows = session.scalars(
-        select(Event)
-        .where(
-            Event.active == 1,
-            Event.account_id == account_id,
-            Event.symbol == symbol,
-            Event.occurred_at < day_end,
-            Event.kind.in_(['BUY', 'SELL', 'OPENING']),
-        )
-        .order_by(Event.occurred_at.asc())
-    ).all()
-    start_qty = Decimal(0)
-    intraday_deltas: list[tuple[datetime, Decimal, Decimal | None]] = []
-    for ev in rows:
-        qty = _to_decimal(ev.quantity) or Decimal(0)
-        delta = -qty if ev.kind == 'SELL' else qty
-        if ev.fee_currency == symbol:
-            delta -= ev.fee
-        ev_dt = ev.occurred_at.astimezone(BJ_TZ)
-        if ev_dt < day_start:
-            start_qty += delta
-        else:
-            intraday_deltas.append((ev_dt, delta, ev.price if ev.kind != 'OPENING' else None))
-    return max(start_qty, Decimal(0)), intraday_deltas
+    """Delegate to independent domain core `holding_timeline.ledger_quantity_timeline`."""
+    from .holding_timeline import ledger_quantity_timeline as _impl
+    return _impl(session, account_id, symbol, day_start, day_end)
 
 
 def _compute_asset_intraday_pnl(
@@ -702,53 +780,9 @@ def _compute_asset_intraday_pnl(
     start_qty: Decimal,
     intraday_deltas: list[tuple[Any, ...]] | None = None,
 ) -> tuple[Decimal, Decimal, list[dict[str, str]]]:
-    """Compute mark-to-market intraday cumulative PnL without counting principal changes as profit.
-
-    Supports deltas as (dt, dq), (dt, dq, price), or (dt, dq, price, fee).
-    Returns (final_pnl, end_price, points=[{'t': 'HH:MM', 'price': ..., 'pnl': ...}]).
-    """
-    deltas = sorted(intraday_deltas or [], key=lambda change: change[0])
-    delta_idx = 0
-    cur_qty = start_qty
-    prev_price = ref_price
-    cum_pnl = Decimal(0)
-    points: list[dict[str, str]] = []
-
-    def _apply_delta(event: tuple[Any, ...]) -> None:
-        nonlocal cur_qty, prev_price, cum_pnl
-        ev_price = event[2] if len(event) > 2 else None
-        ev_fee = event[3] if len(event) > 3 and event[3] is not None else Decimal(0)
-        if ev_price is not None:
-            cum_pnl += (ev_price - prev_price) * cur_qty
-            prev_price = ev_price
-        if ev_fee:
-            cum_pnl -= ev_fee
-        cur_qty = max(cur_qty + event[1], Decimal(0))
-
-    for dt_bj, price in day_bars:
-        while delta_idx < len(deltas) and deltas[delta_idx][0] <= dt_bj:
-            _apply_delta(deltas[delta_idx])
-            delta_idx += 1
-        cum_pnl += (price - prev_price) * cur_qty
-        prev_price = price
-        points.append({
-            't': dt_bj.strftime('%H:%M'),
-            'price': decimal_text(price),
-            'pnl': _fmt_money(cum_pnl, 6) or '0',
-        })
-
-    # Drain any intraday trade events occurring AFTER the final market bar on target_day
-    while delta_idx < len(deltas):
-        ev = deltas[delta_idx]
-        _apply_delta(ev)
-        delta_idx += 1
-        points.append({
-            't': ev[0].strftime('%H:%M'),
-            'price': decimal_text(prev_price),
-            'pnl': _fmt_money(cum_pnl, 6) or '0',
-        })
-
-    return cum_pnl, prev_price, points
+    """Delegate to independent domain core `holding_timeline.compute_asset_intraday_pnl`."""
+    from .holding_timeline import compute_asset_intraday_pnl as _impl
+    return _impl(ref_price, day_bars, start_qty, intraday_deltas)
 
 
 def _load_portfolio(session) -> dict[str, Any]:
@@ -864,7 +898,7 @@ def _collect_in_transit_currencies(session, owner: str, target_day: date) -> set
             if cur:
                 curs.add(cur)
     for act in load_position_actions(session, owner):
-        if act.get('reverted'):
+        if act.get('reverted') or act.get('record_only'):
             continue
         cur = str(act.get('currency') or '').upper()
         if not cur:
@@ -890,7 +924,7 @@ def _collect_in_transit_needed_funds(session, owner: str, target_day: date) -> s
     """Collect CN fund codes referenced by in-transit redemptions whose confirmed proceeds await official NAV."""
     codes: set[str] = set()
     for act in load_position_actions(session, owner):
-        if act.get('reverted'):
+        if act.get('reverted') or act.get('record_only'):
             continue
         if act.get('action_type') not in {'sell_cash', 'sell_withdraw'}:
             continue
@@ -926,7 +960,7 @@ def _augment_holding_view_with_day_liquidated_assets(
             if r.get('source') != 'ledger':
                 existing_rows.add((str(r.get('account_id') or ''), str(r.get('symbol') or '').upper()))
 
-    actions = [a for a in load_position_actions(session, owner) if not a.get('reverted')]
+    actions = [a for a in load_position_actions(session, owner) if not a.get('reverted') and not a.get('record_only')]
     sell_actions_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for act in actions:
         if act.get('action_type') in {'sell_cash', 'sell_withdraw'}:
@@ -1017,11 +1051,12 @@ def _manual_fund_cn_day_adjustments(
     day_buy_qty = Decimal(0)
     day_buy_amount = Decimal(0)
     day_buy_fee = Decimal(0)
+    day_buys: list[dict[str, Any]] = []
     day_sells: list[dict[str, Any]] = []
     has_day_activity = False
 
     for act in load_position_actions(session, owner):
-        if act.get('reverted'):
+        if act.get('reverted') or act.get('record_only'):
             continue
         if act.get('account_id') != account_id or str(act.get('symbol') or '').upper() != symbol.upper():
             continue
@@ -1049,10 +1084,30 @@ def _manual_fund_cn_day_adjustments(
             fee = _to_decimal(act.get('fee')) or Decimal(0)
             amt = _to_decimal(act.get('amount'))
             px = _to_decimal(act.get('price'))
+            occ_raw = act.get('occurred_at')
+            occ_dt = _parse_iso_bj(occ_raw)
+            has_intraday_time = bool(
+                occ_dt is not None
+                and occ_dt.date() == target_day
+                and isinstance(occ_raw, str)
+                and ('T' in occ_raw or ' ' in occ_raw)
+            )
+            occ_iso = occ_dt.isoformat() if occ_dt is not None else (str(occ_raw) if occ_raw else None)
             if at in {'buy_external', 'buy_cash'}:
+                eff_amt = amt if amt is not None else ((q * px) if px is not None else Decimal(0))
                 day_buy_qty += q
-                day_buy_amount += amt if amt is not None else ((q * px) if px is not None else Decimal(0))
+                day_buy_amount += eff_amt
                 day_buy_fee += fee
+                day_buys.append({
+                    'id': act.get('id'),
+                    'action_type': at,
+                    'qty': q,
+                    'price': px,
+                    'amount': eff_amt,
+                    'fee': fee,
+                    'occurred_at': occ_iso,
+                    'has_intraday_time': has_intraday_time,
+                })
             else:
                 st = act.get('settlement_status') or 'settled'
                 set_dt = None if st == 'in_transit' else _parse_iso_bj(act.get('settled_at') or act.get('occurred_at'))
@@ -1065,6 +1120,8 @@ def _manual_fund_cn_day_adjustments(
                     'amount': amt,
                     'fee': fee,
                     'settled_today': settled_today,
+                    'occurred_at': occ_iso,
+                    'has_intraday_time': has_intraday_time,
                 })
 
     return {
@@ -1072,6 +1129,7 @@ def _manual_fund_cn_day_adjustments(
         'day_buy_qty': day_buy_qty,
         'day_buy_amount': day_buy_amount,
         'day_buy_fee': day_buy_fee,
+        'day_buys': day_buys,
         'day_sells': day_sells,
         'has_day_activity': has_day_activity,
     }
@@ -1084,48 +1142,180 @@ def _evaluate_fund_cn_day_position(
     cur_nav: Decimal,
     adj: dict[str, Any],
 ) -> tuple[Decimal, Decimal, Decimal, Decimal, dict[str, Decimal]]:
-    """Shared FUND_CN opening/closing/PnL calculator honoring effective-day subscriptions & redemptions.
+    """Delegate to independent domain core `holding_timeline.evaluate_fund_cn_day_position`."""
+    from .holding_timeline import evaluate_fund_cn_day_position as _impl
+    return _impl(start_qty=start_qty, ref_nav=ref_nav, cur_nav=cur_nav, adj=adj)
 
-    Returns (open_v, close_v, asset_pnl, end_qty, effective_day_sell_proceeds_map).
+
+def _normalize_fund_cn_adj_events(
+    adj: dict[str, Any],
+    target_day: date,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize buys and sells from `adj`, extracting valid intraday timestamps when present."""
+    raw_buys = adj.get('day_buys')
+    buys: list[dict[str, Any]] = []
+    if raw_buys is not None:
+        for b in raw_buys:
+            occ_dt = _parse_iso_bj(b.get('occurred_at')) if b.get('has_intraday_time') else None
+            ev_ts = int(occ_dt.timestamp()) if (occ_dt is not None and occ_dt.date() == target_day) else None
+            buys.append({**b, '_ev_ts': ev_ts})
+    else:
+        b_qty = adj.get('day_buy_qty') or Decimal(0)
+        b_amt = adj.get('day_buy_amount') or Decimal(0)
+        b_fee = adj.get('day_buy_fee') or Decimal(0)
+        if b_qty != 0 or b_amt != 0 or b_fee != 0:
+            buys.append({
+                'qty': b_qty, 'amount': b_amt, 'fee': b_fee,
+                'has_intraday_time': False, '_ev_ts': None,
+            })
+
+    sells: list[dict[str, Any]] = []
+    for s in adj.get('day_sells') or []:
+        occ_dt = _parse_iso_bj(s.get('occurred_at')) if s.get('has_intraday_time') else None
+        ev_ts = int(occ_dt.timestamp()) if (occ_dt is not None and occ_dt.date() == target_day) else None
+        sells.append({**s, '_ev_ts': ev_ts})
+    return buys, sells
+
+
+def _slice_fund_cn_adj_at(
+    adj: dict[str, Any],
+    buys: list[dict[str, Any]],
+    sells: list[dict[str, Any]],
+    ts: int,
+    *,
+    include_daily: bool = True,
+) -> dict[str, Any]:
+    """Slice cumulative active effective-day buys/sells at `ts` without future lookahead."""
+    active_buys = [
+        b for b in buys
+        if (b['_ev_ts'] is None and include_daily) or (b['_ev_ts'] is not None and b['_ev_ts'] <= ts)
+    ]
+    active_sells = [
+        s for s in sells
+        if (s['_ev_ts'] is None and include_daily) or (s['_ev_ts'] is not None and s['_ev_ts'] <= ts)
+    ]
+    b_qty = Decimal(0)
+    b_amt = Decimal(0)
+    b_fee = Decimal(0)
+    for b in active_buys:
+        q = b.get('qty') or Decimal(0)
+        amt = b.get('amount')
+        px = b.get('price')
+        b_qty += q
+        b_amt += amt if amt is not None else ((q * px) if px is not None else Decimal(0))
+        b_fee += b.get('fee') or Decimal(0)
+    return {
+        'start_qty_undo': adj.get('start_qty_undo') or Decimal(0),
+        'day_buy_qty': b_qty,
+        'day_buy_amount': b_amt,
+        'day_buy_fee': b_fee,
+        'day_sells': active_sells,
+        'has_day_activity': bool(active_buys or active_sells),
+    }
+
+
+def evaluate_fund_cn_intraday_timeline(
+    *,
+    target_day: date,
+    start_qty: Decimal,
+    base_nav: Decimal,
+    ratio: Decimal,
+    ex_div: Decimal,
+    proxy_ref_price: Decimal | None,
+    intraday_points: list[dict[str, Any]],
+    adj: dict[str, Any],
+    is_today: bool,
+    now_bj: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build strictly future-free timeline points, subportfolio points, and cumulative-diff capital flows for FUND_CN.
+
     Guarantees:
-    - Newly subscribed shares effective on target_day do NOT earn target_day's NAV change (enter at confirmed amount, minus fee).
-    - Redeemed shares effective on target_day participate through target_day close (at confirmed sell price if known, else cur_nav),
-      then leave end_qty and emit proceeds into cash/external_flow (if settled today) or receivable (if in-transit / arriving later).
+    - Actions with explicit timestamps on `target_day` NEVER take effect on earlier bars; an explicit point + flow
+      is injected at the action timestamp using then-known NAV (`<= action_ts`, never future lookahead).
+    - Daily-rule actions (without intraday time, or effective from prior-day post-cutoff) follow the daily rule.
+    - Cumulative capital flow equals `close_v - open_v - pnl` at EVERY point, emitting incremental delta flows so
+      unpriced redemptions tracking changing NAV never create FX jumps or undershoots on intermediate bars.
     """
-    open_v = ref_nav * start_qty
-    day_sells: list[dict[str, Any]] = adj.get('day_sells') or []
-    sell_qty_total = sum((s['qty'] for s in day_sells), Decimal(0))
-    rem_qty = max(Decimal(0), start_qty - sell_qty_total)
+    day_start_ts = int(datetime(target_day.year, target_day.month, target_day.day, 0, 0, tzinfo=BJ_TZ).timestamp())
+    day_end_ts = day_start_ts + 86400
+    now_ts = int(now_bj.timestamp())
+    upper_ts = min(now_ts, day_end_ts - 1) if is_today else (day_end_ts - 1)
 
-    rem_pnl = (cur_nav - ref_nav) * rem_qty
-    sell_pnl = Decimal(0)
-    sell_proceeds_map: dict[str, Decimal] = {}
-    for s in day_sells:
-        sq: Decimal = s['qty']
-        sfee: Decimal = s['fee']
-        if s['amount'] is not None:
-            s_gross = s['amount']
-            s_net = max(Decimal(0), s_gross - sfee)
-            sell_pnl += (s_gross - ref_nav * sq) - sfee
-        elif s['price'] is not None:
-            s_gross = sq * s['price']
-            s_net = max(Decimal(0), s_gross - sfee)
-            sell_pnl += (s_gross - ref_nav * sq) - sfee
+    bar_nav_map: dict[int, Decimal] = {}
+    for pt in intraday_points:
+        pt_ts = int(pt['ts'])
+        if pt_ts < day_start_ts or pt_ts > upper_ts:
+            continue
+        px_bar = _to_decimal(pt.get('proxy_price'))
+        if px_bar is not None and proxy_ref_price is not None and proxy_ref_price > 0:
+            with localcontext() as ctx:
+                ctx.prec = 36
+                bar_ret = (px_bar + ex_div) / proxy_ref_price - Decimal('1')
+                bar_nav_exact = base_nav * (Decimal('1') + bar_ret * ratio)
         else:
-            s_gross = sq * cur_nav
-            s_net = max(Decimal(0), s_gross - sfee)
-            sell_pnl += (s_gross - ref_nav * sq) - sfee
-        if s.get('id'):
-            sell_proceeds_map[str(s['id'])] = s_net
+            bar_nav_exact = _to_decimal(pt.get('price')) or base_nav
+        bar_nav_map[pt_ts] = bar_nav_exact
 
-    buy_qty = adj.get('day_buy_qty') or Decimal(0)
-    buy_amt = adj.get('day_buy_amount') or Decimal(0)
-    buy_fee = adj.get('day_buy_fee') or Decimal(0)
+    buys, sells = _normalize_fund_cn_adj_events(adj, target_day)
+    ev_ts_set: set[int] = set()
+    for b in buys:
+        if b['_ev_ts'] is not None and day_start_ts <= b['_ev_ts'] <= upper_ts:
+            ev_ts_set.add(b['_ev_ts'])
+    for s in sells:
+        if s['_ev_ts'] is not None and day_start_ts <= s['_ev_ts'] <= upper_ts:
+            ev_ts_set.add(s['_ev_ts'])
 
-    asset_pnl = rem_pnl + sell_pnl - buy_fee
-    close_v = rem_qty * cur_nav + buy_amt
-    end_qty = max(Decimal(0), rem_qty + buy_qty)
-    return open_v, close_v, asset_pnl, end_qty, sell_proceeds_map
+    all_ts = sorted(set(bar_nav_map.keys()) | ev_ts_set)
+    if not all_ts:
+        return [], [], []
+
+    known_nav = base_nav
+    prev_cum_flow = Decimal(0)
+    timeline_pts: list[dict[str, Any]] = []
+    sub_pts: list[dict[str, Any]] = []
+    sub_flows: list[dict[str, Any]] = []
+
+    for ts in all_ts:
+        is_bar = ts in bar_nav_map
+        if is_bar:
+            known_nav = bar_nav_map[ts]
+        t_str = datetime.fromtimestamp(ts, timezone.utc).astimezone(BJ_TZ).strftime('%H:%M')
+        adj_ts = _slice_fund_cn_adj_at(adj, buys, sells, ts, include_daily=True)
+        open_v, pt_close_v, pt_pnl, _, _ = _evaluate_fund_cn_day_position(
+            start_qty=start_qty, ref_nav=base_nav, cur_nav=known_nav, adj=adj_ts
+        )
+        _, _, pt_pnl_no_est, _, _ = _evaluate_fund_cn_day_position(
+            start_qty=start_qty, ref_nav=base_nav, cur_nav=base_nav, adj=adj_ts
+        )
+        cum_flow = pt_close_v - open_v - pt_pnl
+        delta_flow = cum_flow - prev_cum_flow
+        prev_cum_flow = cum_flow
+
+        pnl_str = _fmt_money(pt_pnl, 6) or '0'
+        pnl_no_est_str = _fmt_money(pt_pnl_no_est, 6) or '0'
+        timeline_pts.append({
+            'ts': ts,
+            't': t_str,
+            'price': _fmt_money(known_nav, 6) or '0',
+            'pnl': pnl_str,
+            'pnl_no_est': pnl_no_est_str,
+        })
+        sub_pts.append({
+            'ts': ts,
+            't': t_str,
+            'val': _fmt_money(pt_close_v, 6) or '0',
+            'pnl': pnl_str,
+            'pnl_no_est': pnl_no_est_str,
+            'is_trade': not is_bar,
+        })
+        if delta_flow != 0:
+            sub_flows.append({
+                'ts': ts,
+                't': t_str,
+                'amount': _fmt_money(delta_flow, 6) or '0',
+            })
+
+    return timeline_pts, sub_pts, sub_flows
 
 
 def _compute_day_in_transit_state(
@@ -1206,7 +1396,7 @@ def _compute_day_in_transit_state(
 
     # 2. Structured position actions (in-transit subscriptions, cross-day T+1 subscriptions, redemption receivables)
     for act in load_position_actions(session, owner):
-        if act.get('reverted'):
+        if act.get('reverted') or act.get('record_only'):
             continue
         if str(act.get('currency') or '').upper() != cur:
             continue
@@ -1403,6 +1593,9 @@ CALENDAR_SCHEMA_VERSION = 3
 
 def _should_skip_existing(existing: dict[str, Any] | None, target_day: date, today: date, force: bool) -> bool:
     if force or existing is None or existing.get('schema') != CALENDAR_SCHEMA_VERSION:
+        return False
+    # Never skip a day that ran in calendar-degraded mode (settlement forbidden until official calendar covers it)
+    if existing.get('calendar_degraded') or (existing.get('settlement_allowed') is False):
         return False
     # Never skip a day that still contains proxy-estimated funds, in-transit balances, or pending verification items
     if existing.get('has_proxy_estimate') or existing.get('pending_verification'):
@@ -1798,7 +1991,7 @@ def _collect_day_external_flows(
         })
 
     for act in load_position_actions(session, owner):
-        if act.get('reverted'):
+        if act.get('reverted') or act.get('record_only'):
             continue
         if str(act.get('currency') or '').upper() != cur:
             continue
@@ -1881,7 +2074,7 @@ def _manual_action_intraday_deltas(
     """Return intraday (dt, signed_qty, price, fee) deltas from structured position_actions for non-FUND_CN holdings."""
     deltas: list[tuple[datetime, Decimal, Decimal | None, Decimal]] = []
     for act in load_position_actions(session, owner):
-        if act.get('reverted') or act.get('snapshot_id') is None:
+        if act.get('reverted') or act.get('record_only') or act.get('snapshot_id') is None:
             continue
         if act.get('account_id') != account_id or str(act.get('symbol') or '').upper() != symbol.upper():
             continue
@@ -2027,6 +2220,7 @@ def compute_and_store_day(
         closed_count = 0
         any_estimated = False
         any_proxy_estimated = False
+        calendar_degraded = False
         effective_day_sell_proceeds: dict[str, Decimal] = {}
         notes: list[str] = ['仅统计持仓价格变动，不含分红、交易费用或汇率损益。']
 
@@ -2037,6 +2231,17 @@ def compute_and_store_day(
             yahoo_sym = _resolve_yahoo_symbol(asset)
             fund_cn_code = _resolve_fund_cn_code(asset) if not yahoo_sym else None
             okx_inst = _resolve_okx_inst_id(asset) if (not yahoo_sym and not fund_cn_code) else None
+
+            if fund_cn_code:
+                td_info = market_sessions.is_trading_day_detailed('CN_SH', target_day)
+                if td_info.get('calendar_degraded') or td_info.get('is_anomaly'):
+                    calendar_degraded = True
+            elif yahoo_sym:
+                eff_mkt = _infer_yahoo_market(yahoo_sym, hint_market=asset.get('market'))
+                if eff_mkt:
+                    td_info = market_sessions.is_trading_day_detailed(eff_mkt, target_day)
+                    if td_info.get('calendar_degraded') or td_info.get('is_anomaly'):
+                        calendar_degraded = True
 
             provider_source: str | None = None
             fetch_error: str | None = None
@@ -2099,6 +2304,7 @@ def compute_and_store_day(
                 'day_buy_qty': Decimal(0),
                 'day_buy_amount': Decimal(0),
                 'day_buy_fee': Decimal(0),
+                'day_buys': [],
                 'day_sells': [],
                 'has_day_activity': False,
             }
@@ -2182,6 +2388,7 @@ def compute_and_store_day(
                         fund_adj_combined['day_buy_qty'] += f_adj['day_buy_qty']
                         fund_adj_combined['day_buy_amount'] += f_adj['day_buy_amount']
                         fund_adj_combined['day_buy_fee'] += f_adj['day_buy_fee']
+                        fund_adj_combined['day_buys'].extend(f_adj.get('day_buys') or [])
                         fund_adj_combined['day_sells'].extend(f_adj['day_sells'])
                         if f_adj['has_day_activity']:
                             fund_adj_combined['has_day_activity'] = True
@@ -2292,8 +2499,8 @@ def compute_and_store_day(
                         'error': None,
                         'points': [],
                     })
-                elif target_day.weekday() >= 5:
-                    # Weekend: CN mutual fund market closed
+                elif not is_market_trading_day('CN_SH', target_day):
+                    # Weekend or official CN public holiday: CN mutual fund market closed
                     closed_count += 1
                     ref_nav = prev_hit[1] if prev_hit else None
                     if ref_nav is not None:
@@ -2555,6 +2762,8 @@ def compute_and_store_day(
             notes.append(f'有 {len(cur_pending_ver)} 项在途/资金记录信息不足，已标待核对，未猜测数据。')
         if is_today:
             notes.append('今日尚未收盘/跨日，当前为暂估结果。')
+        if calendar_degraded:
+            notes.append('交易日历已超出官方覆盖范围（按沪深工作日时段降级运行，禁止正式结算）；请补充官方本地日历。')
 
         timeline = _merge_portfolio_timeline(asset_entries)
         day_pnl_str = (
@@ -2566,15 +2775,18 @@ def compute_and_store_day(
         opening_total = opening_mkt_val + cash_open + in_transit_open
         closing_total = closing_mkt_val + cash_close + in_transit_close
 
+        eff_status = 'provisional' if ((any_proxy_estimated or calendar_degraded) and day_status == 'final') else day_status
         new_doc: dict[str, Any] = {
             'schema': 3,
             'date': day_str,
             'currency': cur,
             'timezone': 'Asia/Shanghai',
-            'status': 'provisional' if (any_proxy_estimated and day_status == 'final') else day_status,
-            'is_provisional': is_today or any_proxy_estimated,
+            'status': eff_status,
+            'is_provisional': is_today or any_proxy_estimated or calendar_degraded,
             'is_estimated': any_estimated,
             'has_proxy_estimate': any_proxy_estimated,
+            'calendar_degraded': calendar_degraded,
+            'settlement_allowed': not calendar_degraded,
             'pnl': day_pnl_str,
             'opening_market_value': _fmt_money(opening_mkt_val, 6),
             'closing_market_value': _fmt_money(closing_mkt_val, 6),
@@ -2602,6 +2814,8 @@ def compute_and_store_day(
 
         if _is_better_result(new_doc, existing_doc):
             _upsert_setting(session, skey, new_doc)
+            from . import v3_relational as _v3r
+            _v3r.sync_daily_pnl_v3(session, owner, cur, day_str, new_doc)
             results[cur] = new_doc
         else:
             results[cur] = existing_doc  # type: ignore[assignment]
@@ -2830,15 +3044,20 @@ def _build_today_live_preferred_result(
         out_notes.append('今日尚未跨日结算，当前为暂估结果。')
         out_notes.append(f'按各时点可得汇率折算为 {disp}，包含汇率波动影响。')
 
+    cal_alerts_today = market_sessions.get_calendar_coverage_alerts(cal_dt.date() if cal_dt else bj_today())
+    cal_degraded_live = bool(dq.get('calendar_degraded'))
     return {
         'scope': 'portfolio',
         'date': day_str,
         'display_currency': disp,
         'currency': disp,
         'timezone': 'Asia/Shanghai',
-        'status': 'provisional',
+        'status': 'degraded' if cal_degraded_live else 'provisional',
         'is_provisional': True,
         'is_estimated': is_est,
+        'calendar_degraded': cal_degraded_live,
+        'settlement_allowed': not cal_degraded_live,
+        'calendar_alerts': dq.get('calendar_alerts') or cal_alerts_today,
         'is_complete_portfolio': True,
         'summary_source': 'live',
         'live_updated_at': live_upd_str,
@@ -3015,6 +3234,7 @@ def build_portfolio_day_detail(
     total_count = 0
     any_estimated = fx_estimated
     any_provisional = target_day == today
+    calendar_degraded = False
     latest_updated_at: str | None = None
 
     # Intraday multi-currency timelines:
@@ -3028,6 +3248,9 @@ def build_portfolio_day_detail(
         if doc.get('is_estimated'):
             any_estimated = True
         if doc.get('is_provisional'):
+            any_provisional = True
+        if doc.get('calendar_degraded') or (doc.get('settlement_allowed') is False):
+            calendar_degraded = True
             any_provisional = True
 
         c_cov = int(doc.get('covered_count') or 0)
@@ -3298,9 +3521,9 @@ def build_portfolio_day_detail(
     elif missing_count > 0:
         day_status = 'partial' if (covered_count > 0 or closed_count > 0) else 'missing'
     elif covered_count == 0 and closed_count > 0:
-        day_status = 'closed'
+        day_status = 'provisional' if calendar_degraded else 'closed'
     else:
-        day_status = 'final'
+        day_status = 'provisional' if calendar_degraded else 'final'
 
     if missing_fx_currencies:
         notes.append(f'缺少 {", ".join(missing_fx_currencies)} 折算至 {disp} 的历史汇率，完整合计暂不可用。')
@@ -3313,8 +3536,10 @@ def build_portfolio_day_detail(
         notes.append('含周末/休市沿用最近有效汇率或稳定币估算汇率。')
     if missing_count > len(unvalued_items):
         notes.append(f'有 {missing_count - len(unvalued_items)} 项日更基金待晚间净值公布，本金按最近官方净值保留在总资产内。')
-    if any_provisional:
+    if target_day == today and any_provisional:
         notes.append('今日尚未跨日结算，当前为暂估结果。')
+    if calendar_degraded:
+        notes.append('沪深交易日历已超出官方覆盖范围（按工作日时段降级运行，标明降级且禁止正式结算）；请补充官方本地日历。')
     notes.append(f'按各时点可得汇率折算为 {disp}，包含汇率波动影响。')
 
     can_show_full = has_complete_fx and (not has_unvalued) and (not has_pending_ver) and (covered_count > 0 or closed_count > 0 or closing_total > 0)
@@ -3344,6 +3569,7 @@ def build_portfolio_day_detail(
                     base_notes=notes,
                 )
 
+    calendar_alerts = market_sessions.get_calendar_coverage_alerts(today)
     return {
         'scope': 'portfolio',
         'date': day_str,
@@ -3353,6 +3579,9 @@ def build_portfolio_day_detail(
         'status': day_status,
         'is_provisional': any_provisional,
         'is_estimated': any_estimated,
+        'calendar_degraded': calendar_degraded,
+        'settlement_allowed': not calendar_degraded,
+        'calendar_alerts': calendar_alerts,
         'is_complete_portfolio': can_show_full,
         'summary_source': 'calendar',
         'live_updated_at': None,
@@ -3500,6 +3729,7 @@ def get_calendar_month(
                 })
 
         display_options = list(dict.fromkeys(['CNY', 'USD', 'USDT', 'MYR', 'HKD', 'EUR', 'JPY', 'GBP', *available]))
+        calendar_alerts = market_sessions.get_calendar_coverage_alerts(today)
         return {
             'scope': 'portfolio',
             'month': month_str,
@@ -3509,6 +3739,8 @@ def get_calendar_month(
             'display_currencies': display_options,
             'today_bj': today.isoformat(),
             'timezone': 'Asia/Shanghai',
+            'calendar_alerts': calendar_alerts,
+            'calendar_degraded': any(bool(a.get('degraded')) for a in calendar_alerts),
             'month_total_pnl': _fmt_money(month_net_pnl, 6) if has_any_day else None,
             'month_net_pnl': _fmt_money(month_net_pnl, 6) if has_any_day else None,
             'month_asset_change': _fmt_money(month_asset_change, 6) if has_any_day else None,
@@ -3574,12 +3806,15 @@ def get_calendar_month(
             'updated_at': doc.get('updated_at'),
         })
 
+    calendar_alerts = market_sessions.get_calendar_coverage_alerts(today)
     return {
         'month': month_str,
         'currency': selected_cur,
         'available_currencies': available,
         'today_bj': today.isoformat(),
         'timezone': 'Asia/Shanghai',
+        'calendar_alerts': calendar_alerts,
+        'calendar_degraded': any(bool(a.get('degraded')) for a in calendar_alerts),
         'month_total_pnl': _fmt_money(month_total, 6) if has_any_pnl else None,
         'covered_days': covered_days,
         'positive_days': positive_days,
@@ -3629,7 +3864,12 @@ def get_calendar_day(
     with Session() as s:
         row = s.get(Setting, day_setting_key(owner, cur, date_str))
         if row and isinstance(row.value, dict):
-            return row.value
+            cal_alerts = market_sessions.get_calendar_coverage_alerts(today)
+            return {
+                **row.value,
+                'calendar_alerts': cal_alerts,
+                'calendar_degraded': bool(row.value.get('calendar_degraded')) or any(bool(a.get('degraded')) for a in cal_alerts),
+            }
 
     return {
         'date': date_str,
@@ -3712,6 +3952,8 @@ def api_put_fund_proxy(fund_code: str, body: FundProxyInput):
         user_map = load_user_fund_proxies(s, owner)
         user_map[code] = entry
         _upsert_setting(s, f'{FUND_PROXY_PREFIX}{owner}', {'items': user_map, 'updated_at': now().isoformat()})
+        from . import v3_relational as _v3r
+        _v3r.sync_fund_proxy_v3(s, owner, code, entry)
     return {'ok': True, 'fund_code': code, 'proxy': entry}
 
 
@@ -3723,6 +3965,8 @@ def api_delete_fund_proxy(fund_code: str):
         user_map = load_user_fund_proxies(s, owner)
         user_map.pop(code, None)
         _upsert_setting(s, f'{FUND_PROXY_PREFIX}{owner}', {'items': user_map, 'updated_at': now().isoformat()})
+        from . import v3_relational as _v3r
+        _v3r.sync_fund_proxy_v3(s, owner, code, None)
     return {'ok': True}
 
 
@@ -3749,3 +3993,124 @@ def post_calendar_refresh(body: CalendarRefreshInput | None = None):
             force=req.force,
         )
     return {'ok': True, **meta}
+
+
+# ---------------------------------------------------------------------------
+# Public service wrappers (A3): allow sibling modules to consume canonical
+# calendar/valuation/timeline services without reaching into `_private` names.
+# Original `_`-prefixed implementations remain intact for backward compatibility.
+# ---------------------------------------------------------------------------
+ANOMALOUS_ETF_RETURN_THRESHOLD = _ANOMALOUS_ETF_RETURN_THRESHOLD
+YAHOO_DAILY_CLOSE_TTL_SEC = _YAHOO_DAILY_CLOSE_TTL_SEC
+
+
+def get_yahoo_daily_close_cache_entry(symbol: str):
+    return _YAHOO_DAILY_CLOSE_CACHE.get(symbol.strip().upper())
+
+
+def parse_date(raw: Any) -> date:
+    return _parse_date(raw)
+
+
+def parse_iso_bj(raw: Any) -> datetime | None:
+    return _parse_iso_bj(raw)
+
+
+def to_decimal(val: Any) -> Decimal | None:
+    return _to_decimal(val)
+
+
+def fmt_money(val: Any, places: int = 2) -> str | None:
+    return _fmt_money(val, places)
+
+
+def divide_fixed_shares(amount: Decimal, price: Decimal) -> Decimal:
+    return _divide_fixed_shares(amount, price)
+
+
+def load_portfolio(session):
+    return _load_portfolio(session)
+
+
+def manual_history(session):
+    return _manual_history(session)
+
+
+def ledger_quantity_timeline(*args, **kwargs):
+    return _ledger_quantity_timeline(*args, **kwargs)
+
+
+def snapshot_for_day(*args, **kwargs):
+    return _snapshot_for_day(*args, **kwargs)
+
+
+def nav_at_or_before(*args, **kwargs):
+    return _nav_at_or_before(*args, **kwargs)
+
+
+def price_at_or_before(*args, **kwargs):
+    return _price_at_or_before(*args, **kwargs)
+
+
+def slice_day_bars(*args, **kwargs):
+    return _slice_day_bars(*args, **kwargs)
+
+
+def resolve_yahoo_symbol(*args, **kwargs):
+    return _resolve_yahoo_symbol(*args, **kwargs)
+
+
+def resolve_fund_cn_code(*args, **kwargs):
+    return _resolve_fund_cn_code(*args, **kwargs)
+
+
+def resolve_okx_inst_id(*args, **kwargs):
+    return _resolve_okx_inst_id(*args, **kwargs)
+
+
+def cn_trading_days_between(*args, **kwargs):
+    return _cn_trading_days_between(*args, **kwargs)
+
+
+def collect_in_transit_currencies(*args, **kwargs):
+    return _collect_in_transit_currencies(*args, **kwargs)
+
+
+def collect_in_transit_needed_funds(*args, **kwargs):
+    return _collect_in_transit_needed_funds(*args, **kwargs)
+
+
+def collect_day_external_flows(*args, **kwargs):
+    return _collect_day_external_flows(*args, **kwargs)
+
+
+def collect_day_cash_delta(*args, **kwargs):
+    return _collect_day_cash_delta(*args, **kwargs)
+
+
+def collect_cash_delta_after(*args, **kwargs):
+    return _collect_cash_delta_after(*args, **kwargs)
+
+
+def compute_day_in_transit_state(*args, **kwargs):
+    return _compute_day_in_transit_state(*args, **kwargs)
+
+
+def augment_holding_view_with_day_liquidated_assets(*args, **kwargs):
+    return _augment_holding_view_with_day_liquidated_assets(*args, **kwargs)
+
+
+def manual_action_intraday_deltas(*args, **kwargs):
+    return _manual_action_intraday_deltas(*args, **kwargs)
+
+
+def manual_fund_cn_day_adjustments(*args, **kwargs):
+    return _manual_fund_cn_day_adjustments(*args, **kwargs)
+
+
+def evaluate_fund_cn_day_position(*args, **kwargs):
+    return _evaluate_fund_cn_day_position(*args, **kwargs)
+
+
+def compute_asset_intraday_pnl(*args, **kwargs):
+    return _compute_asset_intraday_pnl(*args, **kwargs)

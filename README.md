@@ -37,7 +37,7 @@
   - **加密货币**：OKX 443 公共 WebSocket 实时推价 + REST 5m K 线分页补齐与轮询保底。
   - **美股 / 港股 / ETF / A 股**：Yahoo Finance（分时/日线/除息事件）+ AKShare（A 股备源与限流退避）+ `exchange-calendars` 精准区分休市与缺数。
   - **国内场外基金**：东方财富每日官方净值 + 联接基金目标 ETF 盘中代理估算（含除息校正与异常跳变保护）。
-- **后台与核验工具**：独立导入 Worker（`app.worker`）、日历与净值调度器（`app.calendar_scheduler` / `app.calendar_job`）、只读影子核验脚本（`scripts/shadow_verify_portfolio_live.py`）。
+- **后台与核验工具**：API 生命周期内置有界导入任务消费者、旧行情接管租约与日历/净值调度器（`app.import_jobs` / `app.calendar_scheduler` / `app.calendar_job`）；独立导入 Worker（`app.worker`）仅作可选备用进程，与 API 共享同一 PostgreSQL 互斥租约。
 
 ---
 
@@ -57,9 +57,8 @@
 $env:PYTHONPATH = "$PWD\services\api"
 .\services\api\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 3. 终端 2：启动导入 Worker（如需后台解析账单任务）
-$env:PYTHONPATH = "$PWD\services\api"
-.\services\api\.venv\Scripts\python.exe -u -m app.worker
+# 3. （可选）独立导入 Worker：默认已由后端 API 生命周期自动托管，无需手动启动
+# 如需单独进程运行，可执行：.\services\api\.venv\Scripts\python.exe -u -m app.worker
 
 # 4. 终端 3：启动前端 Vite 开发服务（端口 5173）
 cd apps/web
@@ -68,8 +67,8 @@ npm.cmd run dev
 
 ### 运行隔离测试与前端构建
 ```powershell
-# 后端全量隔离测试（使用独立测试 schema，不触碰真实持仓）
-.\services\api\.venv\Scripts\pytest.exe -q
+# 后端全量隔离测试（自动启动独立临时 PostgreSQL 集群并可靠收尾，绝不触碰日常库；详见 docs/独立测试数据库使用说明.md）
+.\services\api\.venv\Scripts\python.exe scripts\run_isolated_tests.py -- tests -q --tb=short
 
 # 前端代码校验与生产构建
 cd apps/web

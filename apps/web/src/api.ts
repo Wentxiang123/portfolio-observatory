@@ -107,7 +107,12 @@ export function parseApiError(err: unknown): { message: string; issues: ApiIssue
   return { message: '操作未完成，请稍后重试。', issues: [] }
 }
 
-export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
+export async function api<T>(
+  path: string,
+  body?: unknown,
+  method?: string,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
   const isLongRequest =
     path.includes('/quotes/verify') ||
     path.includes('/instruments/resolve') ||
@@ -115,7 +120,19 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     body instanceof FormData
   const timeoutMs = isLongRequest ? 60000 : 20000
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const externalSignal = options?.signal
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new DOMException('Request aborted', 'AbortError')
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   let response: Response
   try {
     response = await fetch(`/api${path}`, {
@@ -126,11 +143,17 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     })
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (externalSignal?.aborted && !timedOut) {
+        throw err
+      }
       throw new ApiError('请求超时，请检查本地后端与数据库是否正常运行后重试。', 504)
     }
     throw new ApiError('无法连接到本地后端服务，请确认后端 API 已启动。', 503)
   } finally {
     clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
   const rawText = await response.text().catch(() => '')
   let data: Record<string, unknown> = {}

@@ -11,7 +11,7 @@ def normalize_generic(rows):
         result.append(r)
     return result
 
-def parse_file(path, currency):
+def parse_file(path, currency, platform=None):
     suffix=path.suffix.lower(); notes=[]
     if suffix=='.csv':
         blob=path.read_bytes()
@@ -33,9 +33,15 @@ def parse_file(path, currency):
         finally: wb.close()
     if suffix=='.pdf':
         import pdfplumber
+        from .moomoo_pdf import is_moomoo_english_statement, parse_moomoo_english_statement_pages
         with pdfplumber.open(path) as pdf:
             if len(pdf.pages)>40: raise ValueError('第一版 PDF 最多40页，请分批上传。')
-            raw='\n'.join(p.extract_text() or '' for p in pdf.pages)
+            page_texts=[p.extract_text() or '' for p in pdf.pages]
+            raw='\n'.join(page_texts)
+            if is_moomoo_english_statement(page_texts):
+                mm_payload = parse_moomoo_english_statement_pages(page_texts, account_currency=currency)
+                # Do NOT attach full raw personal statement header/body to payload unnecessarily
+                return mm_payload
             records=[]
             for page_no,page in enumerate(pdf.pages,1):
                 for table in page.extract_tables():
