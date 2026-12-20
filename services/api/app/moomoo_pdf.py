@@ -809,13 +809,6 @@ def parse_moomoo_english_statement_pages(
         notes.append(
             f'已仅采用原币种 Total Subtotal 费用（如 USD），已自动忽略 {len(equivalent_subtotals)} 条 {base_currency} Equivalent 等值行，避免重复统计。'
         )
-    if not timezone_confirmed:
-        notes.append(
-            f'原 PDF 未标注明确时区；当前暂按 {tz_offset} 预览，入账前必须由你人工确认原账单时区，禁止静默入账。'
-        )
-    if reconciliation_issues:
-        notes.append('存在未平账或待核对差异，已阻断静默入账，请修正或核对后再确认。')
-
     # Parse detailed `Changes in Cash` section for cash balance & cross-section reconciliation
     cash_changes = _parse_changes_in_cash(page_texts, by_cur_totals)
     if cash_changes['found']:
@@ -830,9 +823,46 @@ def parse_moomoo_english_statement_pages(
                 '月结单包含跨币种换汇流水（如 MYR -> USD）；单币种严格账本暂不自动拆分换汇入金，建议保持默认「仅记录交易明细」导入。'
             )
 
+    # 3-layer evidence-based statement & timezone detection (explicit -> entity -> market hours)
+    from .statement_detector import detect_statement_metadata
+    meta = detect_statement_metadata(
+        page_texts,
+        rows,
+        trades_reconciled=len(reconciliation_issues) == 0,
+        cash_reconciled=cash_changes['reconciled'] if cash_changes['found'] else None,
+        cash_has_fx_exchange=bool(cash_changes['has_fx_exchange']),
+        fallback_offset=tz_offset,
+    )
+    tz_info = meta['timezone_detection']
+    if tz_info['auto_confirm'] and tz_info.get('offset'):
+        tz_offset = str(tz_info['offset'])
+        timezone_confirmed = True
+        # Ensure every row's `occurred_at` strictly reflects the confirmed offset
+        for r in rows:
+            ev = r.get('evidence') if isinstance(r.get('evidence'), dict) else {}
+            raw_local = ev.get('raw_local_dt')
+            if isinstance(raw_local, str) and raw_local.strip():
+                r['occurred_at'] = raw_local.strip() + tz_offset
+        if tz_info.get('source') != 'explicit':
+            notes.append(
+                f'已自动识别时区为 UTC{tz_offset}（高置信度）：' + '；'.join(tz_info.get('reasons') or []) + '。'
+            )
+    elif not timezone_confirmed:
+        # Remove the older generic warning when detector provides richer evidence reasons
+        reason_txt = '；'.join(tz_info.get('reasons') or [])
+        notes.append(
+            f'原 PDF 未能高置信度自动确定时区（{tz_info.get("confidence")}）；当前暂按 {tz_offset} 预览。{("依据：" + reason_txt + "。") if reason_txt else ""}入账前请人工确认时区。'
+        )
+    if reconciliation_issues:
+        notes.append('存在未平账或待核对差异，已阻断静默入账，请修正或核对后再确认。')
+
     statement_summary = {
         'parser': 'moomoo_english_pdf',
         'base_currency': base_currency,
+        'detected_platform': meta.get('detected_platform'),
+        'statement_period': meta.get('statement_period'),
+        'recommended_mode': meta.get('recommended_mode'),
+        'timezone_detection': tz_info,
         'trade_count': len(rows),
         'trade_currencies': parsed_curs,
         'by_currency': {

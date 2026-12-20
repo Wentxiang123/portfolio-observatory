@@ -280,8 +280,12 @@ def test_moomoo_english_pdf_cross_page_no_myr_double_count_and_guards():
     res = mmp.parse_moomoo_english_statement_pages(pages, account_currency='USD')
     assert res['reconciled'] is True
     assert res['reconciliation_issues'] == []
-    assert res['requires_timezone_confirm'] is True
-    assert res['timezone_confirmed'] is False
+    # Base Currency: MYR + 2/2 US DST regular-hours trades -> high-confidence auto-confirmed UTC+08:00!
+    assert res['requires_timezone_confirm'] is False
+    assert res['timezone_confirmed'] is True
+    assert res['timezone_offset'] == '+08:00'
+    assert res['statement_summary']['timezone_detection']['confidence'] == 'high'
+    assert res['statement_summary']['timezone_detection']['source'] == 'entity_and_market_hours'
     assert len(res['rows']) == 2
     # Cross-page wrapped subtotal attached to trade #2 (page 1 -> subtotal page 2)!
     assert res['rows'][1]['evidence']['page'] == 1
@@ -323,7 +327,8 @@ def test_moomoo_english_pdf_cross_page_no_myr_double_count_and_guards():
         def scalars(self, q):
             return []
 
-    fake_batch_tz = type('B', (), {'account_id': 'acc_usd', 'payload': res})()
+    unconfirmed_res = {**res, 'requires_timezone_confirm': True, 'timezone_confirmed': False}
+    fake_batch_tz = type('B', (), {'account_id': 'acc_usd', 'payload': unconfirmed_res})()
     with patch.object(app_main, 'account', lambda s, aid: _FakeAcc()):
         with pytest.raises(ValueError, match='未标注明确时区'):
             app_main.candidate(_FakeSession(), fake_batch_tz)

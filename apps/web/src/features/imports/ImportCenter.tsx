@@ -461,6 +461,30 @@ export function ImportCenter({
                       {selected.payload.statement_summary.base_currency} 等值小计行，绝不重复计费。
                     </small>
                   )}
+                  {(selected.payload.statement_summary.statement_period ||
+                    selected.payload.statement_summary.timezone_detection?.reasons?.length) && (
+                    <p style={{ marginTop: 6 }}>
+                      <b>自动识别元数据</b>：
+                      {selected.payload.statement_summary.statement_period
+                        ? `账期 ${selected.payload.statement_summary.statement_period} · `
+                        : ''}
+                      {selected.payload.statement_summary.recommended_mode
+                        ? `推荐模式 ${selected.payload.statement_summary.recommended_mode === 'ledger' ? '严格账本' : '仅记录明细'} · `
+                        : ''}
+                      {selected.payload.statement_summary.timezone_detection?.offset
+                        ? `时区 UTC${selected.payload.statement_summary.timezone_detection.offset}（${
+                            selected.payload.statement_summary.timezone_detection.confidence === 'high'
+                              ? '高置信度自动确认'
+                              : selected.payload.statement_summary.timezone_detection.confidence === 'conflict'
+                                ? '存在冲突待确认'
+                                : '建议人工核实'
+                          }）`
+                        : ''}
+                      {selected.payload.statement_summary.timezone_detection?.reasons?.length
+                        ? ` — ${selected.payload.statement_summary.timezone_detection.reasons.join('；')}`
+                        : ''}
+                    </p>
+                  )}
                   {selected.payload.statement_summary.cash_changes &&
                     Object.keys(selected.payload.statement_summary.cash_changes).length > 0 && (
                       <p style={{ marginTop: 6 }}>

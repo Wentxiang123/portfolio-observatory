@@ -38,6 +38,16 @@ export type StatementSummary = {
   equivalent_subtotals_ignored_count?: number
   ending_position_count?: number
   explicit_timezone?: string | null
+  detected_platform?: string | null
+  statement_period?: string | null
+  recommended_mode?: 'ledger' | 'record_only' | null
+  timezone_detection?: {
+    offset?: string | null
+    confidence?: 'high' | 'medium' | 'conflict' | 'unknown'
+    source?: string
+    reasons?: string[]
+    auto_confirm?: boolean
+  }
   reconciled?: boolean
   cash_movement_count?: number
   cash_reconciled?: boolean | null
