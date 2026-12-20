@@ -59,10 +59,6 @@ export function CurrencyPanels({
             />
           )}
 
-          <div className="info-note">
-            上方总资产已按参考汇率折算汇总「已选来源持仓市值 + 现金」；下方保留各原币种独立账面总值。
-          </div>
-
           {conflictCount > 0 && (
             <div className="conflict-banner" role="alert">
               <div>
@@ -83,7 +79,6 @@ export function CurrencyPanels({
                 <section className="card currency-card" key={g.currency}>
                   <div className="section-heading">
                     <div>
-                      <span className="eyebrow">MERGED CURRENT TOTAL</span>
                       <h2>{g.currency} 合并总值</h2>
                     </div>
                     <span className="pill green">{g.count} 项持仓</span>
@@ -112,8 +107,7 @@ export function CurrencyPanels({
           <section className="card">
             <div className="section-heading">
               <div>
-                <span className="eyebrow">SELECTED CURRENT HOLDINGS</span>
-                <h2>已选当前持仓</h2>
+                <h2>当前持仓</h2>
               </div>
               {onOpenPositions && (
                 <button type="button" className="text-button" onClick={onOpenPositions}>
@@ -277,8 +271,7 @@ export function CurrencyPanels({
             <section className="card">
               <div className="section-heading">
                 <div>
-                  <span className="eyebrow">LEDGER METRICS BY CURRENCY</span>
-                  <h2>分币种盈亏与成本参考</h2>
+                  <h2>分币种盈亏与成本</h2>
                 </div>
                 <span className="pill">账本口径</span>
               </div>
@@ -337,7 +330,6 @@ export function CurrencyPanels({
               <section className="card currency-card" key={g.currency}>
                 <div className="section-heading">
                   <div>
-                    <span className="eyebrow">ALL PLATFORMS</span>
                     <h2>{g.currency} 资产</h2>
                   </div>
                   <span className="pill">{g.positions.length} 项持仓</span>

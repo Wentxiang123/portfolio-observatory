@@ -84,6 +84,7 @@ export function TradesPage({
   const [status, setStatus] = useState('all')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
+  const [showMoreFilters, setShowMoreFilters] = useState(false)
   const [page, setPage] = useState(1)
   const [confirmRevertId, setConfirmRevertId] = useState<string | null>(null)
   const [confirmSettleId, setConfirmSettleId] = useState<string | null>(null)
@@ -170,35 +171,29 @@ export function TradesPage({
   })
 
   const curSummaries = Object.values(data?.summary_by_currency ?? {})
+  const extraFilterCount = [action !== 'all', status !== 'all', Boolean(dateFrom), Boolean(dateTo)].filter(Boolean).length
 
   return (
     <div className="panel-card">
       <div className="section-heading">
         <div>
-          <span className="eyebrow">UNIFIED TRADES</span>
-          <h2>统一交易记录 <span className="count">{data?.total ?? 0}</span></h2>
+          <h2>交易记录 <span className="count">{data?.total ?? 0}</span></h2>
         </div>
         <div className="action-group" style={{ flexWrap: 'wrap' }}>
           <button type="button" className="primary" onClick={() => void openQuickTrade()}>记一笔交易</button>
-          <button type="button" className="secondary" onClick={onOpenImport}>导入账单 / 明细</button>
-          <button type="button" className="secondary" onClick={() => onOpenPositions()}>查看在途 / 持仓</button>
-          <a className="secondary" href={`/api/trades/unified/export.csv?${exportQueryString}`}>导出交易 CSV</a>
-          <a className="secondary" href="/api/holdings/export.csv">导出持仓与现金 CSV</a>
+          <button type="button" className="secondary" onClick={onOpenImport}>导入账单</button>
+          <a className="secondary" href={`/api/trades/unified/export.csv?${exportQueryString}`}>导出 CSV</a>
           <button type="button" className="text-button" onClick={() => void refetch()} disabled={isFetching}>
             {isFetching ? '刷新中…' : '刷新'}
           </button>
         </div>
       </div>
 
-      <p className="muted" style={{ marginBottom: 12 }}>
-        统一汇集账本流水、持仓加减仓、定投执行（按 action_id 自动去重不重复记账）与仅交易明细记录。
-      </p>
-
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' }}>
         <input
           type="search"
           aria-label="搜索标的或备注"
-          placeholder="搜索代码 / 平台 / 备注 / 引用ID"
+          placeholder="搜索代码 / 平台 / 备注"
           value={q}
           onChange={e => { setQ(e.target.value); setPage(1) }}
         />
@@ -213,19 +208,32 @@ export function TradesPage({
           <option value="all">全部币种</option>
           {(data?.currencies ?? []).map(c => <option key={c} value={c}>{c}</option>)}
         </select>
-        <select aria-label="方向筛选" value={action} onChange={e => { setAction(e.target.value); setPage(1) }}>
-          <option value="all">全部类型</option>
-          {Object.entries(ACTION_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-        </select>
-        <select aria-label="状态筛选" value={status} onChange={e => { setStatus(e.target.value); setPage(1) }}>
-          <option value="all">全部状态</option>
-          <option value="active">有效</option>
-          <option value="in_transit">在途</option>
-          <option value="reverted">已撤销</option>
-        </select>
-        <input type="date" aria-label="开始日期" value={dateFrom} onChange={e => { setDateFrom(e.target.value); setPage(1) }} />
-        <input type="date" aria-label="结束日期" value={dateTo} onChange={e => { setDateTo(e.target.value); setPage(1) }} />
+        <button
+          type="button"
+          className="text-button"
+          aria-expanded={showMoreFilters}
+          onClick={() => setShowMoreFilters((v) => !v)}
+        >
+          更多筛选{extraFilterCount > 0 ? `（${extraFilterCount}）` : ''} {showMoreFilters ? '▴' : '▾'}
+        </button>
       </div>
+
+      {showMoreFilters && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          <select aria-label="方向筛选" value={action} onChange={e => { setAction(e.target.value); setPage(1) }}>
+            <option value="all">全部类型</option>
+            {Object.entries(ACTION_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <select aria-label="状态筛选" value={status} onChange={e => { setStatus(e.target.value); setPage(1) }}>
+            <option value="all">全部状态</option>
+            <option value="active">有效</option>
+            <option value="in_transit">在途</option>
+            <option value="reverted">已撤销</option>
+          </select>
+          <input type="date" aria-label="开始日期" value={dateFrom} onChange={e => { setDateFrom(e.target.value); setPage(1) }} />
+          <input type="date" aria-label="结束日期" value={dateTo} onChange={e => { setDateTo(e.target.value); setPage(1) }} />
+        </div>
+      )}
 
       {curSummaries.length > 0 && (
         <div className="scenario-grid" style={{ marginBottom: 14 }}>

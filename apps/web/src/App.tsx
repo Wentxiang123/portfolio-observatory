@@ -166,6 +166,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [showTradeImportModal, setShowTradeImportModal] = useState(false)
+  const [showManualQuoteModal, setShowManualQuoteModal] = useState(false)
   const [, setAudit] = useState<{ action: string; target: string; created_at: string }[]>([])
   const [priceSymbol, setPriceSymbol] = useState('')
   const [priceValue, setPriceValue] = useState('')
@@ -387,8 +388,7 @@ function App() {
       <Card className="attribution">
         <div className="section-heading">
           <div>
-            <span className="eyebrow">PROFIT EXPLAINED</span>
-            <h2>这笔收益，从哪里来？</h2>
+            <h2>收益来源</h2>
           </div>
           <span className="pill">账本口径 · 金额可勾稽</span>
         </div>
@@ -674,7 +674,7 @@ function App() {
         return (
           <Card>
             <div className="section-heading wrap-heading">
-              <div><span className="eyebrow">ALLOCATION</span><h2>资产分布</h2></div>
+              <div><h2>资产分布</h2></div>
               <div className="action-group">
                 <span className="pill green">总仓位（含现金）· {displayCurrency}</span>
                 <button type="button" className="text-button" onClick={() => openInsights()}>
@@ -724,7 +724,7 @@ function App() {
       return (
         <Card>
           <div className="section-heading wrap-heading">
-            <div><span className="eyebrow">ALLOCATION</span><h2>资产分布</h2></div>
+            <div><h2>资产分布</h2></div>
             <div className="action-group">
               <span className="pill green">组合口径（含现金）· {active.currency}</span>
               <button type="button" className="text-button" onClick={() => openInsights(active.currency)}>组合透视<Icon name="arrow" size={16} /></button>
@@ -763,7 +763,7 @@ function App() {
     }
     return (
       <Card>
-        <div className="section-heading"><div><span className="eyebrow">ALLOCATION</span><h2>资产分布</h2></div><span className="pill">账本口径 · {unit}</span></div>
+        <div className="section-heading"><div><h2>资产分布</h2></div><span className="pill">账本口径 · {unit}</span></div>
         {d.positions.length ? (
           <div className="allocation">
             <ReactECharts style={{ height: 220, width: '56%' }} option={{ animation: false, tooltip: { trigger: 'item', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 }, valueFormatter: (v: number) => fmt(v, 4) }, series: [{ type: 'pie', radius: ['64%', '84%'], label: { show: false }, itemStyle: { borderColor: '#ffffff', borderWidth: 2.5, borderRadius: 3 }, data: [...d.positions.filter((p) => p.value).map((p, i) => ({ name: `${p.symbol} · ${platformName(p.platform)}`, value: Number(p.value), itemStyle: { color: palette[i % palette.length] } })), { name: '现金', value: Number(d.cash), itemStyle: { color: '#cbd5e1' } }] }], graphic: [{ type: 'text', left: 'center', top: '40%', style: { text: `${d.positions.length}`, font: '700 28px Consolas, "Segoe UI", monospace', fill: '#0f172a' } }, { type: 'text', left: 'center', top: '59%', style: { text: '账本持仓', fill: '#64748b', font: '600 11px "Segoe UI", sans-serif' } }] }} />
@@ -857,7 +857,29 @@ function App() {
     )
   }
 
-  const renderSettingsContent = () => {
+  const renderSettingsContent = () => (
+    <Suspense fallback={<RouteFallback />}>
+      <SystemStatusPage
+        ownerKey={ownerKey}
+        onNotice={setNotice}
+        onError={setError}
+        onOpenManualQuote={() => setShowManualQuoteModal(true)}
+        onExportReport={() => void exportReport()}
+        canExportReport={Boolean(d?.event_count) && !busy}
+        onOpenImport={() => navigate('upload')}
+        onOpenTrades={() => navigate('trades')}
+        diagnosticsSlot={
+          <div className="panel-card">
+            <h3 style={{ marginBottom: 8 }}>旧账本行情关联配置</h3>
+            <MarketSettings />
+          </div>
+        }
+      />
+    </Suspense>
+  )
+
+  const renderManualQuoteModal = () => {
+    if (!showManualQuoteModal) return null
     const holdingQuickOptions = (d?.holding_view?.positions ?? []).map((p) => ({
       id: `${p.account_id}:${p.symbol}:${p.currency}`,
       label: `${p.symbol}（${p.currency}${p.market ? ` · ${p.market}` : ''}）`,
@@ -866,33 +888,34 @@ function App() {
       accountId: p.source === 'ledger' ? p.account_id : '',
     }))
     return (
-      <Suspense fallback={<RouteFallback />}>
-        <SystemStatusPage ownerKey={ownerKey} onNotice={setNotice} onError={setError} />
-        <div className="two-columns">
-          <Card>
-            <h2>补充手工估值价格</h2>
-            <p className="muted">适用于无法自动取价或需手工补录净值/收盘价的资产，带时间保存且可追溯。</p>
-            <form
-              className="settings-form"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void act(async () => {
-                  await api('/quotes', {
-                    account_id: priceAccount || null,
-                    symbol: priceSymbol.trim().toUpperCase(),
-                    currency: priceCurrency,
-                    price: priceValue,
-                    as_of: new Date(priceTime).toISOString(),
-                    source: priceSource,
-                  })
-                  await invalidatePortfolioQueries(ownerKey)
-                  setNotice('估值价格已保存。')
+      <div className="modal-backdrop">
+        <section className="modal" role="dialog" aria-modal="true" aria-label="手工补价">
+          <div className="modal-header">
+            <h2>手工补价</h2>
+            <button type="button" className="close" aria-label="关闭" onClick={() => setShowManualQuoteModal(false)}>×</button>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void act(async () => {
+                await api('/quotes', {
+                  account_id: priceAccount || null,
+                  symbol: priceSymbol.trim().toUpperCase(),
+                  currency: priceCurrency,
+                  price: priceValue,
+                  as_of: new Date(priceTime).toISOString(),
+                  source: priceSource,
                 })
-              }}
-            >
+                setShowManualQuoteModal(false)
+                await invalidatePortfolioQueries(ownerKey)
+                setNotice('估值价格已保存。')
+              })
+            }}
+          >
+            <div className="modal-body settings-form">
               {holdingQuickOptions.length > 0 && (
                 <label>
-                  从当前持仓快速填入
+                  从持仓填入
                   <select
                     aria-label="从当前持仓快速填入"
                     value=""
@@ -906,21 +929,14 @@ function App() {
                   >
                     <option value="">选择已有持仓（可选）…</option>
                     {holdingQuickOptions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
                     ))}
                   </select>
                 </label>
               )}
               <label>
                 资产代码
-                <input
-                  value={priceSymbol}
-                  onChange={(e) => setPriceSymbol(e.target.value)}
-                  placeholder="例如：AAPL、007169 或 SOL"
-                  required
-                />
+                <input value={priceSymbol} onChange={(e) => setPriceSymbol(e.target.value)} placeholder="如 AAPL、007169" required />
               </label>
               <label>
                 计价币
@@ -938,13 +954,11 @@ function App() {
                 </select>
               </label>
               <label>
-                价格所属来源
+                所属来源
                 <select value={priceAccount} onChange={(e) => setPriceAccount(e.target.value)}>
                   <option value="">自动匹配唯一资产</option>
                   {accounts.filter((a) => a.currency === priceCurrency).map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {platformName(a.platform)} · {a.currency}
-                    </option>
+                    <option key={a.id} value={a.id}>{platformName(a.platform)} · {a.currency}</option>
                   ))}
                 </select>
               </label>
@@ -953,52 +967,31 @@ function App() {
                 <input type="number" min="0.000000000001" step="any" value={priceValue} onChange={(e) => setPriceValue(e.target.value)} required />
               </label>
               <label>
-                价格时间（本机时区）
+                价格时间
                 <input type="datetime-local" value={priceTime} onChange={(e) => setPriceTime(e.target.value)} required />
               </label>
               <label>
                 来源说明
-                <input value={priceSource} onChange={(e) => setPriceSource(e.target.value)} placeholder="例如：moomoo 收盘价截图" required />
+                <input value={priceSource} onChange={(e) => setPriceSource(e.target.value)} placeholder="例如：收盘截图" required />
               </label>
-              <button className="primary" disabled={busy}>保存价格</button>
-            </form>
-          </Card>
-          <Card>
-            <h2>数据导出与快捷入口</h2>
-            <p className="muted">本地数据全部保存在当前电脑的 PostgreSQL 与私密目录中，可随时导出核对或备份。</p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 12 }}>
-              <a className="secondary" href="/api/holdings/export.csv" style={{ textAlign: 'center' }}>
-                导出全组合持仓与现金 CSV
-              </a>
-              <a className="secondary" href="/api/trades/unified/export.csv" style={{ textAlign: 'center' }}>
-                导出统一交易流水 CSV
-              </a>
-              <button type="button" className="secondary" onClick={() => navigate('upload')}>
-                前往统一导入中心 <Icon name="arrow" size={16} />
-              </button>
-              <button type="button" className="secondary" onClick={() => navigate('trades')}>
-                查看统一交易记录 <Icon name="arrow" size={16} />
-              </button>
             </div>
-          </Card>
-        </div>
-        <details className="card" style={{ marginTop: 16 }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            高级：旧账本自动行情关联配置（仅传统 Instrument 账本标的）
-          </summary>
-          <div style={{ marginTop: 12 }}>
-            <MarketSettings />
-          </div>
-        </details>
-      </Suspense>
+            <div className="modal-footer">
+              <span />
+              <div>
+                <button type="button" className="secondary" onClick={() => setShowManualQuoteModal(false)}>取消</button>
+                <button type="submit" className="primary" disabled={busy}>保存价格</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
     )
   }
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><span className="logo-mark">P<span>.</span></span><div>持仓观测站<small>PORTFOLIO OBSERVATORY</small></div></div>
-        <div className="workspace-label">个人工作空间 <span>本地版</span></div>
+        <div className="brand"><span className="logo-mark">P<span>.</span></span><div>持仓观测站<small>PORTFOLIO</small></div></div>
         <nav>
           {NAV_ITEMS.map((n) => (
             <button
@@ -1017,14 +1010,12 @@ function App() {
             </button>
           ))}
         </nav>
-        <div className="sidebar-note"><span className="dot" />本地数据空间<p>原始账单、账本与报告<br />都保存在这台电脑上。</p></div>
       </aside>
       <main>
-        <header className="topbar"><span>工作空间 <b>/</b> {NAV_ITEMS.find((n) => n.id === page)?.title}</span><div><span className="local-badge"><i />LOCAL MODE</span><span>{today}</span></div></header>
+        <header className="topbar"><span>{NAV_ITEMS.find((n) => n.id === page)?.title}</span><div><span>{today}</span></div></header>
         <div className="content">
           <div className="page-title">
-            <div><span className="eyebrow">YOUR MONEY, IN PERSPECTIVE</span><h1>{NAV_ITEMS.find((n) => n.id === page)?.title}<span className="title-dot">.</span></h1><p>从账单到持仓，从收益到原因。</p></div>
-            <div className="page-actions"><span className="portfolio-badge">我的投资账户 · 全部平台</span><button className="secondary" title="导出已入账交易账本冻结报告（不含未入账手填快照）" onClick={() => void exportReport()} disabled={busy || !d?.event_count}><Icon name="download" />导出账本报告</button></div>
+            <div><h1>{NAV_ITEMS.find((n) => n.id === page)?.title}</h1></div>
           </div>
           {activeError && <div className="toast error" role="alert">{activeError}<button aria-label="关闭错误" onClick={() => setError('')}>×</button></div>}
           {notice && <div className="toast success" role="status">{notice}<button aria-label="关闭提示" onClick={() => setNotice('')}>×</button></div>}
@@ -1080,29 +1071,28 @@ function App() {
                       {d.holding_view.groups.length > 0 && <TotalAssetsCard groups={d.holding_view.groups} fxRates={d.fx_rates} displayCurrency={displayCurrency} onChangeCurrency={handleChangeDisplayCurrency} onRefreshFx={handleRefreshFx} refreshingFx={refreshingFx} />}
                       {d.holding_view.groups.length > 1 ? (
                         <>
-                          <div className="info-note">上方总资产已按参考汇率折算汇总（含现金）；下方保留各原币种「已选来源持仓市值 + 现金」独立账面总值。以下账本盈亏与图表均按已入账账本口径展示。</div>
-                          <div className="currency-grid">{d.holding_view.groups.map((g) => <Card className="currency-card" key={g.currency}><div className="section-heading"><div><span className="eyebrow">MERGED CURRENT TOTAL</span><h2>{g.currency} 合并总值</h2></div><span className="pill green">{g.count} 项持仓</span></div><strong className="currency-value">{formatFlexibleNumber(g.total_value, 4)} <small>{g.currency}</small></strong><p className="muted">{g.complete ? '已选持仓估值完整' : '含缺价或待确认冲突项'}</p><dl><div><dt>已选持仓市值</dt><dd>{formatFlexibleNumber(g.market_value, 4)}</dd></div><div><dt>现金</dt><dd>{formatFlexibleNumber(g.cash, 4)}</dd></div></dl></Card>)}</div>
+                          <div className="currency-grid">{d.holding_view.groups.map((g) => <Card className="currency-card" key={g.currency}><div className="section-heading"><div><h2>{g.currency} 合并总值</h2></div><span className="pill green">{g.count} 项持仓</span></div><strong className="currency-value">{formatFlexibleNumber(g.total_value, 4)} <small>{g.currency}</small></strong><p className="muted">{g.complete ? '估值完整' : '含缺价或待确认项'}</p><dl><div><dt>已选持仓市值</dt><dd>{formatFlexibleNumber(g.market_value, 4)}</dd></div><div><dt>现金</dt><dd>{formatFlexibleNumber(g.cash, 4)}</dd></div></dl></Card>)}</div>
                           <div className="kpi-grid kpi-grid-3">
-                            <Card className="kpi"><span>账本浮动盈亏 · 账本口径</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对账本持仓成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
-                            <Card className="kpi"><span>已实现盈亏 · 账本口径</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出记录 ${d.sell_count} 笔 · 移动加权成本` : '尚无卖出 · 不计算交易胜率'}</small></Card>
-                            <Card className="kpi"><span>账户范围</span><strong>{d.holding_view.groups.length} 种计价币</strong><small>已支持汇率折算汇总 · 账本归因独立展示</small></Card>
+                            <Card className="kpi"><span>账本浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对账本成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
+                            <Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出 ${d.sell_count} 笔` : '暂无卖出'}</small></Card>
+                            <Card className="kpi"><span>账户范围</span><strong>{d.holding_view.groups.length} 种币种</strong><small>按参考汇率汇总</small></Card>
                           </div>
                         </>
                       ) : (
                         <div className="kpi-grid kpi-grid-3">
-                          <Card className="kpi"><span>账本浮动盈亏 · 账本口径</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对当前账本成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
-                          <Card className="kpi"><span>已实现盈亏 · 账本口径</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出记录 ${d.sell_count} 笔 · 移动加权成本` : '尚无卖出 · 不计算交易胜率'}</small></Card>
-                          <Card className="kpi"><span>账户范围</span><strong>{accounts.length || (d.sources?.filter((s) => s.event_count > 0).length ?? 0)} 个账户 · {d.holding_view.groups[0]?.currency ?? unit}</strong><small>已选来源合并展示 · 旧分析标明账本口径</small></Card>
+                          <Card className="kpi"><span>账本浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对账本成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
+                          <Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出 ${d.sell_count} 笔` : '暂无卖出'}</small></Card>
+                          <Card className="kpi"><span>账户范围</span><strong>{accounts.length || (d.sources?.filter((s) => s.event_count > 0).length ?? 0)} 个账户 · {d.holding_view.groups[0]?.currency ?? unit}</strong><small>已选来源合并</small></Card>
                         </div>
                       )}
-                      <Card><div className="section-heading"><div><span className="eyebrow">SELECTED CURRENT HOLDINGS</span><h2>已选当前持仓</h2></div><button className="text-button" onClick={() => navigate('positions')}>管理 / 手填录入<Icon name="arrow" size={16} /></button></div>{d.holding_view.positions.length ? holdingOverviewTable(d.holding_view) : <Empty title="还没有已选持仓">可在「我的组合」手动新增或粘贴持仓，或在导入中心上传账单。</Empty>}</Card>
+                      <Card><div className="section-heading"><div><h2>当前持仓</h2></div><button className="text-button" onClick={() => navigate('positions')}>管理持仓<Icon name="arrow" size={16} /></button></div>{d.holding_view.positions.length ? holdingOverviewTable(d.holding_view) : <Empty title="还没有已选持仓">可在「我的组合」新增或粘贴持仓，或导入账单。</Empty>}</Card>
                     </>
                   ) : (
                     <div className="kpi-grid"><Card className="hero-kpi"><span>账户资产 {d.complete_valuation ? '' : '· 已定价部分'}</span><strong>{fmt(d.known_value)}<small>{unit}</small></strong><div><span>持仓 {d.positions.length} 项</span><span>现金 {fmt(d.cash, 4)}</span></div><div className="decorative-rings" aria-hidden="true" /></Card><Card className="kpi"><span>持仓浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对当前持仓成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card><Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出记录 ${d.sell_count} 笔 · 移动加权成本` : '尚无卖出 · 不计算交易胜率'}</small></Card><Card className="kpi"><span>账户范围</span><strong>{d.sources?.filter((s) => s.event_count > 0).length ?? 0} 个平台来源</strong><small>统一管理 · 按原始计价币展示</small></Card></div>
                   )}
                   <div className="dashboard-grid">
                     {renderAllocationCard()}
-                    <Card><div className="section-heading"><div><span className="eyebrow">PURCHASE CONTRIBUTION</span><h2>哪一笔买入贡献了收益？</h2></div><div className="action-group"><span className="pill">账本口径</span><button className="text-button" onClick={() => navigate('analytics')}>查看分析<Icon name="arrow" size={16} /></button></div></div>{d.contributions.length ? <ReactECharts style={{ height: 230 }} option={{ animation: false, grid: { left: 74, right: 62, top: 14, bottom: 26 }, tooltip: { trigger: 'axis', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 } }, xAxis: { type: 'value', axisLabel: { color: '#64748b', fontFamily: 'Consolas, monospace', fontSize: 11 }, splitLine: { lineStyle: { color: '#e2e8f0', type: 'dashed' } } }, yAxis: { type: 'category', data: d.contributions.map((r) => new Date(r.occurred_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })), axisTick: { show: false }, axisLine: { lineStyle: { color: '#cbd5e1' } }, axisLabel: { color: '#475569', fontFamily: 'Consolas, monospace', fontSize: 10.5 } }, series: [{ type: 'bar', data: d.contributions.map((r) => ({ value: Number(r.pnl), itemStyle: { color: Number(r.pnl) >= 0 ? '#059669' : '#e11d48', borderRadius: Number(r.pnl) >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4] } })), barMaxWidth: 18, label: { show: true, position: 'right', formatter: (p: { value: number }) => signed(p.value, 3), color: '#0f172a', fontFamily: 'Consolas, monospace', fontWeight: 600, fontSize: 11 } }] }} /> : <Empty title="等待可归因的买入记录">卖出发生后，批次归因暂不展示。</Empty>}<div className="card-foot">账本口径：按净取得数量与估值价格逐笔计算，已扣买入费用。</div></Card>
+                    <Card><div className="section-heading"><div><h2>买入贡献</h2></div><div className="action-group"><button className="text-button" onClick={() => navigate('analytics')}>查看分析<Icon name="arrow" size={16} /></button></div></div>{d.contributions.length ? <ReactECharts style={{ height: 230 }} option={{ animation: false, grid: { left: 74, right: 62, top: 14, bottom: 26 }, tooltip: { trigger: 'axis', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 } }, xAxis: { type: 'value', axisLabel: { color: '#64748b', fontFamily: 'Consolas, monospace', fontSize: 11 }, splitLine: { lineStyle: { color: '#e2e8f0', type: 'dashed' } } }, yAxis: { type: 'category', data: d.contributions.map((r) => new Date(r.occurred_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })), axisTick: { show: false }, axisLine: { lineStyle: { color: '#cbd5e1' } }, axisLabel: { color: '#475569', fontFamily: 'Consolas, monospace', fontSize: 10.5 } }, series: [{ type: 'bar', data: d.contributions.map((r) => ({ value: Number(r.pnl), itemStyle: { color: Number(r.pnl) >= 0 ? '#059669' : '#e11d48', borderRadius: Number(r.pnl) >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4] } })), barMaxWidth: 18, label: { show: true, position: 'right', formatter: (p: { value: number }) => signed(p.value, 3), color: '#0f172a', fontFamily: 'Consolas, monospace', fontWeight: 600, fontSize: 11 } }] }} /> : <Empty title="暂无可归因买入记录" />}</Card>
                   </div>
                   {attribution()}
                   {!d.holding_view && <Card><div className="section-heading"><h2>我的持仓</h2><button className="text-button" onClick={() => navigate('positions')}>全部持仓<Icon name="arrow" size={16} /></button></div>{d.positions.length ? positionsTable() : <Empty title="还没有已入账持仓" />}</Card>}
@@ -1138,10 +1128,13 @@ function App() {
                   ) : (
                     <Card><div className="section-heading"><div><span className="eyebrow">HOLDINGS</span><h2>持仓与成本</h2></div><span className="pill">移动加权成本</span></div>{d.positions.length ? positionsTable() : <Empty title="等待持仓数据">上传完整历史，或提供已知成本的期初余额。</Empty>}</Card>
                   )}
-                  <div className="two-columns">
-                    {renderCashAndCostBoundaryCard()}
-                    <Card><div className="section-heading"><h2>持仓完整性确认</h2><span className="pill">账本口径</span></div><p className="muted">只有你的交易、转入与转出都已入账，价格变化才能准确解释持仓变化。</p><p>持仓确认将覆盖账户内所有平台来源。</p><button className="secondary" disabled={busy || !d.event_count} onClick={() => void act(async () => { await api(`/accounts/${aid}/confirm`, {}); await load(); setNotice('已记录：你确认当前持仓与账本一致。') })}>我确认当前持仓与账本一致</button></Card>
-                  </div>
+                  <details className="card" style={{ marginTop: 16 }}>
+                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>更多：现金成本边界与持仓一致性确认</summary>
+                    <div className="two-columns" style={{ marginTop: 12 }}>
+                      {renderCashAndCostBoundaryCard()}
+                      <Card><div className="section-heading"><h2>持仓完整性确认</h2></div><p className="muted">确认当前交易、转入与转出均已入账，覆盖全部平台来源。</p><button className="secondary" disabled={busy || !d.event_count} onClick={() => void act(async () => { await api(`/accounts/${aid}/confirm`, {}); await load(); setNotice('已确认当前持仓与账本一致。') })}>确认持仓一致</button></Card>
+                    </div>
+                  </details>
                 </Suspense>
               )}
 
@@ -1153,7 +1146,7 @@ function App() {
                   </div>
                   {analyticsTab === 'insights' && <PortfolioInsights insights={d.portfolio_insights} profilesByKey={profilesByKey} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onOpenPositions={() => openPositions()} onOpenUpload={() => navigate('upload')} />}
                   {analyticsTab === 'ledger' && d.multi_currency && <CurrencyPanels data={d} analytics />}
-                  {analyticsTab === 'ledger' && !d.multi_currency && <><div className="info-note">以下收益拆解、情景压力测试与交易复盘均按「账本口径」计算，不含仅手动填写的当前市值快照。</div>{attribution()}<div className="two-columns"><Card><div className="section-heading"><div><span className="eyebrow">STRESS TEST</span><h2>如果价格发生变化</h2></div><span className="pill">账本口径 · 情景，不是预测</span></div><p className="muted">所有持仓同步涨跌，现金不变；不包含交易与汇率变化。</p><div className="scenario-grid">{d.scenarios.map((s) => <div key={s.shock}><span>资产价格 {signed(s.shock, 0)}%</span><strong className={pnlClass(s.change)}>{signed(s.change)}</strong><small>账本资产 {fmt(s.nav)} {unit}</small></div>)}</div></Card><Card><div className="section-heading"><div><span className="eyebrow">MEASUREMENT QUALITY</span><h2>指标可用性</h2></div><span className="pill">账本口径</span></div><dl><div><dt>持仓收益率</dt><dd>{pct(d.cost_return)}</dd></div><div><dt>已实现收益</dt><dd>{signed(d.realized, 4)} {unit}</dd></div><div><dt>全账户集中度</dt><dd className="muted">待统一资产标识及汇率后计算</dd></div><div><dt>TWR / 年化收益</dt><dd className="muted">缺少估值与现金流时间序列</dd></div><div><dt>夏普 / 波动率 / 最大回撤</dt><dd className="muted">缺少足够日度净值</dd></div><div><dt>交易胜率</dt><dd className="muted">尚未实现闭合交易配对</dd></div></dl></Card></div><Card><div className="section-heading"><h2>交易复盘</h2><span className="pill">账本口径</span></div><p>已入账买入 <b>{d.buy_count}</b> 笔，卖出 <b>{d.sell_count}</b> 笔。交易与独立费用合计折算为 <b>{fmt(d.fees, 8)} {unit}</b>（交易费用已包含在盈亏中，不重复扣减）。</p><p className="muted">买得更低带来更多浮盈，是事后描述。缺少下单时的目标、策略与基准，不能据此评价择时能力或策略胜率。</p></Card><Card><div className="section-heading"><h2>数据质量与风险提示</h2><span className="pill">账本口径</span></div><ul className="quality-list">{d.warnings.map((n) => <li key={n}>{n}</li>)}</ul></Card></>}
+                  {analyticsTab === 'ledger' && !d.multi_currency && <>{attribution()}<div className="two-columns"><Card><div className="section-heading"><div><h2>情景模拟</h2></div><span className="pill">假设，非预测</span></div><p className="muted">持仓同步涨跌，现金不变。</p><div className="scenario-grid">{d.scenarios.map((s) => <div key={s.shock}><span>价格 {signed(s.shock, 0)}%</span><strong className={pnlClass(s.change)}>{signed(s.change)}</strong><small>资产 {fmt(s.nav)} {unit}</small></div>)}</div></Card><Card><div className="section-heading"><div><h2>指标概览</h2></div></div><dl><div><dt>持仓收益率</dt><dd>{pct(d.cost_return)}</dd></div><div><dt>已实现收益</dt><dd>{signed(d.realized, 4)} {unit}</dd></div><div><dt>TWR / 年化收益</dt><dd className="muted">待积累时间序列</dd></div><div><dt>夏普 / 最大回撤</dt><dd className="muted">待积累日度净值</dd></div></dl></Card></div><Card><div className="section-heading"><h2>交易复盘</h2></div><p>买入 <b>{d.buy_count}</b> 笔，卖出 <b>{d.sell_count}</b> 笔，费用合计 <b>{fmt(d.fees, 8)} {unit}</b>（已计入盈亏）。</p></Card>{d.warnings.length > 0 && <Card><div className="section-heading"><h2>数据提示</h2></div><ul className="quality-list">{d.warnings.map((n) => <li key={n}>{n}</li>)}</ul></Card>}</>}
                 </Suspense>
               )}
 
@@ -1170,9 +1163,10 @@ function App() {
               )}
             </>
           )}
-          <footer><span>持仓观测站 · 个人本地版 v{appVersion}</span><span>金额使用十进制账本计算 · 账本版本 {d?.ledger_version ?? '—'}</span></footer>
+          <footer><span>持仓观测站 v{appVersion}</span></footer>
         </div>
       </main>
+      {renderManualQuoteModal()}
       {showTradeImportModal && (
         <Suspense fallback={null}>
           <TradeImportModal defaultCurrency={importCurrency} onClose={() => setShowTradeImportModal(false)} onImported={async (msg) => { setShowTradeImportModal(false); await load(); setNotice(msg) }} />

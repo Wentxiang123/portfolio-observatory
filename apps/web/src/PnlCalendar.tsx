@@ -590,7 +590,7 @@ export function PnlCalendar({
     <div className="pnl-calendar-page">
       <section className="card pnl-cal-toolbar">
         <div className="pnl-cal-controls">
-          <div className="pnl-cal-month-nav">
+          <div className="pnl-cal-month-nav" style={{ flexWrap: 'wrap', maxWidth: '100%' }}>
             <button
               type="button"
               className="secondary"
@@ -687,10 +687,15 @@ export function PnlCalendar({
           </div>
         </div>
 
-        <div className="info-note pnl-cal-schedule-note">
-          按各时点汇率折算为 {activeCurrency}（含汇率波动影响）；默认展示剔除外部转入/定投本金后的「净收益」。北京时间每小时 05 分自动计算，晚间 19:30–23:00 每 15 分钟自动复查场外基金官方净值；ETF 联接基金在 15:00 收盘后优先展示「收盘估值（暂估）」，官方净值公布后自动转正。
-          {monthData?.last_job_run?.last_run_at ? ` 最近更新：${formatDateTime(monthData.last_job_run.last_run_at)}。` : ''}
-        </div>
+        <p
+          className="muted"
+          style={{ marginTop: 8, fontSize: 12 }}
+          title={`按各时点汇率折算为 ${activeCurrency}（含汇率波动影响）；默认展示剔除外部转入/定投本金后的净收益。北京时间每小时 05 分自动计算，晚间 19:30–23:00 每 15 分钟复查场外基金官方净值；ETF 联接基金在 15:00 收盘后优先展示收盘估值，官方净值公布后自动转正。`}
+        >
+          口径：{activeCurrency} 净收益（剔除外部转入/定投）
+          {monthData?.last_job_run?.last_run_at ? ` · 更新于 ${formatDateTime(monthData.last_job_run.last_run_at)}` : ''}
+          {' '}· <span style={{ cursor: 'help', textDecoration: 'underline dotted' }}>说明 ?</span>
+        </p>
         {monthData?.calendar_alerts && monthData.calendar_alerts.length > 0 && (
           <CalendarAlertBanner
             alerts={monthData.calendar_alerts}
@@ -762,7 +767,6 @@ export function PnlCalendar({
         <section className="card pnl-cal-detail-card">
           <div className="section-heading">
             <div>
-              <span className="eyebrow">PORTFOLIO RECONCILIATION · BEIJING TIME</span>
               <h2>
                 {selectedDate} 全组合对账与明细（{activeCurrency}）
                 {dayDetail?.net_pnl != null && (
@@ -1047,7 +1051,6 @@ export function PnlCalendar({
           >
             <div className="modal-header">
               <div>
-                <span className="eyebrow">FUND PROXY ESTIMATE · 15:00 CLOSE</span>
                 <h2>{proxyTarget.name} 收盘估值代理</h2>
               </div>
               <button type="button" className="close" disabled={proxyBusy} onClick={() => setProxyTarget(null)}>

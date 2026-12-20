@@ -2117,23 +2117,25 @@ export function PortfolioLiveChartCard({
                   </button>
                 )}
               </div>
-              <div className="live-quality-meta muted">
-                {payload?.data_quality?.recompute_interval_sec != null &&
-                payload?.data_quality?.persist_interval_sec != null
-                  ? `实时重算/推送 ${payload.data_quality.recompute_interval_sec}s · 历史落盘 ${payload.data_quality.persist_interval_sec}s（${
-                      payload.data_quality.crypto_ws_connected
-                        ? '加密 WS 实时'
-                        : payload.data_quality.crypto_quote_mode === 'polling'
-                          ? '加密轮询保底'
-                          : '加密待连接'
-                    } / 股基 ${payload.data_quality.stock_poll_interval_sec ?? 5}s 查新，免费源仍有上游延迟）`
-                  : `后台 ${payload?.data_quality?.sample_interval_sec ?? 30}s 持久化采样`}
-                {dq?.latest_quote_at ? ` · 行情时间 ${formatDateTime(dq.latest_quote_at)}` : ''}
-                {(dq?.sampled_at || payload?.updated_at)
-                  ? ` · 采样时间 ${formatDateTime(dq?.sampled_at || payload?.updated_at || '')}`
-                  : ''}
-                {dq?.fx_close_date ? ` · 汇率基准 ${dq.fx_close_date}` : ''}
-                {(dq?.backfilled_count ?? 0) > 0 ? ` · 含 ${dq?.backfilled_count} 个可信回补点` : ''}
+              <div
+                className="live-quality-meta muted"
+                title={
+                  payload?.data_quality?.recompute_interval_sec != null &&
+                  payload?.data_quality?.persist_interval_sec != null
+                    ? `实时重算/推送 ${payload.data_quality.recompute_interval_sec}s · 历史落盘 ${payload.data_quality.persist_interval_sec}s（${
+                        payload.data_quality.crypto_ws_connected
+                          ? '加密 WS 实时'
+                          : payload.data_quality.crypto_quote_mode === 'polling'
+                            ? '加密轮询保底'
+                            : '加密待连接'
+                      } / 股基 ${payload.data_quality.stock_poll_interval_sec ?? 5}s 查新，免费源仍有上游延迟）`
+                    : `后台 ${payload?.data_quality?.sample_interval_sec ?? 30}s 采样`
+                }
+              >
+                {payload?.is_today ? '实时更新' : '历史曲线'}
+                {dq?.latest_quote_at ? ` · 行情 ${formatDateTime(dq.latest_quote_at)}` : ''}
+                {dq?.fx_close_date ? ` · 汇率 ${dq.fx_close_date}` : ''}
+                {(dq?.backfilled_count ?? 0) > 0 ? ` · 回补 ${dq?.backfilled_count} 点` : ''}
                 {(dq?.gap_segments?.length ?? 0) > 0 && (
                   <span
                     className="live-gap-note"

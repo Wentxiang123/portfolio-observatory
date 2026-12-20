@@ -115,6 +115,7 @@ export function ImportCenter({
   const [uploadTzIana, setUploadTzIana] = useState('Asia/Shanghai')
   const [uploadCommitMode, setUploadCommitMode] = useState<'auto' | 'record_only' | 'ledger'>('auto')
   const [autoCommitOnUpload, setAutoCommitOnUpload] = useState(false)
+  const [showAdvancedUpload, setShowAdvancedUpload] = useState(false)
 
   const reviewUnit = selected?.currency ?? importCurrency
 
@@ -314,8 +315,8 @@ export function ImportCenter({
             }
           >
             <option value="auto">自动选择（moomoo 仅明细 / 其余账本）</option>
-            <option value="record_only">仅记录交易明细（不改持仓/现金）</option>
-            <option value="ledger">严格账本入账（校验现金余额）</option>
+            <option value="record_only">仅记录明细（不改现金持仓）</option>
+            <option value="ledger">严格账本（变动现金持仓）</option>
           </select>
         </label>
         <label style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -326,73 +327,69 @@ export function ImportCenter({
           />
           <span>无差异直接入账</span>
         </label>
+        <button
+          type="button"
+          className="text-button"
+          aria-expanded={showAdvancedUpload}
+          onClick={() => setShowAdvancedUpload((v) => !v)}
+        >
+          高级选项 {showAdvancedUpload ? '▴' : '▾'}
+        </button>
         <button type="button" className="secondary" disabled={busy} onClick={onOpenQuickImport}>
-          快速导入交易明细
+          批量导入明细
         </button>
       </div>
 
-      <div className="upload-layout">
-        <Card className="dropzone">
-          <div
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault()
-              void handleFileSelect(e.dataTransfer.files[0])
-            }}
-          >
-            <div className="upload-icon">
-              <Icon name="upload" size={30} />
-            </div>
-            <h2>把账单放在这里</h2>
-            <p>
-              {autoCommitOnUpload
-                ? '拖入文件后立即同步解析，对账无误直接入账（无需排队）'
-                : '拖入文件后立即同步解析，打开核对窗口确认再入账'}
-            </p>
-            <label className={`primary file-button ${busy ? 'disabled' : ''}`}>
-              {busy ? '正在解析…' : '选择账单'}
-              <input
-                type="file"
-                aria-label="选择账单文件"
-                disabled={busy}
-                accept=".csv,.xlsx,.pdf,.png,.jpg,.jpeg,.webp"
-                onChange={(e) => {
-                  void handleFileSelect(e.target.files?.[0])
-                  e.target.value = ''
-                }}
-              />
-            </label>
-            <small>CSV / XLSX / PDF / PNG / JPG / WebP · 最大 20 MB · 上传即同步解析</small>
-          </div>
-        </Card>
-
-        <Card className="import-guide">
-          <span className="eyebrow">A REVIEWABLE LEDGER</span>
-          <h2>每一步，都可核对</h2>
-          {[
-            ['01', '保存原始凭证', '本地保存原文件，文件哈希用于识别重复上传。'],
-            ['02', '自动解析与对账', '支持 OKX 统一账单与 moomoo 英文月结单 PDF（自动忽略 MYR 等值重复统计）。'],
-            ['03', '明确确认后才入账', '未确认时区或存在不平账差异时自动阻断静默入账；未入账批次可安全清理。'],
-          ].map(([n, title, text]) => (
-            <div key={n}>
-              <b>{n}</b>
-              <p>
-                <strong>{title}</strong>
-                <span>{text}</span>
-              </p>
-            </div>
-          ))}
+      {showAdvancedUpload && (
+        <div
+          className="import-source-bar"
+          style={{ marginTop: -8 }}
+        >
+          <small>
+            规则保护：含 <code>Z</code> 或 <code>±HH:MM</code> 的绝对时间永不被默认或表单偏移改写；仅无时区记录在自动高置信度或主动指定时区下解释。
+          </small>
           <a className="text-button" href={`/api/template?currency=${importCurrency}`}>
             <Icon name="download" size={16} />
-            下载 CSV 模板（内含示例，请替换）
+            下载 CSV 模板
           </a>
-        </Card>
-      </div>
+        </div>
+      )}
 
-      <div className="info-note">
-        已适配 OKX 统一交易 PDF 与 moomoo 英文月结单 PDF（跨页小计与原币种费用精确匹配，MYR
-        等值仅作参考不重复统计）；支付宝及未匹配版式可保存并对照模板补录，或使用上方「快速导入交易明细」。
-      </div>
+      <Card className="dropzone">
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault()
+            void handleFileSelect(e.dataTransfer.files[0])
+          }}
+        >
+          <div className="upload-icon">
+            <Icon name="upload" size={30} />
+          </div>
+          <h2>拖入或选择账单文件</h2>
+          <p>
+            {autoCommitOnUpload
+              ? '自动识别平台与时区，核对无误直接入账'
+              : '上传后立即解析，核对确认再入账'}
+          </p>
+          <label className={`primary file-button ${busy ? 'disabled' : ''}`}>
+            {busy ? '正在解析…' : '选择账单'}
+            <input
+              type="file"
+              aria-label="选择账单文件"
+              disabled={busy}
+              accept=".csv,.xlsx,.pdf,.png,.jpg,.jpeg,.webp"
+              onChange={(e) => {
+                void handleFileSelect(e.target.files?.[0])
+                e.target.value = ''
+              }}
+            />
+          </label>
+          <small title="支持 OKX 统一交易 PDF、moomoo 英文月结单 PDF、标准 CSV/XLSX 与截图凭证">
+            支持 OKX / moomoo PDF、CSV / XLSX、图片 · 最大 20 MB
+          </small>
+        </div>
+      </Card>
 
       <Card>
         <div className="section-heading">
