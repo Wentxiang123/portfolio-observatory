@@ -267,7 +267,7 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
                         assert b1['auto_committed'] is False
                         assert '时区' in (b1.get('auto_commit_skipped_reason') or '')
 
-                        # 2. Re-uploading same file WITH timezone_confirmed=true -> auto-commits into record_only!
+                        # 2. Re-uploading same file WITH explicit manual_override + timezone_confirmed=true -> auto-commits into record_only!
                         r2 = client.post(
                             '/api/import-source',
                             data={
@@ -276,6 +276,7 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
                                 'sync_parse': 'true',
                                 'auto_commit': 'true',
                                 'commit_mode': 'auto',
+                                'timezone_mode': 'manual_override',
                                 'timezone_offset': '+08:00',
                                 'timezone_confirmed': 'true',
                             },

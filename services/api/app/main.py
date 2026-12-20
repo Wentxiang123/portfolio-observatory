@@ -334,6 +334,50 @@ def _normalize_tz_offset(raw: str | None) -> str | None:
     return tz_s
 
 
+def _resolve_tz_spec(raw: str | None) -> str | None:
+    from .statement_detector import normalize_tz_spec
+    canon, _kind = normalize_tz_spec(raw)
+    return canon
+
+
+def _build_batch_timestamp_rows(payload: dict | None) -> list[dict]:
+    from .statement_detector import build_timestamp_view
+    rows = (payload or {}).get('rows') or []
+    return [build_timestamp_view(r) for r in rows if isinstance(r, dict)]
+
+
+def _check_auto_commit_eligibility(payload: dict, *, eff_mode: str, manual_override: bool) -> str | None:
+    """Return a human-readable blocking reason if `payload` must stay in `review`, else `None`."""
+    if payload.get('issues'):
+        first = payload['issues'][0]
+        err = first.get('error') if isinstance(first, dict) else str(first)
+        return f'存在字段或时间校验问题：{err}'
+    dst_issues = payload.get('dst_issues') or []
+    if dst_issues:
+        return f'检测到 {len(dst_issues)} 笔交易处于夏令时歧义或不存在时段，禁止自动入账，请人工核实。'
+    recon_issues = payload.get('reconciliation_issues') or []
+    if recon_issues:
+        return '账单存在未平账或核对差异，禁止自动入账：' + '；'.join(str(x) for x in recon_issues[:3])
+    cash_changes = payload.get('cash_changes') if isinstance(payload.get('cash_changes'), dict) else {}
+    if cash_changes.get('found') and not cash_changes.get('reconciled'):
+        return 'Changes in Cash 现金流水未平账，禁止自动入账，请人工核对。'
+    if cash_changes.get('has_fx_exchange') and (not cash_changes.get('reconciled') or eff_mode == 'ledger'):
+        return '月结单包含跨币种换汇流水且单币种严格账本无法自动拆分平账，禁止自动入账，请人工核对。'
+    ss = payload.get('statement_summary') if isinstance(payload.get('statement_summary'), dict) else {}
+    tz_det = ss.get('timezone_detection') if isinstance(ss.get('timezone_detection'), dict) else {}
+    conf = tz_det.get('confidence')
+    if conf == 'conflict':
+        return '时区规则检测到证据冲突，禁止自动入账（即使主动指定时区也须人工核对确认）。'
+    if payload.get('requires_timezone_confirm') and not payload.get('timezone_confirmed'):
+        return '原文件未标注明确时区或置信度不足，禁止自动入账，请先确认时区。'
+    if not manual_override:
+        if conf == 'unknown':
+            return '时区自动识别置信度不足（unknown），禁止自动入账，请人工核实。'
+        if tz_det and tz_det.get('auto_confirm') is False and not payload.get('timezone_confirmed'):
+            return '时区自动识别未达到高置信度自动确认门槛，禁止自动入账，请人工核实。'
+    return None
+
+
 def _canonical_record_only_asset_key(
     symbol: str,
     currency: str,
@@ -369,40 +413,140 @@ def _apply_batch_timezone_payload(
     payload: dict,
     *,
     currency: str,
-    tz_off: str | None,
+    tz_spec: str | None,
     timezone_confirmed: bool | None,
-) -> dict:
-    """Apply timezone offset & confirmation idempotently from `raw_local_dt` without invalidating `reconciled`."""
+    timezone_mode: str = 'manual_override',
+) -> tuple[dict, list[dict], list[dict]]:
+    """Apply IANA/offset timezone strictly to NAIVE rows ONLY.
+
+    Absolute timestamps (`Z` / `[+-]HH:MM`) are 100% immutable across rows and `closing_at`.
+    DST ambiguity (`ambiguous`) or spring-forward gap (`nonexistent`) records structured
+    errors and forces `requires_timezone_confirm=True`, `timezone_confirmed=False`.
+    """
+    from .statement_detector import (
+        has_explicit_tz_marker,
+        infer_row_tz_state,
+        resolve_naive_local_dt_in_tz,
+    )
     new_payload = dict(payload or {})
-    if tz_off:
-        updated_rows = []
-        for r in new_payload.get('rows') or []:
-            ev = dict(r.get('evidence') if isinstance(r.get('evidence'), dict) else {})
+    apply_tz = bool(tz_spec) and timezone_mode == 'manual_override'
+    updated_rows: list[dict] = []
+    # Preserve pre-existing non-timezone parse errors (e.g. `row: 0` or field parse issues)!
+    existing_issues = [x for x in (new_payload.get('issues') or []) if isinstance(x, dict)]
+    preserved_non_tz_issues = [
+        x for x in existing_issues
+        if not any(k in str(x.get('error') or '') for k in ('时区', '夏令时', 'DST', '时间格式', 'closing_at'))
+    ]
+    issues: list[dict] = list(preserved_non_tz_issues)
+    dst_issues: list[dict] = []
+    any_naive_unresolved = False
+
+    for idx, r in enumerate(new_payload.get('rows') or [], 1):
+        ev = dict(r.get('evidence')) if isinstance(r.get('evidence'), dict) else {}
+        orig_flag = ev.get('has_explicit_tz')
+        raw_oa, has_exp, raw_local = infer_row_tz_state(r, ev)
+        if has_exp and orig_flag is False:
+            # Metadata conflict: original text had explicit suffix while flag said naive -> gate & keep absolute!
+            any_naive_unresolved = True
+            issues.append({'row': idx, 'error': f'第 {idx} 行原文时间含显式时区（{raw_oa}），与历史标记冲突；已保持绝对时刻并请人工复核。'})
+        ev['raw_occurred_at'] = raw_oa
+        ev['has_explicit_tz'] = has_exp
+        if has_exp:
+            # Explicit absolute timestamp is immutable — NEVER rewrite!
+            ev.pop('raw_local_dt', None)
+            ev.pop('dst_issue', None)
             item = {**r, 'evidence': ev}
-            raw_local = ev.get('raw_local_dt')
-            if isinstance(raw_local, str) and raw_local.strip():
-                item['occurred_at'] = raw_local.strip() + tz_off
-            elif isinstance(item.get('occurred_at'), str) and item['occurred_at'].strip():
-                raw_wall = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', item['occurred_at'].strip())
-                ev['raw_local_dt'] = raw_wall
-                item['occurred_at'] = raw_wall + tz_off
+        else:
+            if raw_local:
+                ev['raw_local_dt'] = raw_local
+            item = {**r, 'evidence': ev}
+            if apply_tz and raw_local:
+                resolved_iso, dst_err = resolve_naive_local_dt_in_tz(raw_local, tz_spec)  # type: ignore[arg-type]
+                if dst_err:
+                    any_naive_unresolved = True
+                    ev['dst_issue'] = dst_err
+                    item['evidence'] = ev
+                    label = (
+                        '夏令时歧义重叠（fall-back 重复时刻）'
+                        if dst_err == 'ambiguous'
+                        else ('夏令时不存在时刻（spring-forward 跳变）' if dst_err == 'nonexistent' else '时间格式无法解析')
+                    )
+                    issues.append({'row': idx, 'error': f'{raw_local} 在 {tz_spec} 下属于{label}，请人工指定准确带偏移时间。'})
+                    dst_issues.append({'source_id': str(r.get('source_id') or ''), 'raw_local_dt': raw_local, 'dst_issue': dst_err})
+                    updated_rows.append(item)
+                    continue
+                if resolved_iso:
+                    ev.pop('dst_issue', None)
+                    item['occurred_at'] = resolved_iso
+                    item['evidence'] = ev
+        try:
             vrow = validate(item, currency)
-            if ev.get('raw_local_dt'):
-                merged_ev = dict(vrow.get('evidence') or {})
-                merged_ev['raw_local_dt'] = ev['raw_local_dt']
-                vrow['evidence'] = merged_ev
+            merged_ev = dict(vrow.get('evidence') or {})
+            merged_ev['raw_occurred_at'] = raw_oa
+            merged_ev['has_explicit_tz'] = has_exp
+            merged_ev.pop('dst_issue', None)
+            if has_exp:
+                merged_ev.pop('raw_local_dt', None)
+            elif raw_local:
+                merged_ev['raw_local_dt'] = raw_local
+            vrow['evidence'] = merged_ev
             updated_rows.append(vrow)
-        new_payload['rows'] = updated_rows
-        new_payload['timezone_offset'] = tz_off
-        if isinstance(new_payload.get('closing_at'), str) and new_payload['closing_at'].strip():
+        except (ValueError, TypeError) as exc:
+            any_naive_unresolved = True
+            issues.append({'row': idx, 'error': str(exc)})
+            updated_rows.append(item)
+
+    new_payload['rows'] = updated_rows
+    new_payload['issues'] = issues
+    new_payload['dst_issues'] = dst_issues
+
+    if apply_tz:
+        new_payload['timezone_mode'] = 'manual_override'
+        if tz_spec and re.fullmatch(r'[+-](?:0\d|1[0-4]):[0-5]\d', tz_spec):
+            new_payload['timezone_offset'] = tz_spec
+        else:
+            new_payload['timezone_iana'] = tz_spec
+        # Protect closing_at when original text carries an explicit TZ marker AND block closing DST issues!
+        close_val = new_payload.get('closing_at')
+        if isinstance(close_val, str) and close_val.strip():
+            close_exp = new_payload.get('closing_has_explicit_tz')
             raw_close = new_payload.get('raw_closing_at')
-            if not isinstance(raw_close, str) or not raw_close:
-                raw_close = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', new_payload['closing_at'].strip())
-                new_payload['raw_closing_at'] = raw_close
-            new_payload['closing_at'] = raw_close + tz_off
-    if timezone_confirmed is not None:
+            if isinstance(raw_close, str) and raw_close.strip() and has_explicit_tz_marker(raw_close):
+                close_exp = True
+            elif close_exp is None:
+                if isinstance(raw_close, str) and raw_close.strip():
+                    close_exp = False
+                elif has_explicit_tz_marker(close_val):
+                    close_exp = True
+                else:
+                    close_exp = False
+                    raw_close = close_val.strip()
+            new_payload['closing_has_explicit_tz'] = bool(close_exp)
+            if not close_exp and isinstance(raw_close, str) and raw_close.strip():
+                new_payload['raw_closing_at'] = raw_close.strip()
+                resolved_close, close_dst = resolve_naive_local_dt_in_tz(raw_close.strip(), tz_spec)  # type: ignore[arg-type]
+                if close_dst:
+                    any_naive_unresolved = True
+                    label = (
+                        '夏令时歧义重叠（fall-back 重复时刻）'
+                        if close_dst == 'ambiguous'
+                        else ('夏令时不存在时刻（spring-forward 跳变）' if close_dst == 'nonexistent' else '时间格式无法解析')
+                    )
+                    issues.append({'row': 0, 'error': f'closing_at {raw_close.strip()} 在 {tz_spec} 下属于{label}，禁止自动入账。'})
+                    dst_issues.append({'source_id': '__closing_at__', 'raw_local_dt': raw_close.strip(), 'dst_issue': close_dst})
+                elif resolved_close:
+                    new_payload['closing_at'] = resolved_close
+            elif close_exp:
+                new_payload.pop('raw_closing_at', None)
+
+    new_payload['issues'] = issues
+    new_payload['dst_issues'] = dst_issues
+    if dst_issues or any_naive_unresolved:
+        new_payload['requires_timezone_confirm'] = True
+        new_payload['timezone_confirmed'] = False
+    elif timezone_confirmed is not None:
         new_payload['timezone_confirmed'] = bool(timezone_confirmed)
-    return new_payload
+    return new_payload, issues, dst_issues
 
 
 async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool = True) -> dict:
@@ -417,7 +561,12 @@ async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool
     with Session.begin() as s:
         account(s, aid)
         ledger(s, True)
-        existing = s.scalar(select(Batch).where(Batch.account_id == aid, Batch.sha256 == digest))
+        # Keep previously retracted batches intact for audit trail; dedupe strictly against non-retracted batches.
+        existing = s.scalar(
+            select(Batch)
+            .where(Batch.account_id == aid, Batch.sha256 == digest, Batch.status != 'retracted')
+            .order_by(Batch.created_at.desc())
+        )
         if existing:
             return batch_dict(existing)
         key = uid() + suffix
@@ -443,6 +592,8 @@ async def upload_source(
     sync_parse: bool = Form(default=False),
     auto_commit: bool = Form(default=False),
     commit_mode: str = Form(default='auto'),
+    timezone_mode: str = Form(default='auto'),
+    timezone_iana: str | None = Form(default=None),
     timezone_offset: str | None = Form(default=None),
     timezone_confirmed: bool = Form(default=False),
 ):
@@ -452,7 +603,12 @@ async def upload_source(
     eff_commit_mode_pref = (commit_mode or 'auto').strip().lower()
     if eff_commit_mode_pref not in {'auto', 'ledger', 'record_only'}:
         raise ValueError('导入模式仅支持 auto、ledger 或 record_only。')
-    tz_off = _normalize_tz_offset(timezone_offset)
+    eff_tz_mode = (timezone_mode or 'auto').strip().lower()
+    if eff_tz_mode not in {'auto', 'manual_override'}:
+        raise ValueError('时区模式仅支持 auto 或 manual_override。')
+    # Only honor explicit TZ when caller explicitly opts into `manual_override`!
+    raw_tz_spec = (timezone_iana or timezone_offset) if eff_tz_mode == 'manual_override' else None
+    tz_spec = _resolve_tz_spec(raw_tz_spec) if raw_tz_spec else None
     want_sync = bool(sync_parse or auto_commit)
 
     with Session.begin() as s:
@@ -481,34 +637,56 @@ async def upload_source(
     resolved_mode: str | None = None
     commit_result: dict | None = None
     skipped_reason: str | None = None
+    preview_data: dict | None = None
+    preview_error: str | None = None
 
     with Session.begin() as s:
         if auto_commit:
             ledger(s, True)
         b = get_batch(s, bid, True)
         acct = account(s, b.account_id)
-        if b.status == 'review' and (tz_off is not None or timezone_confirmed):
-            b.payload = _apply_batch_timezone_payload(
+        if b.status == 'review' and eff_tz_mode == 'manual_override' and (tz_spec is not None or timezone_confirmed):
+            updated_payload, _issues, _dst_issues = _apply_batch_timezone_payload(
                 b.payload,
                 currency=acct.currency,
-                tz_off=tz_off,
+                tz_spec=tz_spec,
                 timezone_confirmed=True if timezone_confirmed else None,
+                timezone_mode='manual_override',
             )
+            b.payload = updated_payload
             b.version += 1
-        if auto_commit and b.status == 'review':
-            parser_name = (b.payload.get('statement_summary') or {}).get('parser')
-            eff_mode = (
-                ('record_only' if parser_name == 'moomoo_english_pdf' else 'ledger')
-                if eff_commit_mode_pref == 'auto'
-                else eff_commit_mode_pref
-            )
+        elif b.status == 'review' and eff_tz_mode == 'auto':
+            # Record explicit mode without rewriting any row timestamps!
+            if b.payload.get('timezone_mode') != 'auto':
+                b.payload = {**b.payload, 'timezone_mode': 'auto'}
+        parser_name = (b.payload.get('statement_summary') or {}).get('parser')
+        eff_mode = (
+            ('record_only' if parser_name == 'moomoo_english_pdf' else 'ledger')
+            if eff_commit_mode_pref == 'auto'
+            else eff_commit_mode_pref
+        )
+        if b.status == 'review':
             resolved_mode = eff_mode
-            try:
-                with s.begin_nested():
-                    commit_result = _commit_batch_in_session(s, b, eff_mode)
-                auto_committed = True
-            except ValueError as exc:
-                skipped_reason = str(exc)
+            if auto_commit:
+                gate_reason = _check_auto_commit_eligibility(
+                    b.payload,
+                    eff_mode=eff_mode,
+                    manual_override=(eff_tz_mode == 'manual_override' and bool(tz_spec) and bool(timezone_confirmed)),
+                )
+                if gate_reason:
+                    skipped_reason = gate_reason
+                else:
+                    try:
+                        with s.begin_nested():
+                            commit_result = _commit_batch_in_session(s, b, eff_mode)
+                        auto_committed = True
+                    except ValueError as exc:
+                        skipped_reason = str(exc)
+            if not auto_committed:
+                try:
+                    preview_data = candidate(s, b, mode=eff_mode)[1]
+                except ValueError as exc:
+                    preview_error = str(exc)
         elif b.status == 'committed':
             resolved_mode = b.payload.get('commit_mode', 'ledger')
         out = {
@@ -520,6 +698,9 @@ async def upload_source(
             'commit_mode': resolved_mode,
             'commit_result': commit_result,
             'auto_commit_skipped_reason': skipped_reason,
+            'timestamp_rows': _build_batch_timestamp_rows(b.payload),
+            'preview': preview_data,
+            'preview_error': preview_error,
         }
     return out
 
@@ -535,6 +716,19 @@ def get_batch(s,bid,lock=False):
     if not b:raise HTTPException(404,'批次不存在。')
     return b
 
+@workspace_router.get('/api/batches/{bid}')
+def get_batch_detail(bid: str):
+    with Session() as s:
+        b = get_batch(s, bid)
+        a = account(s, b.account_id)
+        return {
+            **batch_dict(b),
+            'platform': a.platform,
+            'currency': a.currency,
+            'source_name': a.name,
+            'timestamp_rows': _build_batch_timestamp_rows(b.payload),
+        }
+
 @workspace_router.get('/api/batches/{bid}/source')
 def source(bid:str):
     with Session() as s:
@@ -543,50 +737,121 @@ def source(bid:str):
 class Review(BaseModel):
     version:int
     rows:list[dict]=Field(max_length=10000)
-    timezone_confirmed:bool|None=None
+    timezone_mode:str|None=None
+    timezone_iana:str|None=None
     timezone_offset:str|None=None
+    timezone_confirmed:bool|None=None
     reconciliation_acknowledged:bool|None=None
+    mode:str|None=None
 
 @workspace_router.put('/api/batches/{bid}')
 def review(bid:str,body:Review):
-    import re
-    tz_off = None
-    if body.timezone_offset is not None:
-        tz_s = body.timezone_offset.strip()
-        if tz_s == 'Z': tz_s = '+00:00'
-        if not re.fullmatch(r'[+-](?:0\d|1[0-4]):[0-5]\d', tz_s):
-            raise ValueError('时区偏移格式无效，请使用如 +08:00、-04:00 或 -05:00。')
-        tz_off = tz_s
+    from .statement_detector import (
+        has_explicit_tz_marker,
+        infer_row_tz_state,
+        resolve_naive_local_dt_in_tz,
+    )
+    eff_tz_mode = (body.timezone_mode or ('manual_override' if (body.timezone_iana or body.timezone_offset) else 'auto')).strip().lower()
+    if eff_tz_mode not in {'auto', 'manual_override'}:
+        raise ValueError('时区模式仅支持 auto 或 manual_override。')
+    tz_spec = _resolve_tz_spec(body.timezone_iana or body.timezone_offset) if eff_tz_mode == 'manual_override' and (body.timezone_iana or body.timezone_offset) else None
+    eff_mode = (body.mode or '').strip().lower() or None
+    if eff_mode is not None and eff_mode not in {'ledger', 'record_only'}:
+        raise ValueError('预览模式仅支持 ledger 或 record_only。')
+
     with Session.begin() as s:
         b=get_batch(s,bid,True)
         if b.status not in {'review','failed'} or b.version!=body.version:raise HTTPException(409,'批次状态或版本已变化，请刷新。')
         a=account(s,b.account_id)
         prev_rows = b.payload.get('rows', [])
-        original={r.get('source_id'):r.get('evidence',{}) for r in prev_rows}
+        orig_by_id={r.get('source_id'):r for r in prev_rows if isinstance(r, dict)}
         prepared=[]
-        for r in body.rows:
-            ev = dict(original.get(r.get('source_id'),{'manual':True}))
-            item={**r,'evidence':ev}
-            if tz_off:
-                raw_local = ev.get('raw_local_dt')
-                if isinstance(raw_local, str) and raw_local.strip():
-                    # Always convert from ORIGINAL naive wall-clock timestamp so repeated saves are 100% idempotent!
-                    item['occurred_at'] = raw_local.strip() + tz_off
-                elif isinstance(item.get('occurred_at'), str) and item['occurred_at'].strip():
-                    oa = item['occurred_at'].strip()
-                    raw_wall = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', oa)
-                    ev['raw_local_dt'] = raw_wall
-                    item['occurred_at'] = raw_wall + tz_off
-            prepared.append(validate(item, a.currency))
+        issues=[]
+        dst_issues=[]
+        any_naive_unresolved = False
+
+        for idx, r in enumerate(body.rows, 1):
+            orig_row = orig_by_id.get(r.get('source_id'))
+            orig_ev = dict(orig_row.get('evidence')) if isinstance(orig_row, dict) and isinstance(orig_row.get('evidence'), dict) else {'manual': True}
+            if orig_row is not None:
+                # Strictly derive original timezone evidence from server-side `orig_row` / `orig_ev`
+                # so clients cannot tamper with `raw_occurred_at`, `has_explicit_tz`, or `raw_local_dt`!
+                raw_oa, has_exp, raw_local = infer_row_tz_state(orig_row, orig_ev)
+            else:
+                raw_oa, has_exp, raw_local = infer_row_tz_state(r, orig_ev)
+            ev = dict(orig_ev)
+            ev['raw_occurred_at'] = raw_oa
+            ev['has_explicit_tz'] = has_exp
+            item = {**r, 'evidence': ev}
+
+            if has_exp:
+                # Explicit absolute timestamps (`Z` / `[+-]HH:MM`) are 100% immutable!
+                ev.pop('raw_local_dt', None)
+                ev.pop('dst_issue', None)
+                if orig_row is not None:
+                    orig_oa_str = str(orig_row.get('occurred_at') or '').strip()
+                    client_oa_str = str(r.get('occurred_at') or '').strip()
+                    if orig_oa_str and client_oa_str != orig_oa_str:
+                        try:
+                            o_dt = datetime.fromisoformat(orig_oa_str.replace('Z', '+00:00').replace('z', '+00:00'))
+                            c_dt = datetime.fromisoformat(client_oa_str.replace('Z', '+00:00').replace('z', '+00:00'))
+                            if o_dt.tzinfo is None or c_dt.tzinfo is None or o_dt.astimezone(timezone.utc) != c_dt.astimezone(timezone.utc):
+                                raise ValueError('含显式时区的原始成交时间不可被改写；如需修正请核对原凭证或撤销重导。')
+                        except ValueError as exc:
+                            if '不可被改写' in str(exc):
+                                raise
+                            raise ValueError('含显式时区的原始成交时间不可被改写；如需修正请核对原凭证或撤销重导。') from exc
+                    item['occurred_at'] = orig_oa_str
+            else:
+                if raw_local:
+                    ev['raw_local_dt'] = raw_local
+                if tz_spec and raw_local:
+                    resolved_iso, dst_err = resolve_naive_local_dt_in_tz(raw_local, tz_spec)
+                    if dst_err:
+                        any_naive_unresolved = True
+                        ev['dst_issue'] = dst_err
+                        item['evidence'] = ev
+                        label = (
+                            '夏令时歧义重叠（fall-back 重复时刻）'
+                            if dst_err == 'ambiguous'
+                            else ('夏令时不存在时刻（spring-forward 跳变）' if dst_err == 'nonexistent' else '时间格式无法解析')
+                        )
+                        issues.append({'row': idx, 'error': f'{raw_local} 在 {tz_spec} 下属于{label}，请人工指定准确带偏移时间。'})
+                        dst_issues.append({'source_id': str(r.get('source_id') or ''), 'raw_local_dt': raw_local, 'dst_issue': dst_err})
+                        prepared.append(item)
+                        continue
+                    if resolved_iso:
+                        ev.pop('dst_issue', None)
+                        item['occurred_at'] = resolved_iso
+                        item['evidence'] = ev
+
+            # Non-DST validation errors (e.g. missing fee, invalid quantity/symbol) MUST raise 422
+            # so invalid review saves preserve `b.version` cleanly!
+            vrow = validate(item, a.currency)
+            merged_ev = dict(vrow.get('evidence') or {})
+            merged_ev['raw_occurred_at'] = raw_oa
+            merged_ev['has_explicit_tz'] = has_exp
+            merged_ev.pop('dst_issue', None)
+            if has_exp:
+                merged_ev.pop('raw_local_dt', None)
+            elif raw_local:
+                merged_ev['raw_local_dt'] = raw_local
+            vrow['evidence'] = merged_ev
+            prepared.append(vrow)
+
         # Detect substantive edits (excluding pure tz offset rewrites) to invalidate stale `reconciled=True`!
         def _row_sig(lst):
-            return [
-                (r.get('source_id'), r.get('kind'), r.get('symbol'), r.get('currency'),
-                 str(D(str(r.get('quantity') or '0'))), str(D(str(r.get('price') or '0'))), str(D(str(r.get('fee') or '0'))))
-                for r in lst
-            ]
+            out_sig = []
+            for x in lst:
+                try:
+                    q_s, p_s, f_s = str(D(str(x.get('quantity') or '0'))), str(D(str(x.get('price') or '0'))), str(D(str(x.get('fee') or '0')))
+                except Exception:
+                    q_s, p_s, f_s = str(x.get('quantity') or ''), str(x.get('price') or ''), str(x.get('fee') or '')
+                out_sig.append((x.get('source_id'), x.get('kind'), x.get('symbol'), x.get('currency'), q_s, p_s, f_s))
+            return out_sig
+
         rows_modified = _row_sig(prepared) != _row_sig(prev_rows)
-        new_payload={**b.payload,'rows':prepared,'issues':[]}
+        new_payload={**b.payload,'rows':prepared,'issues':issues,'dst_issues':dst_issues}
         if rows_modified:
             new_payload['rows_modified'] = True
             new_payload['reconciled'] = False
@@ -599,19 +864,72 @@ def review(bid:str,body:Review):
                 new_payload['reconciliation_issues'] = cur_ri
         elif body.reconciliation_acknowledged is not None:
             new_payload['reconciliation_acknowledged'] = bool(body.reconciliation_acknowledged)
-        if tz_off:
-            new_payload['timezone_offset'] = tz_off
-            raw_close = new_payload.get('raw_closing_at')
-            if isinstance(new_payload.get('closing_at'), str) and new_payload['closing_at'].strip():
-                if not isinstance(raw_close, str) or not raw_close:
-                    raw_close = re.sub(r'(?:Z|[+-]\d{2}:\d{2})$', '', new_payload['closing_at'].strip())
-                    new_payload['raw_closing_at'] = raw_close
-                new_payload['closing_at'] = raw_close + tz_off
-        if body.timezone_confirmed is not None:
+
+        if tz_spec:
+            new_payload['timezone_mode'] = 'manual_override'
+            if re.fullmatch(r'[+-](?:0\d|1[0-4]):[0-5]\d', tz_spec):
+                new_payload['timezone_offset'] = tz_spec
+            else:
+                new_payload['timezone_iana'] = tz_spec
+            # Protect closing_at when original text carries an explicit TZ marker AND block closing DST issues!
+            close_val = new_payload.get('closing_at')
+            if isinstance(close_val, str) and close_val.strip():
+                close_exp = new_payload.get('closing_has_explicit_tz')
+                raw_close = new_payload.get('raw_closing_at')
+                if isinstance(raw_close, str) and raw_close.strip() and has_explicit_tz_marker(raw_close):
+                    close_exp = True
+                elif close_exp is None:
+                    if isinstance(raw_close, str) and raw_close.strip():
+                        close_exp = False
+                    elif has_explicit_tz_marker(close_val):
+                        close_exp = True
+                    else:
+                        close_exp = False
+                        raw_close = close_val.strip()
+                new_payload['closing_has_explicit_tz'] = bool(close_exp)
+                if not close_exp and isinstance(raw_close, str) and raw_close.strip():
+                    new_payload['raw_closing_at'] = raw_close.strip()
+                    resolved_close, close_dst = resolve_naive_local_dt_in_tz(raw_close.strip(), tz_spec)
+                    if close_dst:
+                        any_naive_unresolved = True
+                        label = (
+                            '夏令时歧义重叠（fall-back 重复时刻）'
+                            if close_dst == 'ambiguous'
+                            else ('夏令时不存在时刻（spring-forward 跳变）' if close_dst == 'nonexistent' else '时间格式无法解析')
+                        )
+                        issues.append({'row': 0, 'error': f'closing_at {raw_close.strip()} 在 {tz_spec} 下属于{label}，禁止自动入账。'})
+                        dst_issues.append({'source_id': '__closing_at__', 'raw_local_dt': raw_close.strip(), 'dst_issue': close_dst})
+                    elif resolved_close:
+                        new_payload['closing_at'] = resolved_close
+                elif close_exp:
+                    new_payload.pop('raw_closing_at', None)
+
+        new_payload['issues'] = issues
+        new_payload['dst_issues'] = dst_issues
+        if dst_issues or any_naive_unresolved:
+            new_payload['requires_timezone_confirm'] = True
+            new_payload['timezone_confirmed'] = False
+        elif body.timezone_confirmed is not None:
             new_payload['timezone_confirmed'] = bool(body.timezone_confirmed)
+
         b.payload=new_payload;b.version+=1;b.status='review'
-        s.add(Audit(action='review',target=bid,details={'version':b.version,'rows':prepared,'timezone_confirmed':new_payload.get('timezone_confirmed'),'rows_modified':rows_modified}))
-        return batch_dict(b)
+        s.add(Audit(action='review',target=bid,details={'version':b.version,'rows':prepared,'timezone_confirmed':new_payload.get('timezone_confirmed'),'rows_modified':rows_modified,'dst_issue_count':len(dst_issues)}))
+
+        parser_name = (new_payload.get('statement_summary') or {}).get('parser')
+        preview_mode = eff_mode or ('record_only' if parser_name == 'moomoo_english_pdf' else 'ledger')
+        preview_data = None
+        preview_error = None
+        try:
+            preview_data = candidate(s, b, mode=preview_mode)[1]
+        except ValueError as exc:
+            preview_error = str(exc)
+
+        return {
+            **batch_dict(b),
+            'timestamp_rows': _build_batch_timestamp_rows(b.payload),
+            'preview': preview_data,
+            'preview_error': preview_error,
+        }
 
 @workspace_router.post('/api/batches/{bid}/retry')
 def retry_batch(bid:str):
@@ -646,6 +964,8 @@ def delete_batch(bid:str):
 def _check_batch_review_gates(b):
     if b.payload.get('issues'):
         raise ValueError('请修正解析问题并保存核对结果。')
+    if b.payload.get('dst_issues'):
+        raise ValueError('检测到夏令时歧义或不存在时刻，禁止入账，请人工指定准确带偏移时间。')
     if b.payload.get('requires_timezone_confirm') and not b.payload.get('timezone_confirmed'):
         raise ValueError('原文件未标注明确时区，请在核对弹窗中勾选确认原账单时区后再入账。')
     recon_issues = b.payload.get('reconciliation_issues') or []
@@ -724,7 +1044,8 @@ def preview(bid:str,body:PreviewReq|None=None):
     with Session() as s:
         b=get_batch(s,bid)
         if b.status!='review':raise HTTPException(409,'请等待解析完成后再核对。')
-        return candidate(s,b,mode=mode)[1]
+        res = candidate(s,b,mode=mode)[1]
+        return {**res, 'timestamp_rows': _build_batch_timestamp_rows(b.payload)}
 
 class Version(BaseModel):
     version:int

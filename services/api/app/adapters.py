@@ -2,12 +2,23 @@ import csv, io
 from collections import defaultdict
 from decimal import Decimal as D
 from .domain import FIELDS
+from .statement_detector import has_explicit_tz_marker
 
 def normalize_generic(rows):
     result=[]
     for i,row in enumerate(rows,2):
         r={k:str(row.get(k,'') if row.get(k) is not None else '') for k in FIELDS}
-        r['evidence']={'row':i,'raw':{str(k):str(v) for k,v in row.items()}}
+        raw_oa = r['occurred_at'].strip()
+        is_explicit = has_explicit_tz_marker(raw_oa)
+        ev = {
+            'row': i,
+            'raw': {str(k): str(v) for k, v in row.items()},
+            'raw_occurred_at': raw_oa,
+            'has_explicit_tz': is_explicit,
+        }
+        if not is_explicit and raw_oa:
+            ev['raw_local_dt'] = raw_oa
+        r['evidence'] = ev
         result.append(r)
     return result
 
@@ -63,10 +74,13 @@ def parse_file(path, currency, platform=None):
                 for r in records:
                     if r['账单类型']=='划转':
                         delta=D(r['交易账户余额变动'])
-                        rows.append({'source_id':r['id'],'occurred_at':r['时间'].replace(' ','T')+'+08:00',
+                        raw_wall=r['时间'].strip()
+                        raw_local=raw_wall.replace(' ','T')
+                        rows.append({'source_id':r['id'],'occurred_at':raw_local+'+08:00',
                           'kind':'DEPOSIT' if delta>0 else 'WITHDRAWAL','symbol':r['交易账户余额单位'],
                           'currency':r['交易账户余额单位'],'quantity':str(abs(delta)),'price':'1','fee':'0',
-                          'fee_currency':r['交易账户余额单位'],'evidence':{'page':r['_page'],'raw':r}})
+                          'fee_currency':r['交易账户余额单位'],
+                          'evidence':{'page':r['_page'],'raw':r,'raw_occurred_at':raw_wall,'has_explicit_tz':False,'raw_local_dt':raw_local}})
                     elif r['账单类型']=='币币': orders[r['关联订单id']].append(r)
                     else: raise ValueError('PDF含未支持的账单类型，请使用标准模板核对。')
                 for order,legs in orders.items():
@@ -84,14 +98,24 @@ def parse_file(path, currency, platform=None):
                         raise ValueError('资产腿数量、费用与余额变动不一致，请人工核对。')
                     if difference:
                         notes.append(f'订单 {order}：原账单资产变动与数量减费用相差 {difference}，在末位精度范围内；按数量与明确费用入账，保留原文。')
-                    rows.append({'source_id':order,'occurred_at':asset['时间'].replace(' ','T')+'+08:00','kind':kind,
+                    raw_wall=asset['时间'].strip()
+                    raw_local=raw_wall.replace(' ','T')
+                    rows.append({'source_id':order,'occurred_at':raw_local+'+08:00','kind':kind,
                       'symbol':asset['交易账户余额单位'],'currency':currency,'quantity':str(q),'price':str(p),
-                      'fee':str(f),'fee_currency':asset['手续费单位'],'evidence':{'page':asset['_page'],'raw_legs':legs}})
+                      'fee':str(f),'fee_currency':asset['手续费单位'],
+                      'evidence':{'page':asset['_page'],'raw_legs':legs,'raw_occurred_at':raw_wall,'has_explicit_tz':False,'raw_local_dt':raw_local}})
                 notes+=['识别为 OKX 统一交易账单，两币种腿已合并为一次交易。',
                   '划转相对当前交易子账户记作流入/流出；不能据此推断全平台净投入。',
-                  '该版式按北京时间解释，请在核对页确认原文件时区。']
+                  '原 PDF 时间未显式标注时区，暂按北京时间（Asia/Shanghai / +08:00）预览，请在核对页确认原文件时区。']
+                max_wall=max(r['时间'].strip() for r in records).replace(' ','T')
                 return {'rows':rows,'notes':notes,'raw_text':raw[:24000],
-                  'closing_balances':control,'closing_at':max(r['时间'] for r in records).replace(' ','T')+'+08:00'}
+                  'closing_balances':control,'closing_at':max_wall+'+08:00',
+                  'raw_closing_at':max_wall,'closing_has_explicit_tz':False,
+                  'requires_timezone_confirm':True,'timezone_confirmed':False,
+                  'timezone_offset':'+08:00','timezone_iana':'Asia/Shanghai',
+                  'statement_summary':{'parser':'okx_unified_pdf','detected_platform':'OKX','recommended_mode':'ledger',
+                    'timezone_detection':{'offset':'+08:00','iana':'Asia/Shanghai','confidence':'medium','source':'okx_pdf_default',
+                      'auto_confirm':False,'reasons':['OKX 统一交易账单 PDF 未显式标注时区，暂按 Asia/Shanghai（+08:00）预览，请人工核实。'],'dst_issues':[]}}}
             return {'rows':[],'notes':['未匹配已验证的交易表格。请对照原文手工补录，或上传标准CSV/XLSX；资金账单不推测为买卖。'],'raw_text':raw[:24000]}
     if suffix in {'.png','.jpg','.jpeg','.webp'}:
         from PIL import Image

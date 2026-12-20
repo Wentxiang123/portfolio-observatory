@@ -30,7 +30,20 @@ def validate(row, currency=None):
         raise ValueError('资产代码或记录ID格式不正确。')
     if currency and r['currency']!=currency:
         raise ValueError('流水计价币与所选账单计价币不一致，请按币种拆分文件并选择对应计价币，无需创建账户。')
-    t=datetime.fromisoformat(r['occurred_at'].replace('Z','+00:00'))
+    orig_oa = r['occurred_at']
+    ev = dict(row.get('evidence')) if isinstance(row.get('evidence'), dict) else {}
+    raw_ev_oa = ev.get('raw_occurred_at') if isinstance(ev.get('raw_occurred_at'), str) and ev.get('raw_occurred_at').strip() else None
+    _tz_suf_re = re.compile(r'(?:[Zz]|[+-](?:0\d|1[0-4]):?[0-5]\d)$')
+    if raw_ev_oa and _tz_suf_re.search(raw_ev_oa.strip()):
+        # Original text explicit suffix always wins over any conflicting flag / raw_local_dt!
+        ev['has_explicit_tz'] = True
+        ev.pop('raw_local_dt', None)
+    elif not isinstance(ev.get('has_explicit_tz'), bool):
+        ev['has_explicit_tz'] = bool(_tz_suf_re.search(orig_oa))
+    ev.setdefault('raw_occurred_at', orig_oa)
+    if ev.get('has_explicit_tz'):
+        ev.pop('raw_local_dt', None)
+    t=datetime.fromisoformat(orig_oa.replace('Z','+00:00').replace('z','+00:00'))
     if t.tzinfo is None:
         raise ValueError('成交时间须包含时区，例如 2026-10-14T22:49:21+08:00。')
     r['occurred_at']=t.astimezone(timezone.utc).isoformat()
@@ -49,7 +62,7 @@ def validate(row, currency=None):
     if r['kind']=='OPENING' and r['symbol']!=r['currency'] and p<=0:
         raise ValueError('本版资产期初记录须提供已知正数单位成本；未知成本不能填0。')
     for k,n in zip(('quantity','price','fee'),(q,p,f)): r[k]=str(n)
-    r['evidence']=row.get('evidence',{})
+    r['evidence']=ev
     return r
 
 def compute(rows, quotes, currency):

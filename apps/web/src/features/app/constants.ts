@@ -27,6 +27,26 @@ export type Position = {
   quote: Quote | null
 }
 
+export type TimestampRow = {
+  source_id: string
+  symbol: string
+  kind: string
+  raw_occurred_at: string
+  has_explicit_tz: boolean
+  raw_local_dt?: string | null
+  utc_iso?: string | null
+  bj_display?: string | null
+  attribution_date?: string | null
+  is_cross_day?: boolean
+  dst_issue?: string | null
+}
+
+export type DstIssue = {
+  source_id?: string
+  raw_local_dt?: string
+  dst_issue?: string
+}
+
 export type StatementSummary = {
   parser?: string
   base_currency?: string
@@ -43,10 +63,12 @@ export type StatementSummary = {
   recommended_mode?: 'ledger' | 'record_only' | null
   timezone_detection?: {
     offset?: string | null
+    iana?: string | null
     confidence?: 'high' | 'medium' | 'conflict' | 'unknown'
     source?: string
     reasons?: string[]
     auto_confirm?: boolean
+    dst_issues?: DstIssue[]
   }
   reconciled?: boolean
   cash_movement_count?: number
@@ -73,10 +95,14 @@ export type Batch = {
   status: string
   version: number
   created_at: string
+  timestamp_rows?: TimestampRow[]
+  preview?: Preview | null
+  preview_error?: string | null
   payload: {
     rows?: Row[]
     notes?: string[]
     issues?: { row: number; error: string }[]
+    dst_issues?: DstIssue[]
     reconciliation_issues?: string[]
     reconciliation_acknowledged?: boolean
     reconciled?: boolean
@@ -84,6 +110,8 @@ export type Batch = {
     requires_timezone_confirm?: boolean
     timezone_confirmed?: boolean
     timezone_offset?: string
+    timezone_iana?: string
+    timezone_mode?: 'auto' | 'manual_override'
     statement_summary?: StatementSummary
     raw_text?: string
   }
@@ -96,6 +124,7 @@ export type Preview = {
   duplicate_count: number
   cash: string | null
   positions: Position[]
+  timestamp_rows?: TimestampRow[]
 }
 
 export const BATCH_FIELDS = [

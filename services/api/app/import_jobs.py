@@ -251,21 +251,79 @@ def _run_claimed_import_job(
             payload = effective_parse(path, currency, platform=platform)
         except TypeError:
             payload = effective_parse(path, currency)
+        from .statement_detector import infer_row_tz_state
         issues = list(payload.get('issues') or [])
         validated_rows = []
+        explicit_count = 0
+        naive_count = 0
         for i, r in enumerate(payload.get('rows') or []):
+            orig_ev = dict(r.get('evidence')) if isinstance(r.get('evidence'), dict) else {}
+            raw_oa, has_exp, raw_local = infer_row_tz_state(r, orig_ev)
+            orig_ev['raw_occurred_at'] = raw_oa
+            orig_ev['has_explicit_tz'] = has_exp
+            if has_exp:
+                orig_ev.pop('raw_local_dt', None)
+                explicit_count += 1
+            else:
+                if raw_local:
+                    orig_ev['raw_local_dt'] = raw_local
+                naive_count += 1
+            r_in = {**r, 'evidence': orig_ev}
             try:
-                orig_ev = r.get('evidence') if isinstance(r.get('evidence'), dict) else {}
-                vrow = validate(r, currency)
-                if orig_ev.get('raw_local_dt'):
-                    merged_ev = dict(vrow.get('evidence') or {})
-                    merged_ev['raw_local_dt'] = orig_ev['raw_local_dt']
-                    vrow['evidence'] = merged_ev
+                vrow = validate(r_in, currency)
+                merged_ev = dict(vrow.get('evidence') or {})
+                merged_ev['raw_occurred_at'] = raw_oa
+                merged_ev['has_explicit_tz'] = has_exp
+                if has_exp:
+                    merged_ev.pop('raw_local_dt', None)
+                elif raw_local:
+                    merged_ev['raw_local_dt'] = raw_local
+                vrow['evidence'] = merged_ev
                 validated_rows.append(vrow)
             except (ValueError, TypeError) as e:
                 issues.append({'row': i + 1, 'error': str(e)})
-                validated_rows.append(r)
+                validated_rows.append(r_in)
         payload = {**payload, 'rows': validated_rows, 'issues': issues}
+        # Populate timezone detection metadata for generic CSV/XLSX files when not already provided by a dedicated parser
+        ss = dict(payload.get('statement_summary')) if isinstance(payload.get('statement_summary'), dict) else {}
+        if 'timezone_detection' not in ss and (explicit_count or naive_count):
+            if naive_count == 0 and explicit_count > 0:
+                ss['timezone_detection'] = {
+                    'offset': None,
+                    'iana': None,
+                    'confidence': 'high',
+                    'source': 'explicit_row_tz',
+                    'auto_confirm': True,
+                    'reasons': [f'全部 {explicit_count} 条记录已含显式时区（Z 或 ±HH:MM），绝不被默认偏移改写。'],
+                    'dst_issues': [],
+                }
+                payload.setdefault('requires_timezone_confirm', False)
+                payload.setdefault('timezone_confirmed', True)
+            elif explicit_count > 0 and naive_count > 0:
+                ss['timezone_detection'] = {
+                    'offset': None,
+                    'iana': None,
+                    'confidence': 'unknown',
+                    'source': 'mixed',
+                    'auto_confirm': False,
+                    'reasons': [f'{explicit_count} 条含显式时区（保持不变），{naive_count} 条缺少时区需人工指定 IANA 时区。'],
+                    'dst_issues': [],
+                }
+                payload['requires_timezone_confirm'] = True
+                payload['timezone_confirmed'] = False
+            else:
+                ss['timezone_detection'] = {
+                    'offset': None,
+                    'iana': None,
+                    'confidence': 'unknown',
+                    'source': 'none',
+                    'auto_confirm': False,
+                    'reasons': [f'{naive_count} 条记录缺少显式时区，禁止静默猜测，请主动指定 IANA 时区并确认。'],
+                    'dst_issues': [],
+                }
+                payload['requires_timezone_confirm'] = True
+                payload['timezone_confirmed'] = False
+            payload['statement_summary'] = ss
         status = 'review'
     except Exception as e:
         payload = {

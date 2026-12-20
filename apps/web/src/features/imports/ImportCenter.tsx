@@ -12,14 +12,17 @@ import {
   type Batch,
   type Preview,
   type Row,
+  type TimestampRow,
 } from '../app/constants'
 
 export type ImportUploadOptions = {
   syncParse: boolean
   autoCommit: boolean
   commitMode: 'auto' | 'record_only' | 'ledger'
-  timezoneOffset: string
-  timezoneConfirmed: boolean
+  timezoneMode: 'auto' | 'manual_override'
+  timezoneIana?: string
+  timezoneOffset?: string
+  timezoneConfirmed?: boolean
 }
 
 export type ImportUploadResult = Batch & {
@@ -27,6 +30,36 @@ export type ImportUploadResult = Batch & {
   commit_mode?: string | null
   commit_result?: { new_count?: number; duplicate_count?: number } | null
   auto_commit_skipped_reason?: string | null
+}
+
+const IANA_OPTIONS = [
+  { value: 'Asia/Shanghai', label: 'Asia/Shanghai（北京时间 UTC+08:00）' },
+  { value: 'Asia/Kuala_Lumpur', label: 'Asia/Kuala_Lumpur（MYT UTC+08:00）' },
+  { value: 'Asia/Hong_Kong', label: 'Asia/Hong_Kong（HKT UTC+08:00）' },
+  { value: 'Asia/Singapore', label: 'Asia/Singapore（SGT UTC+08:00）' },
+  { value: 'America/New_York', label: 'America/New_York（美东自动区分 EST/EDT）' },
+  { value: 'UTC', label: 'UTC（协调世界时）' },
+]
+
+function confidenceLabel(conf?: string): string {
+  if (conf === 'high') return '高置信度'
+  if (conf === 'medium') return '中置信度（建议核实）'
+  if (conf === 'conflict') return '存在冲突（已阻断自动入账）'
+  return '未知（需人工确认）'
+}
+
+function dstLabel(issue?: string | null): string {
+  if (issue === 'ambiguous') return 'DST 歧义重叠'
+  if (issue === 'nonexistent') return 'DST 不存在时刻'
+  if (issue === 'invalid') return '时间无法解析'
+  return issue ?? ''
+}
+
+function commitModeImpactText(mode: 'auto' | 'record_only' | 'ledger', platform: string): string {
+  if (mode === 'record_only') return '仅记录交易明细 · 不改动现金与持仓'
+  if (mode === 'ledger') return '严格账本入账 · 会变动现金与持仓并校验余额'
+  if (platform === 'moomoo') return 'moomoo 默认仅记录明细（不改现金持仓）；其他账本严格校验余额'
+  return '默认按严格账本入账 · 会变动现金与持仓'
 }
 
 type ImportCenterProps = {
@@ -66,87 +99,131 @@ export function ImportCenter({
 }: ImportCenterProps) {
   const [selected, setSelected] = useState<Batch | null>(null)
   const [rows, setRows] = useState<Row[]>([])
+  const [timestampRows, setTimestampRows] = useState<TimestampRow[]>([])
   const [preview, setPreview] = useState<Preview | null>(null)
+  const [previewError, setPreviewError] = useState('')
+  const [reviewTzMode, setReviewTzMode] = useState<'auto' | 'manual_override'>('auto')
   const [reviewTzConfirmed, setReviewTzConfirmed] = useState(false)
-  const [reviewTzOffset, setReviewTzOffset] = useState('+08:00')
+  const [reviewTzIana, setReviewTzIana] = useState('Asia/Shanghai')
   const [reviewCommitMode, setReviewCommitMode] = useState<'ledger' | 'record_only'>('ledger')
   const [reviewReconAck, setReviewReconAck] = useState(false)
   const [reviewSkipNote, setReviewSkipNote] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [confirmRetract, setConfirmRetract] = useState(false)
-  // Pre-upload options: synchronous parse + optional zero-click auto-commit
-  const [uploadTzOffset, setUploadTzOffset] = useState('+08:00')
+  // Pre-upload options: auto-detect timezone & auto-commit OFF by default (B0 bill protection)
+  const [uploadTzMode, setUploadTzMode] = useState<'auto' | 'manual_override'>('auto')
+  const [uploadTzIana, setUploadTzIana] = useState('Asia/Shanghai')
   const [uploadCommitMode, setUploadCommitMode] = useState<'auto' | 'record_only' | 'ledger'>('auto')
-  const [autoCommitOnUpload, setAutoCommitOnUpload] = useState(true)
+  const [autoCommitOnUpload, setAutoCommitOnUpload] = useState(false)
 
   const reviewUnit = selected?.currency ?? importCurrency
 
   function openBatch(b: Batch, skipReason = '') {
     setSelected(b)
     setRows((b.payload.rows ?? []).map((r) => ({ ...r })))
-    setPreview(null)
+    setTimestampRows(b.timestamp_rows ?? [])
+    setPreview(b.preview ?? null)
+    setPreviewError(b.preview_error ?? '')
     setReviewSkipNote(skipReason)
     setConfirmRetract(false)
     setReviewTzConfirmed(Boolean(b.payload.timezone_confirmed))
-    setReviewTzOffset(b.payload.timezone_offset || uploadTzOffset || '+08:00')
+    setReviewTzMode(b.payload.timezone_mode === 'manual_override' ? 'manual_override' : 'auto')
+    const detIana = b.payload.timezone_iana || b.payload.statement_summary?.timezone_detection?.iana
+    if (detIana && IANA_OPTIONS.some((o) => o.value === detIana)) {
+      setReviewTzIana(detIana)
+    } else {
+      setReviewTzIana(uploadTzIana || 'Asia/Shanghai')
+    }
     setReviewReconAck(Boolean(b.payload.reconciliation_acknowledged))
     setReviewCommitMode(
       b.payload.statement_summary?.parser === 'moomoo_english_pdf' ? 'record_only' : 'ledger',
     )
+    if (!b.timestamp_rows) {
+      void api<Batch>(`/batches/${b.id}`)
+        .then((detail) => {
+          setTimestampRows(detail.timestamp_rows ?? [])
+        })
+        .catch(() => {})
+    }
   }
 
   async function handleFileSelect(file?: File) {
     if (!file) return
-    const res = await onUpload(file, {
+    const opts: ImportUploadOptions = {
       syncParse: true,
       autoCommit: autoCommitOnUpload,
       commitMode: uploadCommitMode,
-      timezoneOffset: uploadTzOffset,
-      timezoneConfirmed: true,
-    })
+      timezoneMode: uploadTzMode,
+    }
+    if (uploadTzMode === 'manual_override') {
+      opts.timezoneIana = uploadTzIana
+      opts.timezoneConfirmed = true
+    }
+    const res = await onUpload(file, opts)
     if (res && !res.auto_committed && ['review', 'failed'].includes(res.status)) {
       openBatch(res, res.auto_commit_skipped_reason || '')
     }
   }
 
-  async function saveReview(): Promise<Batch | null> {
+  function buildReviewBody() {
     if (!selected) return null
-    const body: Record<string, unknown> = { version: selected.version, rows }
-    if (selected.payload.requires_timezone_confirm) {
+    const body: Record<string, unknown> = {
+      version: selected.version,
+      rows,
+      timezone_mode: reviewTzMode,
+      mode: reviewCommitMode,
+    }
+    if (reviewTzMode === 'manual_override') {
+      body.timezone_iana = reviewTzIana
       body.timezone_confirmed = reviewTzConfirmed
-      body.timezone_offset = reviewTzOffset
+    } else if (selected.payload.requires_timezone_confirm) {
+      body.timezone_confirmed = reviewTzConfirmed
     }
     if ((selected.payload.reconciliation_issues?.length ?? 0) > 0) {
       body.reconciliation_acknowledged = reviewReconAck
     }
+    return body
+  }
+
+  async function saveReview(): Promise<Batch | null> {
+    if (!selected) return null
+    const body = buildReviewBody()
+    if (!body) return null
     const updated = await api<Batch>(`/batches/${selected.id}`, body, 'PUT')
     const merged = { ...selected, ...updated }
     setSelected(merged)
     setRows(updated.payload.rows ?? [])
+    setTimestampRows(updated.timestamp_rows ?? [])
+    setPreview(updated.preview ?? null)
+    setPreviewError(updated.preview_error ?? '')
     await onReload()
-    setPreview(await api<Preview>(`/batches/${selected.id}/preview`, { mode: reviewCommitMode }))
     return merged
   }
 
   async function saveAndCommitDirectly() {
     if (!selected) return
-    const body: Record<string, unknown> = { version: selected.version, rows }
-    if (selected.payload.requires_timezone_confirm) {
-      body.timezone_confirmed = reviewTzConfirmed
-      body.timezone_offset = reviewTzOffset
+    const updated = await saveReview()
+    if (!updated) return
+    if (
+      (updated.payload.issues?.length ?? 0) > 0 ||
+      (updated.payload.dst_issues?.length ?? 0) > 0 ||
+      (updated.payload.requires_timezone_confirm && !updated.payload.timezone_confirmed) ||
+      ((updated.payload.reconciliation_issues?.length ?? 0) > 0 &&
+        !updated.payload.reconciliation_acknowledged) ||
+      !updated.preview
+    ) {
+      setReviewSkipNote(updated.preview_error || '保存后仍存在待核对问题，请先处理后再确认入账。')
+      return
     }
-    if ((selected.payload.reconciliation_issues?.length ?? 0) > 0) {
-      body.reconciliation_acknowledged = reviewReconAck
-    }
-    const updated = await api<Batch>(`/batches/${selected.id}`, body, 'PUT')
-    const nextVersion = updated.version
     await api(`/batches/${selected.id}/commit`, {
-      version: nextVersion,
+      version: updated.version,
       mode: reviewCommitMode,
     })
     setSelected(null)
     setRows([])
+    setTimestampRows([])
     setPreview(null)
+    setPreviewError('')
     setReviewSkipNote('')
     onRetractResetAudit()
     onNotice('')
@@ -162,11 +239,11 @@ export function ImportCenter({
 
   return (
     <>
-      <div className="import-source-bar">
+      <div className="import-source-bar" style={{ flexWrap: 'wrap' }}>
         <div>
           <b>统一导入中心：账单核对 &amp; 交易明细导入</b>
           <small>
-            支持 OKX 统一账单 PDF、moomoo 英文月结单 PDF、标准 CSV/XLSX 与多格式批量交易明细导入。
+            {commitModeImpactText(uploadCommitMode, importPlatform)}
           </small>
         </div>
         <label>
@@ -201,18 +278,32 @@ export function ImportCenter({
           </select>
         </label>
         <label>
-          账单时区
+          时间依据
           <select
-            aria-label="上传默认账单时区"
-            value={uploadTzOffset}
-            onChange={(e) => setUploadTzOffset(e.target.value)}
+            aria-label="上传时间依据"
+            value={uploadTzMode}
+            onChange={(e) => setUploadTzMode(e.target.value as 'auto' | 'manual_override')}
           >
-            <option value="+08:00">UTC+08:00（MYT/北京时间）</option>
-            <option value="-04:00">UTC-04:00（EDT 美东夏令时）</option>
-            <option value="-05:00">UTC-05:00（EST 美东冬令时）</option>
-            <option value="+00:00">UTC+00:00（UTC）</option>
+            <option value="auto">按文件自动识别（推荐）</option>
+            <option value="manual_override">主动指定 IANA 时区</option>
           </select>
         </label>
+        {uploadTzMode === 'manual_override' && (
+          <label>
+            指定时区
+            <select
+              aria-label="上传指定 IANA 时区"
+              value={uploadTzIana}
+              onChange={(e) => setUploadTzIana(e.target.value)}
+            >
+              {IANA_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>
           入账方式
           <select
@@ -505,40 +596,98 @@ export function ImportCenter({
                     )}
                 </div>
               )}
+              {selected.payload.statement_summary?.timezone_detection && (
+                <div
+                  className={
+                    selected.payload.statement_summary.timezone_detection.confidence === 'high'
+                      ? 'preview-result'
+                      : 'error'
+                  }
+                  style={{ marginBottom: 8 }}
+                >
+                  <b>
+                    时区规则检测：
+                    {confidenceLabel(selected.payload.statement_summary.timezone_detection.confidence)}
+                  </b>
+                  <p>
+                    {selected.payload.statement_summary.timezone_detection.iana
+                      ? `识别时区 ${selected.payload.statement_summary.timezone_detection.iana}`
+                      : selected.payload.statement_summary.timezone_detection.offset
+                        ? `识别偏移 UTC${selected.payload.statement_summary.timezone_detection.offset}`
+                        : '未自动确定时区'}
+                    {selected.payload.statement_summary.timezone_detection.source
+                      ? ` · 来源 ${selected.payload.statement_summary.timezone_detection.source}`
+                      : ''}
+                    {selected.payload.statement_summary.timezone_detection.reasons?.length
+                      ? ` — ${selected.payload.statement_summary.timezone_detection.reasons.join('；')}`
+                      : ''}
+                  </p>
+                  {selected.payload.statement_summary.timezone_detection.confidence !== 'high' && (
+                    <small>
+                      低置信度、存在冲突或落入 DST 边界时已暂停自动入账，请人工核实后再确认。
+                    </small>
+                  )}
+                </div>
+              )}
+              {(selected.payload.dst_issues?.length ?? 0) > 0 && (
+                <p className="error">
+                  夏令时边界阻断：检测到 {selected.payload.dst_issues?.length} 笔记录落入歧义重叠或不存在时刻，请直接修正为带显式偏移的时间。
+                </p>
+              )}
               {selected.payload.reconciliation_issues?.map((msg, i) => (
                 <p className="error" key={`rec-${i}`}>
                   核对阻断：{msg}
                 </p>
               ))}
-              {selected.payload.requires_timezone_confirm &&
-                ['review', 'failed'].includes(selected.status) && (
-                  <div className="info-note">
-                    <b>请明确确认原账单时区（禁止静默入账）</b>
-                    <div
-                      style={{
-                        display: 'flex',
-                        gap: 12,
-                        alignItems: 'center',
-                        marginTop: 8,
-                        flexWrap: 'wrap',
-                      }}
-                    >
+              {['review', 'failed'].includes(selected.status) && (
+                <div className="info-note">
+                  <b>时间依据与时区设置</b>
+                  <small style={{ display: 'block', marginTop: 4 }}>
+                    含 Z 或 ±HH:MM 的绝对时间永不被改写；仅无时区记录按所选 IANA 时区解释。
+                  </small>
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: 12,
+                      alignItems: 'center',
+                      marginTop: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <label>
+                      时间依据{' '}
+                      <select
+                        aria-label="核对时间依据"
+                        value={reviewTzMode}
+                        onChange={(e) => {
+                          setReviewTzMode(e.target.value as 'auto' | 'manual_override')
+                          setPreview(null)
+                        }}
+                      >
+                        <option value="auto">保持自动识别 / 原始绝对时间</option>
+                        <option value="manual_override">主动指定 IANA 时区（仅无时区行）</option>
+                      </select>
+                    </label>
+                    {reviewTzMode === 'manual_override' && (
                       <label>
-                        时区偏移{' '}
+                        IANA 时区{' '}
                         <select
                           aria-label="原账单时区偏移"
-                          value={reviewTzOffset}
+                          value={reviewTzIana}
                           onChange={(e) => {
-                            setReviewTzOffset(e.target.value)
+                            setReviewTzIana(e.target.value)
                             setPreview(null)
                           }}
                         >
-                          <option value="+08:00">UTC+08:00（MYT / SGT / 北京时间）</option>
-                          <option value="-04:00">UTC-04:00（EDT 美东夏令时）</option>
-                          <option value="-05:00">UTC-05:00（EST 美东冬令时）</option>
-                          <option value="+00:00">UTC+00:00（UTC）</option>
+                          {IANA_OPTIONS.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
                         </select>
                       </label>
+                    )}
+                    {(selected.payload.requires_timezone_confirm || reviewTzMode === 'manual_override') && (
                       <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         <input
                           type="checkbox"
@@ -548,11 +697,51 @@ export function ImportCenter({
                             setPreview(null)
                           }}
                         />
-                        我已核实上述交易时间的原始时区
+                        我已核实无时区交易时间的原始时区
                       </label>
-                    </div>
+                    )}
                   </div>
-                )}
+                </div>
+              )}
+              {timestampRows.length > 0 && (
+                <div className="table-scroll" style={{ marginBottom: 10 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>资产</th>
+                        <th>原文时间</th>
+                        <th>时区标记</th>
+                        <th>入库 UTC</th>
+                        <th>北京时间</th>
+                        <th>归属日</th>
+                        <th>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {timestampRows.map((tr, i) => (
+                        <tr key={`${tr.source_id}-${i}`}>
+                          <td>{tr.symbol || '—'}</td>
+                          <td><code>{tr.raw_occurred_at || '—'}</code></td>
+                          <td>{tr.has_explicit_tz ? '绝对时间（不可改写）' : '无时区'}</td>
+                          <td><code>{tr.utc_iso || '—'}</code></td>
+                          <td>{tr.bj_display || '—'}</td>
+                          <td>
+                            {tr.attribution_date || '—'}
+                            {tr.is_cross_day ? <span className="pill" style={{ marginLeft: 4 }}>跨日</span> : null}
+                          </td>
+                          <td>
+                            {tr.dst_issue ? (
+                              <span className="error">{dstLabel(tr.dst_issue)}</span>
+                            ) : (
+                              <span>正常</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
               {selected.payload.issues?.map((i) => (
                 <p className="error" key={i.row}>
                   第 {i.row} 行：{i.error}
@@ -668,6 +857,11 @@ export function ImportCenter({
                   ＋ 添加候选记录
                 </button>
               )}
+              {previewError && (
+                <p className="error" role="alert">
+                  预览校验未通过：{previewError}
+                </p>
+              )}
               {preview && (
                 <div className="preview-result">
                   <b>预入账校验通过</b>
@@ -687,7 +881,7 @@ export function ImportCenter({
               )}
               {['review', 'failed'].includes(selected.status) && (
                 <div className="info-note">
-                  <b>导入模式：</b>
+                  <b>导入模式与影响：</b>
                   <select
                     aria-label="入账模式"
                     value={reviewCommitMode}
@@ -701,6 +895,11 @@ export function ImportCenter({
                     </option>
                     <option value="ledger">严格账本入账（校验完整现金与期末持仓余额）</option>
                   </select>
+                  <small style={{ display: 'block', marginTop: 4 }}>
+                    {reviewCommitMode === 'record_only'
+                      ? '影响范围：仅写入交易明细，不改动现金和持仓数量。'
+                      : '影响范围：写入账本事件，会变动现金和持仓并校验余额连续性。'}
+                  </small>
                 </div>
               )}
               {['review', 'failed'].includes(selected.status) &&
@@ -767,6 +966,8 @@ export function ImportCenter({
                         disabled={
                           busy ||
                           rows.length === 0 ||
+                          (selected.payload.issues?.length ?? 0) > 0 ||
+                          (selected.payload.dst_issues?.length ?? 0) > 0 ||
                           Boolean(selected.payload.requires_timezone_confirm && !reviewTzConfirmed) ||
                           ((selected.payload.reconciliation_issues?.length ?? 0) > 0 && !reviewReconAck)
                         }
@@ -779,6 +980,8 @@ export function ImportCenter({
                         className="primary"
                         disabled={
                           busy ||
+                          (selected.payload.issues?.length ?? 0) > 0 ||
+                          (selected.payload.dst_issues?.length ?? 0) > 0 ||
                           Boolean(
                             selected.payload.requires_timezone_confirm &&
                               !selected.payload.timezone_confirmed,

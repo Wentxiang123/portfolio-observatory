@@ -285,11 +285,18 @@ function App() {
       data.append('sync_parse', String(opts?.syncParse ?? true))
       data.append('auto_commit', String(opts?.autoCommit ?? false))
       data.append('commit_mode', opts?.commitMode ?? 'auto')
-      if (opts?.timezoneOffset) {
-        data.append('timezone_offset', opts.timezoneOffset)
-      }
-      if (opts?.timezoneConfirmed) {
-        data.append('timezone_confirmed', 'true')
+      const tzMode = opts?.timezoneMode ?? 'auto'
+      data.append('timezone_mode', tzMode)
+      // Strictly avoid sending default offset/iana/confirmed unless user actively opted into manual_override!
+      if (tzMode === 'manual_override') {
+        if (opts?.timezoneIana) {
+          data.append('timezone_iana', opts.timezoneIana)
+        } else if (opts?.timezoneOffset) {
+          data.append('timezone_offset', opts.timezoneOffset)
+        }
+        if (opts?.timezoneConfirmed) {
+          data.append('timezone_confirmed', 'true')
+        }
       }
       result = await api<ImportUploadResult>('/import-source', data)
       await load()

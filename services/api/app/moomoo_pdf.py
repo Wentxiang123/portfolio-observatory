@@ -720,6 +720,7 @@ def parse_moomoo_english_statement_pages(
             )
 
         raw_local_dt = f'{dt_part}T{tm_part}'
+        raw_occurred_at = f"{tr['date']} {tm_part}" if tr.get('date') else raw_local_dt
         sig_raw = f"moomoo:{cur}:{sym}:{raw_local_dt}:{tr['kind']}:{_fmt_d(qty)}:{_fmt_d(px)}:{_fmt_d(fee_val)}:{idx}"
         source_id = 'mm-' + hashlib.sha256(sig_raw.encode('utf-8')).hexdigest()[:16]
         rows.append({
@@ -734,6 +735,8 @@ def parse_moomoo_english_statement_pages(
             'fee_currency': fee_cur,
             'evidence': {
                 'source': 'moomoo_english_pdf',
+                'raw_occurred_at': raw_occurred_at,
+                'has_explicit_tz': False,
                 'raw_local_dt': raw_local_dt,
                 'page': tr['page'],
                 'subtotal_page': tr.get('subtotal_page'),
@@ -824,7 +827,7 @@ def parse_moomoo_english_statement_pages(
             )
 
     # 3-layer evidence-based statement & timezone detection (explicit -> entity -> market hours)
-    from .statement_detector import detect_statement_metadata
+    from .statement_detector import detect_statement_metadata, resolve_naive_local_dt_in_tz
     meta = detect_statement_metadata(
         page_texts,
         rows,
@@ -833,26 +836,68 @@ def parse_moomoo_english_statement_pages(
         cash_has_fx_exchange=bool(cash_changes['has_fx_exchange']),
         fallback_offset=tz_offset,
     )
-    tz_info = meta['timezone_detection']
-    if tz_info['auto_confirm'] and tz_info.get('offset'):
-        tz_offset = str(tz_info['offset'])
-        timezone_confirmed = True
-        # Ensure every row's `occurred_at` strictly reflects the confirmed offset
+    tz_info = dict(meta['timezone_detection'])
+    tz_iana: str | None = tz_info.get('iana') or None
+    dst_issues: list[dict[str, str]] = list(tz_info.get('dst_issues') or [])
+    if dst_issues:
+        dst_by_sid = {d.get('source_id'): d.get('dst_issue') for d in dst_issues if d.get('source_id')}
+        for r in rows:
+            ev = r.get('evidence') if isinstance(r.get('evidence'), dict) else {}
+            di = dst_by_sid.get(r.get('source_id'))
+            if di:
+                ev['dst_issue'] = di
+                r['evidence'] = ev
+                reconciliation_issues.append(
+                    f"交易 {r.get('symbol')}（{ev.get('raw_local_dt')}）落入夏令时{'歧义重叠' if di == 'ambiguous' else '不存在跳变'}时段，禁止自动入账，请人工核实。"
+                )
+
+    if tz_info['auto_confirm'] and (tz_info.get('iana') or tz_info.get('offset')):
+        tz_spec = str(tz_info.get('iana') or tz_info.get('offset'))
+        tz_offset = str(tz_info.get('offset') or tz_offset)
+        row_dst_failures: list[dict[str, str]] = []
+        # Resolve every naive row individually so mixed EST/EDT statements use exact per-row offsets!
         for r in rows:
             ev = r.get('evidence') if isinstance(r.get('evidence'), dict) else {}
             raw_local = ev.get('raw_local_dt')
-            if isinstance(raw_local, str) and raw_local.strip():
-                r['occurred_at'] = raw_local.strip() + tz_offset
-        if tz_info.get('source') != 'explicit':
-            notes.append(
-                f'已自动识别时区为 UTC{tz_offset}（高置信度）：' + '；'.join(tz_info.get('reasons') or []) + '。'
-            )
+            if isinstance(raw_local, str) and raw_local.strip() and ev.get('has_explicit_tz') is False:
+                resolved_iso, dst_err = resolve_naive_local_dt_in_tz(raw_local.strip(), tz_spec)
+                if dst_err:
+                    ev['dst_issue'] = dst_err
+                    r['evidence'] = ev
+                    row_dst_failures.append({
+                        'source_id': str(r.get('source_id') or ''),
+                        'raw_local_dt': raw_local.strip(),
+                        'dst_issue': dst_err,
+                    })
+                elif resolved_iso:
+                    ev.pop('dst_issue', None)
+                    r['occurred_at'] = resolved_iso
+                    r['evidence'] = ev
+        if row_dst_failures:
+            dst_issues.extend(row_dst_failures)
+            tz_info['auto_confirm'] = False
+            tz_info['confidence'] = 'conflict'
+            tz_info['dst_issues'] = dst_issues
+            timezone_confirmed = False
+            for d in row_dst_failures:
+                di = d['dst_issue']
+                reconciliation_issues.append(
+                    f"时间 {d['raw_local_dt']} 在时区 {tz_spec} 下存在夏令时{'歧义重叠' if di == 'ambiguous' else '不存在跳变'}，禁止自动入账。"
+                )
+        else:
+            timezone_confirmed = True
+            if tz_info.get('source') != 'explicit':
+                notes.append(
+                    f'已自动识别时区为 {tz_iana or tz_offset}（高置信度）：' + '；'.join(tz_info.get('reasons') or []) + '。'
+                )
     elif not timezone_confirmed:
         # Remove the older generic warning when detector provides richer evidence reasons
         reason_txt = '；'.join(tz_info.get('reasons') or [])
         notes.append(
-            f'原 PDF 未能高置信度自动确定时区（{tz_info.get("confidence")}）；当前暂按 {tz_offset} 预览。{("依据：" + reason_txt + "。") if reason_txt else ""}入账前请人工确认时区。'
+            f'原 PDF 未能高置信度自动确定时区（{tz_info.get("confidence")}）；当前暂按 {tz_iana or tz_offset} 预览。{("依据：" + reason_txt + "。") if reason_txt else ""}入账前请人工确认时区。'
         )
+    if cash_changes['found'] and not cash_changes['reconciled']:
+        reconciliation_issues.append('Changes in Cash 现金流水未平账，禁止自动入账，请人工核对。')
     if reconciliation_issues:
         notes.append('存在未平账或待核对差异，已阻断静默入账，请修正或核对后再确认。')
 
@@ -917,6 +962,8 @@ def parse_moomoo_english_statement_pages(
         'requires_timezone_confirm': not timezone_confirmed,
         'timezone_confirmed': timezone_confirmed,
         'timezone_offset': tz_offset,
+        'timezone_iana': tz_iana,
+        'dst_issues': dst_issues,
         'statement_summary': statement_summary,
     }
     if cash_changes['found']:
@@ -924,5 +971,15 @@ def parse_moomoo_english_statement_pages(
     if closing_balances:
         payload['closing_balances'] = closing_balances
     if rows:
+        raw_close_candidates = [
+            r.get('evidence', {}).get('raw_local_dt')
+            for r in rows
+            if isinstance(r.get('evidence'), dict) and r['evidence'].get('raw_local_dt')
+        ]
+        if raw_close_candidates:
+            payload['raw_closing_at'] = max(raw_close_candidates)
+            payload['closing_has_explicit_tz'] = False
+        else:
+            payload['closing_has_explicit_tz'] = True
         payload['closing_at'] = max(r['occurred_at'] for r in rows)
     return payload
