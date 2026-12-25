@@ -25,10 +25,11 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 import pandas as pd
+from pydantic import BaseModel
 from sqlalchemy import event as sa_event, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from .db import Account, Batch, Event, Instrument, ManualSnapshot, Session, Setting, now, request_owner
+from .db import Account, Audit, Batch, Event, Instrument, ManualSnapshot, Session, Setting, now, request_owner
 from . import feeder_error_review as fer
 from . import fx as fx_mod
 from . import live_quote_engine as live_eng
@@ -3857,6 +3858,12 @@ def sample_and_persist_live_day(
                             'seq': int(seq_out.get('seq') or doc_snap.get('latest_seq') or 0),
                             'curve_version': int(doc_snap.get('curve_version') or 1),
                         })
+                    # B1: non-blocking post-commit incremental read-only parity check (disabled under pytest)
+                    try:
+                        from .v3_parity_tracker import schedule_incremental_parity_check
+                        schedule_incremental_parity_check(owner, day_str)
+                    except Exception:
+                        pass
 
                 _stage_post_commit_live_callback(session, f'live_publish:{owner}:{day_str}', _post_commit_publish)
     finally:
@@ -5222,6 +5229,10 @@ async def api_repair_portfolio_live_pnl(
     return await asyncio.to_thread(_repair_live_date_sync, owner, target, force, display_currency)
 
 
+class CalendarSupplementsUpdateInput(BaseModel):
+    supplements: dict[str, Any]
+
+
 @router.get('/api/portfolio/calendar-status')
 async def api_get_calendar_status():
     """P3-E: Return official exchange calendar coverage status, tiered alerts, and last check result."""
@@ -5229,8 +5240,8 @@ async def api_get_calendar_status():
     return await asyncio.to_thread(market_sessions.get_calendar_status_payload)
 
 
-def _check_calendar_updates_sync(owner: str) -> dict[str, Any]:
-    res = market_sessions.check_calendar_updates()
+def _check_calendar_updates_sync(owner: str, probe_official: bool = True) -> dict[str, Any]:
+    res = market_sessions.check_calendar_updates(probe_official_urls=probe_official)
     if res.get('extended_calendars'):
         # Recompute affected recent days strictly in background after validated calendar coverage extension
         trigger_background_integrity_check(owner, days=HISTORY_INTEGRITY_DAYS, force=True)
@@ -5238,10 +5249,42 @@ def _check_calendar_updates_sync(owner: str) -> dict[str, Any]:
 
 
 @router.post('/api/portfolio/calendar-status/check')
-async def api_check_calendar_status():
+async def api_check_calendar_status(probe_official: bool = Query(default=True)):
     """P3-E: Check upstream exchange_calendars & official announcements without fabricating coverage."""
     owner = require_active_owner()
-    return await asyncio.to_thread(_check_calendar_updates_sync, owner)
+    return await asyncio.to_thread(_check_calendar_updates_sync, owner, probe_official)
+
+
+def _save_calendar_supplements_sync(owner: str, supplements: dict[str, Any]) -> dict[str, Any]:
+    res = market_sessions.save_calendar_supplements_atomic(supplements)
+    if not res.get('ok'):
+        val = res.get('validation') or {}
+        errs = val.get('errors') or ['补充日历校验未通过']
+        raise HTTPException(
+            status_code=422,
+            detail={
+                'message': '补充日历校验未通过：' + '；'.join(str(e) for e in errs[:3]),
+                'validation': val,
+            },
+        )
+    cals_summary = (res.get('validation') or {}).get('calendars') or {}
+    target_cals = ','.join(sorted(cals_summary.keys())) or 'calendar_supplements'
+    with Session.begin() as s:
+        s.add(Audit(
+            owner_id=owner,
+            action='calendar_supplement',
+            target=target_cals,
+            details={'calendars': cals_summary},
+        ))
+    trigger_background_integrity_check(owner, days=HISTORY_INTEGRITY_DAYS, force=True)
+    return res
+
+
+@router.put('/api/portfolio/calendar-supplements')
+async def api_put_calendar_supplements(body: CalendarSupplementsUpdateInput):
+    """Validate, atomically persist, and hot-reload official exchange calendar supplements."""
+    owner = require_active_owner()
+    return await asyncio.to_thread(_save_calendar_supplements_sync, owner, body.supplements)
 
 
 @router.get('/api/portfolio/live-pnl/stream')

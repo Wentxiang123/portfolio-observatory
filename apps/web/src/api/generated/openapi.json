@@ -571,10 +571,10 @@
         }
       }
     },
-    "/api/batches/{bid}/source": {
+    "/api/batches/{bid}": {
       "get": {
-        "summary": "Source",
-        "operationId": "source_api_batches__bid__source_get",
+        "summary": "Get Batch Detail",
+        "operationId": "get_batch_detail_api_batches__bid__get",
         "parameters": [
           {
             "name": "bid",
@@ -606,9 +606,7 @@
             }
           }
         }
-      }
-    },
-    "/api/batches/{bid}": {
+      },
       "put": {
         "summary": "Review",
         "operationId": "review_api_batches__bid__put",
@@ -657,6 +655,43 @@
       "delete": {
         "summary": "Delete Batch",
         "operationId": "delete_batch_api_batches__bid__delete",
+        "parameters": [
+          {
+            "name": "bid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Bid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/batches/{bid}/source": {
+      "get": {
+        "summary": "Source",
+        "operationId": "source_api_batches__bid__source_get",
         "parameters": [
           {
             "name": "bid",
@@ -1079,6 +1114,16 @@
             }
           },
           {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Batch Id"
+            }
+          },
+          {
             "name": "date_from",
             "in": "query",
             "required": false,
@@ -1197,6 +1242,16 @@
             }
           },
           {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Batch Id"
+            }
+          },
+          {
             "name": "date_from",
             "in": "query",
             "required": false,
@@ -1275,12 +1330,50 @@
       "get": {
         "summary": "Api System V3 Parity",
         "operationId": "api_system_v3_parity_api_system_v3_parity_get",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "full",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -3545,12 +3638,71 @@
         "summary": "Api Check Calendar Status",
         "description": "P3-E: Check upstream exchange_calendars & official announcements without fabricating coverage.",
         "operationId": "api_check_calendar_status_api_portfolio_calendar_status_check_post",
+        "parameters": [
+          {
+            "name": "probe_official",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Probe Official"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/portfolio/calendar-supplements": {
+      "put": {
+        "summary": "Api Put Calendar Supplements",
+        "description": "Validate, atomically persist, and hot-reload official exchange calendar supplements.",
+        "operationId": "api_put_calendar_supplements_api_portfolio_calendar_supplements_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CalendarSupplementsUpdateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -3650,10 +3802,560 @@
           }
         }
       }
+    },
+    "/api/ingestion/platforms": {
+      "get": {
+        "summary": "Api Ingestion Platforms",
+        "operationId": "api_ingestion_platforms_api_ingestion_platforms_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources": {
+      "get": {
+        "summary": "Api Ingestion List Sources",
+        "operationId": "api_ingestion_list_sources_api_ingestion_sources_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Api Ingestion Create Source",
+        "operationId": "api_ingestion_create_source_api_ingestion_sources_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_api_ingestion_create_source_api_ingestion_sources_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}": {
+      "get": {
+        "summary": "Api Ingestion Get Source",
+        "operationId": "api_ingestion_get_source_api_ingestion_sources__source_id__get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/review": {
+      "put": {
+        "summary": "Api Ingestion Review Source",
+        "operationId": "api_ingestion_review_source_api_ingestion_sources__source_id__review_put",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceReviewReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/mapping-fields": {
+      "get": {
+        "summary": "Api Ingestion Mapping Fields",
+        "operationId": "api_ingestion_mapping_fields_api_ingestion_mapping_fields_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/mapping": {
+      "put": {
+        "summary": "Api Ingestion Apply Mapping",
+        "operationId": "api_ingestion_apply_mapping_api_ingestion_sources__source_id__mapping_put",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceMappingReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/reparse": {
+      "post": {
+        "summary": "Api Ingestion Reparse Source",
+        "operationId": "api_ingestion_reparse_source_api_ingestion_sources__source_id__reparse_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          },
+          {
+            "name": "reset_mapping",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Reset Mapping"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/preview": {
+      "post": {
+        "summary": "Api Ingestion Preview Source",
+        "operationId": "api_ingestion_preview_source_api_ingestion_sources__source_id__preview_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/commit": {
+      "post": {
+        "summary": "Api Ingestion Commit Source",
+        "operationId": "api_ingestion_commit_source_api_ingestion_sources__source_id__commit_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceCommitReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/cancel": {
+      "post": {
+        "summary": "Api Ingestion Cancel Source",
+        "operationId": "api_ingestion_cancel_source_api_ingestion_sources__source_id__cancel_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/commit-groups/{group_id}/retract": {
+      "post": {
+        "summary": "Api Ingestion Retract Group",
+        "operationId": "api_ingestion_retract_group_api_ingestion_commit_groups__group_id__retract_post",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/original": {
+      "get": {
+        "summary": "Api Ingestion Download Original",
+        "operationId": "api_ingestion_download_original_api_ingestion_sources__source_id__original_get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/trace/batch/{batch_id}": {
+      "get": {
+        "summary": "Api Ingestion Trace Batch",
+        "operationId": "api_ingestion_trace_batch_api_ingestion_trace_batch__batch_id__get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
+      "Body_api_ingestion_create_source_api_ingestion_sources_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "platform_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Platform Hint"
+          },
+          "currency_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency Hint"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_api_ingestion_create_source_api_ingestion_sources_post"
+      },
       "Body_api_preview_trade_import_api_position_actions_import_preview_post": {
         "properties": {
           "file": {
@@ -3812,6 +4514,17 @@
             "type": "string",
             "title": "Currency"
           },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
           "sync_parse": {
             "type": "boolean",
             "title": "Sync Parse",
@@ -3826,6 +4539,22 @@
             "type": "string",
             "title": "Commit Mode",
             "default": "auto"
+          },
+          "timezone_mode": {
+            "type": "string",
+            "title": "Timezone Mode",
+            "default": "auto"
+          },
+          "timezone_iana": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Iana"
           },
           "timezone_offset": {
             "anyOf": [
@@ -3932,6 +4661,20 @@
         },
         "type": "object",
         "title": "CalendarRefreshInput"
+      },
+      "CalendarSupplementsUpdateInput": {
+        "properties": {
+          "supplements": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Supplements"
+          }
+        },
+        "type": "object",
+        "required": [
+          "supplements"
+        ],
+        "title": "CalendarSupplementsUpdateInput"
       },
       "CashBalanceInput": {
         "properties": {
@@ -4602,10 +5345,17 @@
               },
               {
                 "type": "string"
+              },
+              {
+                "type": "null"
               }
             ],
-            "title": "Fee",
-            "default": "0"
+            "title": "Fee"
+          },
+          "fee_missing": {
+            "type": "boolean",
+            "title": "Fee Missing",
+            "default": false
           },
           "note": {
             "type": "string",
@@ -5934,16 +6684,27 @@
             "maxItems": 10000,
             "title": "Rows"
           },
-          "timezone_confirmed": {
+          "timezone_mode": {
             "anyOf": [
               {
-                "type": "boolean"
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Timezone Confirmed"
+            "title": "Timezone Mode"
+          },
+          "timezone_iana": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Iana"
           },
           "timezone_offset": {
             "anyOf": [
@@ -5956,6 +6717,17 @@
             ],
             "title": "Timezone Offset"
           },
+          "timezone_confirmed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Confirmed"
+          },
           "reconciliation_acknowledged": {
             "anyOf": [
               {
@@ -5966,6 +6738,17 @@
               }
             ],
             "title": "Reconciliation Acknowledged"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
           }
         },
         "type": "object",
@@ -5974,6 +6757,423 @@
           "rows"
         ],
         "title": "Review"
+      },
+      "ReviewRowEdit": {
+        "properties": {
+          "row_index": {
+            "type": "integer",
+            "title": "Row Index"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "included": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Included"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Symbol"
+          },
+          "trade_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trade Currency"
+          },
+          "quantity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quantity"
+          },
+          "price": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price"
+          },
+          "gross_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gross Amount"
+          },
+          "net_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Net Amount"
+          },
+          "fee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee"
+          },
+          "fee_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Currency"
+          },
+          "external_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Ref"
+          },
+          "occurred_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "row_index"
+        ],
+        "title": "ReviewRowEdit"
+      },
+      "SectionMappingItem": {
+        "properties": {
+          "section_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Section Id"
+          },
+          "header_row": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Header Row"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Mapping"
+          },
+          "skip_section": {
+            "type": "boolean",
+            "title": "Skip Section",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "section_id"
+        ],
+        "title": "SectionMappingItem"
+      },
+      "SourceCommitReq": {
+        "properties": {
+          "version_no": {
+            "type": "integer",
+            "title": "Version No"
+          },
+          "preview_digest": {
+            "type": "string",
+            "title": "Preview Digest"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Idempotency Key"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "create_account": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Create Account"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version_no",
+          "preview_digest",
+          "idempotency_key"
+        ],
+        "title": "SourceCommitReq"
+      },
+      "SourceMappingReq": {
+        "properties": {
+          "section_mappings": {
+            "items": {
+              "$ref": "#/components/schemas/SectionMappingItem"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Section Mappings"
+          },
+          "edit_reason": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Edit Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "section_mappings"
+        ],
+        "title": "SourceMappingReq"
+      },
+      "SourceReviewReq": {
+        "properties": {
+          "platform_display": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Platform Display"
+          },
+          "selected_account_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 36
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Account Id"
+          },
+          "clear_account": {
+            "type": "boolean",
+            "title": "Clear Account",
+            "default": false
+          },
+          "new_account_spec": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Account Spec"
+          },
+          "selected_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Mode"
+          },
+          "timezone_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Mode"
+          },
+          "timezone_spec": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Spec"
+          },
+          "timezone_confirmed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone Confirmed"
+          },
+          "confirm_date_only_cashflows": {
+            "type": "boolean",
+            "title": "Confirm Date Only Cashflows",
+            "default": false
+          },
+          "exclude_non_trade_cashflows": {
+            "type": "boolean",
+            "title": "Exclude Non Trade Cashflows",
+            "default": false
+          },
+          "row_edits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ReviewRowEdit"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row Edits"
+          },
+          "edit_reason": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Edit Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SourceReviewReq"
       },
       "ValidationError": {
         "properties": {

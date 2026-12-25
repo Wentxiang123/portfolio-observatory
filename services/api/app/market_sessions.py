@@ -170,6 +170,38 @@ _PLACEHOLDER_SOURCES: frozenset[str] = frozenset({
 _MAJOR_EQUITY_CALS: frozenset[str] = frozenset({
     'XSHG', 'XSHE', 'XHKG', 'XNYS', 'XTKS', 'XLON', 'XKLS',
 })
+CORE_TRACKED_CALENDARS: tuple[str, ...] = (
+    'XSHG', 'XHKG', 'XNYS', 'XTKS', 'XLON', 'XKLS',
+)
+CALENDAR_DISPLAY_LABELS: dict[str, str] = {
+    'XSHG': '沪深',
+    'XSHE': '深市',
+    'XHKG': '港股',
+    'XNYS': '美股',
+    'XTKS': '日股',
+    'XLON': '英股',
+    'XKLS': '马股',
+    'XETR': '德股',
+    'XKRX': '韩股',
+    'XPAR': '法股',
+    'XASX': '澳股',
+    'XTAI': '台股',
+    'XSES': '新股',
+}
+CALENDAR_TO_MARKETS: dict[str, list[str]] = {
+    'XSHG': ['CN_SH', 'CN_SZ', 'FUND_CN'],
+    'XHKG': ['HK'],
+    'XNYS': ['US'],
+    'XTKS': ['JP'],
+    'XLON': ['GB'],
+    'XKLS': ['MY'],
+    'XETR': ['DE'],
+    'XKRX': ['KR'],
+    'XPAR': ['FR'],
+    'XASX': ['AU'],
+    'XTAI': ['TW'],
+    'XSES': ['SG'],
+}
 _MAX_EXTENSION_DAYS = 730
 
 _SUPPLEMENT_LOCK = Lock()
@@ -183,6 +215,21 @@ _OFFICIAL_CAL_URLS: dict[str, tuple[str, ...]] = {
     'XSHG': (
         'https://www.sse.com.cn/disclosure/dealinstruc/closed/',
         'https://www.szse.cn/disclosure/notice/general/',
+    ),
+    'XHKG': (
+        'https://www.hkex.com.hk/Services/Trading-Hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market',
+    ),
+    'XNYS': (
+        'https://www.nyse.com/markets/hours-calendars',
+    ),
+    'XTKS': (
+        'https://www.jpx.co.jp/english/corporate/about-jpx/calendar/',
+    ),
+    'XLON': (
+        'https://www.londonstockexchange.com/equities-trading/business-days',
+    ),
+    'XKLS': (
+        'https://www.bursamalaysia.com/about_bursa/about_us/calendar',
     ),
 }
 
@@ -206,6 +253,22 @@ class CalendarSupplement:
     half_days: dict[date, tuple[str, str]]
     source: str
     official_url: str | None = None
+    coverage_start: date | None = None
+
+    @property
+    def effective_start(self) -> date:
+        if self.coverage_start is not None:
+            return self.coverage_start
+        anchors = [date(self.coverage_end.year, 1, 1), *self.holidays, *self.extra_sessions, *self.half_days.keys()]
+        return min(anchors)
+
+    def covers(self, d: date) -> bool:
+        return self.effective_start <= d <= self.coverage_end
+
+    def is_session(self, d: date) -> bool:
+        if d in self.holidays:
+            return False
+        return (d in self.extra_sessions) or (d.weekday() < 5)
 
 
 @dataclass(frozen=True)
@@ -363,6 +426,13 @@ def _parse_supplement_payload(raw: Any) -> dict[str, CalendarSupplement]:
                         pass
         src = str(entry.get('source') or '官方本地补充日历').strip()
         url = str(entry.get('official_url')).strip() if entry.get('official_url') else None
+        cov_start: date | None = None
+        start_str = str(entry.get('coverage_start') or '').strip()
+        if _ISO_DATE_RE.fullmatch(start_str):
+            try:
+                cov_start = date.fromisoformat(start_str)
+            except ValueError:
+                cov_start = None
         out[cal_code] = CalendarSupplement(
             cal_code=cal_code,
             coverage_end=cov_end,
@@ -371,6 +441,7 @@ def _parse_supplement_payload(raw: Any) -> dict[str, CalendarSupplement]:
             half_days=half_days,
             source=src,
             official_url=url,
+            coverage_start=cov_start,
         )
     return out
 
@@ -386,6 +457,7 @@ def validate_calendar_supplements(
     raw: Any,
     *,
     existing_end_by_cal: dict[str, date] | None = None,
+    horizon_anchor_by_cal: dict[str, date] | None = None,
     require_url: bool = True,
 ) -> dict[str, Any]:
     """Strictly validate local official exchange calendar supplement JSON payload (P3-E).
@@ -425,6 +497,23 @@ def validate_calendar_supplements(
             errors.append(f'{cal_code}: coverage_end 不是合法日历日期（当前: {cov_str!r}）。')
             continue
 
+        cov_start: date | None = None
+        raw_start = entry.get('coverage_start')
+        if raw_start is not None and str(raw_start).strip() != '':
+            start_str = str(raw_start).strip()
+            if not _ISO_DATE_RE.fullmatch(start_str):
+                errors.append(f'{cal_code}: coverage_start 必须是 YYYY-MM-DD 格式（当前: {start_str!r}）。')
+                continue
+            try:
+                cov_start = date.fromisoformat(start_str)
+            except ValueError:
+                errors.append(f'{cal_code}: coverage_start 不是合法日历日期（当前: {start_str!r}）。')
+                continue
+            if cov_start > cov_end:
+                errors.append(
+                    f'{cal_code}: coverage_start ({cov_start.isoformat()}) 不得晚于 coverage_end ({cov_end.isoformat()})。'
+                )
+
         if existing_end_by_cal and cal_code in existing_end_by_cal:
             prev_end = existing_end_by_cal[cal_code]
             if cov_end < prev_end:
@@ -444,7 +533,10 @@ def validate_calendar_supplements(
 
         # Reject fabricated multi-year horizons beyond 2 years past trusted end (or current year+2)
         base_end = (existing_end_by_cal or {}).get(cal_code)
-        horizon_anchor = base_end if base_end is not None else date(date.today().year, 12, 31)
+        anchor_override = (horizon_anchor_by_cal or {}).get(cal_code)
+        horizon_anchor = anchor_override if anchor_override is not None else (
+            base_end if base_end is not None else date(date.today().year, 12, 31)
+        )
         if (cov_end - horizon_anchor).days > _MAX_EXTENSION_DAYS:
             errors.append(
                 f'{cal_code}: coverage_end ({cov_end.isoformat()}) 距基准日期 {horizon_anchor.isoformat()} 超过 '
@@ -469,6 +561,8 @@ def validate_calendar_supplements(
             if hd in holidays:
                 errors.append(f'{cal_code}: holidays 存在重复日期 {hs}。')
                 continue
+            if cov_start is not None and hd < cov_start:
+                errors.append(f'{cal_code}: 休市日 {hs} 早于 coverage_start ({cov_start.isoformat()})。')
             if hd > cov_end:
                 errors.append(f'{cal_code}: 休市日 {hs} 超过了 coverage_end ({cov_end.isoformat()})。')
             holidays.add(hd)
@@ -491,6 +585,8 @@ def validate_calendar_supplements(
             if ed in extras:
                 errors.append(f'{cal_code}: extra_sessions 存在重复日期 {es}。')
                 continue
+            if cov_start is not None and ed < cov_start:
+                errors.append(f'{cal_code}: 额外交易日 {es} 早于 coverage_start ({cov_start.isoformat()})。')
             if ed > cov_end:
                 errors.append(f'{cal_code}: 额外交易日 {es} 超过了 coverage_end ({cov_end.isoformat()})。')
             if cal_code in {'XSHG', 'XSHE'} and ed.weekday() >= 5:
@@ -517,6 +613,8 @@ def validate_calendar_supplements(
                 except ValueError:
                     errors.append(f'{cal_code}: half_days 包含非法日期: {hd_str!r}。')
                     continue
+                if cov_start is not None and hdd < cov_start:
+                    errors.append(f'{cal_code}: half_days 日期 {hs} 早于 coverage_start ({cov_start.isoformat()})。')
                 if hdd > cov_end:
                     errors.append(f'{cal_code}: half_days 日期 {hs} 超过了 coverage_end ({cov_end.isoformat()})。')
                 if hdd in holidays:
@@ -544,7 +642,9 @@ def validate_calendar_supplements(
             else:
                 warnings.append(f'{cal_code}: holidays 为空，请确认该覆盖区间内确实无官方休市日。')
 
+        eff_start = cov_start or min([date(cov_end.year, 1, 1), *holidays, *extras, *half_day_dates])
         cal_summaries[cal_code] = {
+            'coverage_start': eff_start.isoformat(),
             'coverage_end': cov_end.isoformat(),
             'holiday_count': len(holidays),
             'extra_session_count': len(extras),
@@ -686,6 +786,84 @@ def _make_cn_session_bounds(
     )
 
 
+_STANDARD_LOCAL_SESSIONS: dict[str, tuple[str, str | None, str | None, str]] = {
+    'CN_SH': ('09:30', '11:30', '13:00', '15:00'),
+    'CN_SZ': ('09:30', '11:30', '13:00', '15:00'),
+    'HK': ('09:30', '12:00', '13:00', '16:00'),
+    'US': ('09:30', None, None, '16:00'),
+    'JP': ('09:00', '11:30', '12:30', '15:30'),
+    'GB': ('08:00', None, None, '16:30'),
+    'MY': ('09:00', '12:30', '14:30', '17:00'),
+}
+
+
+def _make_supplement_session_bounds(
+    mkt: str,
+    local_day: date,
+    *,
+    cal_code: str,
+    tz_name: str,
+    half_day_times: tuple[str, str] | None = None,
+    ext_until: datetime | None = None,
+) -> SessionBounds | None:
+    if cal_code == 'XSHG' or mkt in {'CN_SH', 'CN_SZ'}:
+        return _make_cn_session_bounds(
+            mkt, local_day, cal_code=cal_code,
+            out_of_bounds=False, degraded=False, settlement_allowed=True,
+            source='official_supplement',
+            half_day_times=half_day_times,
+        )
+    sched = _STANDARD_LOCAL_SESSIONS.get(mkt)
+    if sched is None:
+        return None
+    ex_tz = ZoneInfo(tz_name)
+    if half_day_times is not None:
+        oh, om = map(int, half_day_times[0].split(':'))
+        ch, cm = map(int, half_day_times[1].split(':'))
+        s_open = datetime(local_day.year, local_day.month, local_day.day, oh, om, tzinfo=ex_tz).astimezone(timezone.utc)
+        s_close = datetime(local_day.year, local_day.month, local_day.day, ch, cm, tzinfo=ex_tz).astimezone(timezone.utc)
+        b_start = None
+        b_end = None
+        is_half = True
+    else:
+        oh, om = map(int, sched[0].split(':'))
+        ch, cm = map(int, sched[3].split(':'))
+        s_open = datetime(local_day.year, local_day.month, local_day.day, oh, om, tzinfo=ex_tz).astimezone(timezone.utc)
+        s_close = datetime(local_day.year, local_day.month, local_day.day, ch, cm, tzinfo=ex_tz).astimezone(timezone.utc)
+        b_start = (
+            datetime(local_day.year, local_day.month, local_day.day, *map(int, sched[1].split(':')), tzinfo=ex_tz).astimezone(timezone.utc)
+            if sched[1] else None
+        )
+        b_end = (
+            datetime(local_day.year, local_day.month, local_day.day, *map(int, sched[2].split(':')), tzinfo=ex_tz).astimezone(timezone.utc)
+            if sched[2] else None
+        )
+        is_half = False
+    base_auc_min = CLOSING_AUCTION_BASE_MIN.get(mkt, 0)
+    auction_end = s_close + timedelta(minutes=base_auc_min)
+    max_ext_min = CLOSING_AUCTION_MAX_EXT_MIN.get(mkt)
+    if max_ext_min is not None and ext_until is not None:
+        ext_u = ext_until.astimezone(timezone.utc)
+        cap_u = s_close + timedelta(minutes=max_ext_min)
+        if ext_u > auction_end:
+            auction_end = min(ext_u, cap_u)
+    return SessionBounds(
+        market=mkt,
+        cal_code=cal_code,
+        local_day=local_day,
+        open_utc=s_open,
+        break_start_utc=b_start,
+        break_end_utc=b_end,
+        close_utc=s_close,
+        auction_end_utc=auction_end,
+        is_half_day=is_half,
+        calendar_out_of_bounds=False,
+        calendar_degraded=False,
+        settlement_allowed=True,
+        source='official_supplement',
+    )
+
+
 def record_auction_extension_evidence(symbol: str, local_day: date, extended_until_utc: datetime) -> None:
     sym = (symbol or '').strip().upper()
     if not sym:
@@ -794,23 +972,37 @@ def get_session_bounds_utc(
         ext_until = None
 
     if cov.get('calendar_error') or xcals_first is None or xcals_last is None:
-        if supp is not None and local_day <= supp.coverage_end and cal_code == 'XSHG':
-            if local_day in supp.holidays:
+        if supp is not None and supp.covers(local_day):
+            if not supp.is_session(local_day):
                 return None
-            if (local_day in supp.extra_sessions) or (local_day.weekday() < 5):
-                return _make_cn_session_bounds(
-                    m, local_day, cal_code=cal_code,
-                    out_of_bounds=False, degraded=False, settlement_allowed=True,
-                    source='official_supplement',
-                    half_day_times=supp.half_days.get(local_day),
-                )
+            return _make_supplement_session_bounds(
+                m, local_day, cal_code=cal_code, tz_name=tz_name,
+                half_day_times=supp.half_days.get(local_day),
+                ext_until=ext_until,
+            )
         return None
 
     if xcals_first <= local_day <= xcals_last:
+        # Verified official supplement takes authoritative precedence inside its covered window
+        if supp is not None and supp.covers(local_day):
+            if not supp.is_session(local_day):
+                return None
+            if local_day in supp.half_days or local_day in supp.extra_sessions:
+                return _make_supplement_session_bounds(
+                    m, local_day, cal_code=cal_code, tz_name=tz_name,
+                    half_day_times=supp.half_days.get(local_day),
+                    ext_until=ext_until,
+                )
         try:
             ex_cal = get_xcals_calendar(cal_code)
             d_iso = local_day.isoformat()
             if not ex_cal.is_session(d_iso):
+                if supp is not None and supp.covers(local_day) and supp.is_session(local_day):
+                    return _make_supplement_session_bounds(
+                        m, local_day, cal_code=cal_code, tz_name=tz_name,
+                        half_day_times=supp.half_days.get(local_day),
+                        ext_until=ext_until,
+                    )
                 return None
             s_ts = pd.Timestamp(d_iso)
             s_open = ex_cal.session_open(s_ts).to_pydatetime().astimezone(timezone.utc)
@@ -854,19 +1046,16 @@ def get_session_bounds_utc(
     # Out of `exchange_calendars` bounds
     if local_day > xcals_last:
         # 1. Check official local supplement first
-        if supp is not None and local_day <= supp.coverage_end:
-            if local_day in supp.holidays:
+        if supp is not None and supp.covers(local_day):
+            if not supp.is_session(local_day):
                 return None
-            is_trading = (local_day in supp.extra_sessions) or (local_day.weekday() < 5)
-            if not is_trading:
-                return None
-            if cal_code == 'XSHG':
-                return _make_cn_session_bounds(
-                    m, local_day, cal_code=cal_code,
-                    out_of_bounds=False, degraded=False, settlement_allowed=True,
-                    source='official_supplement',
-                    half_day_times=supp.half_days.get(local_day),
-                )
+            bounds = _make_supplement_session_bounds(
+                m, local_day, cal_code=cal_code, tz_name=tz_name,
+                half_day_times=supp.half_days.get(local_day),
+                ext_until=ext_until,
+            )
+            if bounds is not None:
+                return bounds
 
         # 2. Weekend -> unambiguously closed (not a trading anomaly)
         if local_day.weekday() >= 5:
@@ -924,10 +1113,9 @@ def is_trading_day_detailed(mkt: str | None, d: date) -> dict[str, Any]:
     supp: CalendarSupplement | None = cov['supplement']
 
     if cov.get('calendar_error') or xcals_first is None or xcals_last is None:
-        if supp is not None and d <= supp.coverage_end:
-            is_sess = (d not in supp.holidays) and ((d in supp.extra_sessions) or (d.weekday() < 5))
+        if supp is not None and supp.covers(d):
             return {
-                'is_trading_day': is_sess,
+                'is_trading_day': supp.is_session(d),
                 'calendar_out_of_bounds': False,
                 'calendar_degraded': False,
                 'settlement_allowed': True,
@@ -944,6 +1132,20 @@ def is_trading_day_detailed(mkt: str | None, d: date) -> dict[str, Any]:
         }
 
     if xcals_first <= d <= xcals_last:
+        if supp is not None and supp.covers(d):
+            try:
+                xcals_sess = bool(get_xcals_calendar(cal_code).is_session(d.isoformat()))
+            except Exception:
+                xcals_sess = supp.is_session(d)
+            supp_sess = supp.is_session(d)
+            return {
+                'is_trading_day': supp_sess,
+                'calendar_out_of_bounds': False,
+                'calendar_degraded': False,
+                'settlement_allowed': True,
+                'is_anomaly': False,
+                'source': 'official_supplement' if supp_sess != xcals_sess else 'exchange_calendars',
+            }
         try:
             is_sess = bool(get_xcals_calendar(cal_code).is_session(d.isoformat()))
             return {
@@ -965,10 +1167,9 @@ def is_trading_day_detailed(mkt: str | None, d: date) -> dict[str, Any]:
             }
 
     if d > xcals_last:
-        if supp is not None and d <= supp.coverage_end:
-            is_sess = (d not in supp.holidays) and ((d in supp.extra_sessions) or (d.weekday() < 5))
+        if supp is not None and supp.covers(d):
             return {
-                'is_trading_day': is_sess,
+                'is_trading_day': supp.is_session(d),
                 'calendar_out_of_bounds': False,
                 'calendar_degraded': False,
                 'settlement_allowed': True,
@@ -1616,9 +1817,9 @@ def active_windows_for_day(target_day: date, active_markets: Iterable[str]) -> l
 def get_calendar_coverage_alerts(
     as_of_date: date | None = None,
     *,
-    calendars: Iterable[str] = ('XSHG',),
+    calendars: Iterable[str] = CORE_TRACKED_CALENDARS,
 ) -> list[dict[str, Any]]:
-    """Return 90-day / 30-day / expired coverage alerts for tracked calendars (primarily XSHG)."""
+    """Return 90-day / 30-day / expired coverage alerts across all tracked exchange calendars."""
     ref_day = as_of_date or now().astimezone(BJ_TZ).date()
     alerts: list[dict[str, Any]] = []
     seen_cals: set[str] = set()
@@ -1628,10 +1829,12 @@ def get_calendar_coverage_alerts(
             continue
         seen_cals.add(cal_code)
         cov = get_calendar_coverage_info(cal_code)
+        cal_markets = list(CALENDAR_TO_MARKETS.get(cal_code, []))
+        cal_label = CALENDAR_DISPLAY_LABELS.get(cal_code, cal_code)
         if cov.get('calendar_error') or cov.get('effective_end') is None:
             alerts.append({
                 'calendar': cal_code,
-                'markets': ['CN_SH', 'CN_SZ', 'FUND_CN'] if cal_code == 'XSHG' else [],
+                'markets': cal_markets,
                 'coverage_end': None,
                 'xcals_coverage_end': None,
                 'has_official_supplement': cov.get('supplement') is not None,
@@ -1649,7 +1852,6 @@ def get_calendar_coverage_alerts(
         if days_remaining > 90:
             continue
         cov_cn = f'{effective_end.year}年{effective_end.month}月{effective_end.day}日'
-        cal_label = '沪深' if cal_code == 'XSHG' else cal_code
         if days_remaining < 0:
             tier = 'expired'
             severity = 'critical'
@@ -1684,7 +1886,7 @@ def get_calendar_coverage_alerts(
             )
         alerts.append({
             'calendar': cal_code,
-            'markets': ['CN_SH', 'CN_SZ', 'FUND_CN'] if cal_code == 'XSHG' else [],
+            'markets': cal_markets,
             'coverage_end': effective_end.isoformat(),
             'xcals_coverage_end': cov['xcals_last'].isoformat(),
             'has_official_supplement': cov['supplement'] is not None,
@@ -1857,25 +2059,160 @@ def emit_daily_calendar_alerts_if_needed(as_of_date: date | None = None) -> list
     return emitted
 
 
+def cross_check_supplement_against_xcals(cal_code: str) -> list[dict[str, Any]]:
+    """Compare verified local supplement against `exchange_calendars` across any overlapping date window."""
+    cc = str(cal_code or '').strip().upper()
+    if not cc:
+        return []
+    cov = get_calendar_coverage_info(cc)
+    supp: CalendarSupplement | None = cov.get('supplement')
+    xcals_first: date | None = cov.get('xcals_first')
+    xcals_last: date | None = cov.get('xcals_last')
+    if supp is None or cov.get('calendar_error') or xcals_first is None or xcals_last is None:
+        return []
+    lo = max(xcals_first, supp.effective_start)
+    hi = min(xcals_last, supp.coverage_end)
+    if lo > hi:
+        return []
+    try:
+        ex_cal = get_xcals_calendar(cc)
+    except Exception:
+        return []
+    conflicts: list[dict[str, Any]] = []
+    cur = lo
+    while cur <= hi:
+        xcals_sess = bool(ex_cal.is_session(cur.isoformat()))
+        supp_sess = supp.is_session(cur)
+        if xcals_sess != supp_sess:
+            conflicts.append({
+                'calendar': cc,
+                'date': cur.isoformat(),
+                'xcals_is_session': xcals_sess,
+                'supplement_is_session': supp_sess,
+                'effective_source': 'official_supplement',
+                'supplement_source': supp.source,
+            })
+        cur += timedelta(days=1)
+    return conflicts
+
+
+def cross_check_all_supplements_against_xcals(
+    calendars: Iterable[str] = CORE_TRACKED_CALENDARS,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for cal_raw in calendars:
+        cc = str(cal_raw or '').strip().upper()
+        if not cc or cc in seen:
+            continue
+        seen.add(cc)
+        out.extend(cross_check_supplement_against_xcals(cc))
+    return out
+
+
+def get_supplement_file_path() -> Path:
+    env_path = os.environ.get('MARKET_CALENDAR_SUPPLEMENT_PATH', '').strip()
+    return Path(env_path) if env_path else _DEFAULT_SUPPLEMENT_PATH
+
+
+def read_raw_calendar_supplements() -> dict[str, Any]:
+    path = get_supplement_file_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8-sig'))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_calendar_supplements_atomic(
+    raw: dict[str, Any],
+    *,
+    as_of_date: date | None = None,
+) -> dict[str, Any]:
+    """Validate, back up, and atomically replace `calendar_supplements.json`, reloading runtime caches."""
+    global _SUPPLEMENT_FILE_CACHE
+    if not isinstance(raw, dict):
+        return {
+            'ok': False,
+            'validation': {'ok': False, 'errors': ['补充日历 JSON 根节点必须是对象（dict）'], 'warnings': [], 'calendars': {}},
+        }
+    path = get_supplement_file_path()
+    existing_raw = read_raw_calendar_supplements()
+    merged_raw: dict[str, Any] = {}
+    if '_schema' in existing_raw and '_schema' not in raw:
+        merged_raw['_schema'] = existing_raw['_schema']
+    for k, v in raw.items():
+        merged_raw[k] = v
+
+    xcals_ends: dict[str, date] = {}
+    for cc in set(CORE_TRACKED_CALENDARS) | {str(k).strip().upper() for k in merged_raw if not str(k).startswith('_')}:
+        if not cc:
+            continue
+        try:
+            xcals_ends[cc] = get_xcals_calendar(cc).last_session.date()
+        except Exception:
+            pass
+    with _SUPPLEMENT_LOCK:
+        existing_ends = dict(xcals_ends)
+        for k, supp in _LAST_VALID_SUPPLEMENTS.items():
+            prev = existing_ends.get(k)
+            existing_ends[k] = max(prev, supp.coverage_end) if prev is not None else supp.coverage_end
+
+    validation = validate_calendar_supplements(
+        merged_raw,
+        existing_end_by_cal=existing_ends,
+        horizon_anchor_by_cal=xcals_ends,
+    )
+    if not validation['ok']:
+        return {'ok': False, 'validation': validation}
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(merged_raw, ensure_ascii=False, indent=2) + '\n'
+    bak_path = path.with_suffix(path.suffix + '.bak')
+    tmp_path = path.with_suffix(path.suffix + '.tmp')
+    if path.exists():
+        bak_path.write_bytes(path.read_bytes())
+    tmp_path.write_text(serialized, encoding='utf-8')
+    os.replace(tmp_path, path)
+
+    with _SUPPLEMENT_LOCK:
+        _SUPPLEMENT_FILE_CACHE = None
+    _load_supplements()
+    check_res = check_calendar_updates(as_of_date=as_of_date, probe_official_urls=False)
+    return {
+        'ok': True,
+        'validation': validation,
+        'check': check_res,
+        'status': get_calendar_status_payload(as_of_date=as_of_date),
+    }
+
+
 def get_calendar_status_payload(
     as_of_date: date | None = None,
     *,
-    calendars: Iterable[str] = ('XSHG',),
+    calendars: Iterable[str] = CORE_TRACKED_CALENDARS,
 ) -> dict[str, Any]:
     """P3-E: Structured exchange calendar status, coverage bounds, tiered alerts, and last check metadata."""
     ref_day = as_of_date or now().astimezone(BJ_TZ).date()
     items: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for cal_raw in calendars:
         cal_code = str(cal_raw or '').strip().upper()
-        if not cal_code:
+        if not cal_code or cal_code in seen:
             continue
+        seen.add(cal_code)
         cov = get_calendar_coverage_info(cal_code)
         eff_end = cov.get('effective_end')
         days_rem = (eff_end - ref_day).days if eff_end is not None else None
         supp = cov.get('supplement')
         items.append({
             'calendar': cal_code,
+            'label': CALENDAR_DISPLAY_LABELS.get(cal_code, cal_code),
+            'markets': list(CALENDAR_TO_MARKETS.get(cal_code, [])),
             'xcals_coverage_end': cov['xcals_last'].isoformat() if cov.get('xcals_last') else None,
+            'coverage_start': supp.effective_start.isoformat() if supp is not None else None,
             'coverage_end': eff_end.isoformat() if eff_end else None,
             'days_remaining': days_rem,
             'has_official_supplement': supp is not None,
@@ -1885,21 +2222,25 @@ def get_calendar_status_payload(
             'calendar_error': bool(cov.get('calendar_error')),
             'degraded': bool(cov.get('calendar_error') or (days_rem is not None and days_rem < 0)),
         })
-    alerts = get_calendar_coverage_alerts(ref_day, calendars=calendars)
+    alerts = get_calendar_coverage_alerts(ref_day, calendars=seen or CORE_TRACKED_CALENDARS)
+    upstream_conflicts = cross_check_all_supplements_against_xcals(calendars=seen or CORE_TRACKED_CALENDARS)
+    raw_Editable = {k: v for k, v in read_raw_calendar_supplements().items() if not str(k).startswith('_')}
     with _CAL_CHECK_LOCK:
         last_check = dict(_LAST_CAL_CHECK_RESULT) if _LAST_CAL_CHECK_RESULT else None
     return {
         'as_of_date': ref_day.isoformat(),
         'calendars': items,
         'alerts': alerts,
+        'upstream_conflicts': upstream_conflicts,
+        'supplements': raw_Editable,
         'last_check': last_check,
-        'supplement_path': str(Path(os.environ.get('MARKET_CALENDAR_SUPPLEMENT_PATH', '').strip() or _DEFAULT_SUPPLEMENT_PATH)),
+        'supplement_path': str(get_supplement_file_path()),
     }
 
 
 def check_calendar_updates(
     *,
-    calendars: Iterable[str] = ('XSHG',),
+    calendars: Iterable[str] = CORE_TRACKED_CALENDARS,
     as_of_date: date | None = None,
     probe_official_urls: bool = False,
 ) -> dict[str, Any]:
@@ -1918,15 +2259,24 @@ def check_calendar_updates(
             before_ends[cc] = cov['effective_end'].isoformat() if cov.get('effective_end') else None
 
     # Validate current supplement file on disk (reloads cleanly if updated, falls back if corrupt)
-    env_path = os.environ.get('MARKET_CALENDAR_SUPPLEMENT_PATH', '').strip()
-    path = Path(env_path) if env_path else _DEFAULT_SUPPLEMENT_PATH
+    path = get_supplement_file_path()
     validation: dict[str, Any] = {'ok': True, 'errors': [], 'warnings': [], 'calendars': {}}
     if path.exists():
         try:
             raw = json.loads(path.read_text(encoding='utf-8-sig'))
+            xcals_ends: dict[str, date] = {}
+            for cc in before_ends:
+                try:
+                    xcals_ends[cc] = get_xcals_calendar(cc).last_session.date()
+                except Exception:
+                    pass
             with _SUPPLEMENT_LOCK:
                 existing_ends = {k: v.coverage_end for k, v in _LAST_VALID_SUPPLEMENTS.items()}
-            validation = validate_calendar_supplements(raw, existing_end_by_cal=existing_ends)
+            validation = validate_calendar_supplements(
+                raw,
+                existing_end_by_cal=existing_ends,
+                horizon_anchor_by_cal=xcals_ends,
+            )
             if validation['ok']:
                 with _SUPPLEMENT_LOCK:
                     global _SUPPLEMENT_FILE_CACHE
@@ -1945,19 +2295,27 @@ def check_calendar_updates(
         if new_end and (old_end is None or new_end > old_end):
             extended.append(cc)
         eff_d = cov.get('effective_end')
-        if eff_d is not None and (eff_d - ref_day).days <= 30:
-            pending_cals.append(cc)
+        if eff_d is not None and (eff_d - ref_day).days <= 90:
+            if (eff_d - ref_day).days <= 30:
+                pending_cals.append(cc)
 
     official_hints: list[dict[str, Any]] = []
-    if probe_official_urls and pending_cals:
+    probe_targets = pending_cals or [
+        cc for cc in before_ends
+        if (cov_d := get_calendar_coverage_info(cc).get('effective_end')) is not None and (cov_d - ref_day).days <= 90
+    ]
+    if probe_official_urls and probe_targets:
         try:
             import httpx
-            for cc in pending_cals:
+            for cc in probe_targets:
                 for url in _OFFICIAL_CAL_URLS.get(cc, ()):
                     try:
                         r = httpx.get(url, timeout=4.0, follow_redirects=True)
                         next_year = str(ref_day.year + 1)
-                        mentioned = (next_year in r.text) and ('休市' in r.text)
+                        lower_txt = r.text.lower()
+                        mentioned = (next_year in r.text) and (
+                            ('休市' in r.text) or ('holiday' in lower_txt) or ('calendar' in lower_txt) or ('closed' in lower_txt)
+                        )
                         official_hints.append({
                             'calendar': cc,
                             'url': url,
@@ -1969,6 +2327,8 @@ def check_calendar_updates(
         except Exception:
             pass
 
+    upstream_conflicts = cross_check_all_supplements_against_xcals(calendars=before_ends.keys())
+
     if extended:
         status = 'updated'
         msg = f'已验证并加载新的官方交易日历覆盖：{", ".join(extended)}，将自动重新核算受影响日期。'
@@ -1976,11 +2336,16 @@ def check_calendar_updates(
         status = 'validation_failed'
         msg = '本地补充日历校验未通过，已继续沿用上一份有效配置：' + '；'.join(validation['errors'][:2])
     elif pending_cals:
+        hint_urls = [h['url'] for h in official_hints if h.get('next_year_notice_hint') and h.get('url')]
         status = 'official_pending'
-        msg = '暂未检测到已验证的新年度交易所休市公告（如 2027 年休市安排），已保持当前官方覆盖截止日与安全降级策略。'
+        msg = (
+            f'检测到交易所官网可能已发布新年度休市通知（{hint_urls[0]}），请在系统诊断核对并写入官方补充日历。'
+            if hint_urls else
+            '暂未检测到已验证的新年度交易所休市公告（如 2027 年休市安排），已保持当前官方覆盖截止日与安全降级策略。'
+        )
     else:
         status = 'up_to_date'
-        msg = '交易日历覆盖充足，无需更新。'
+        msg = '全部核心市场交易日历覆盖充足，无需更新。'
 
     result = {
         'checked_at': now().astimezone(BJ_TZ).isoformat(),
@@ -1991,6 +2356,7 @@ def check_calendar_updates(
         'validation': validation,
         'coverage_after': after_ends,
         'official_hints': official_hints,
+        'upstream_conflicts': upstream_conflicts,
         'xcals_version': getattr(xcals, '__version__', None),
     }
     with _CAL_CHECK_LOCK:
@@ -2018,10 +2384,15 @@ if __name__ == '__main__':
             print(json.dumps({'ok': False, 'errors': [f'JSON 解析失败: {exc}']}, ensure_ascii=False, indent=2))
             raise SystemExit(1)
         xcals_ends: dict[str, date] = {}
-        try:
-            xcals_ends['XSHG'] = get_xcals_calendar('XSHG').last_session.date()
-        except Exception:
-            pass
-        report = validate_calendar_supplements(payload, existing_end_by_cal=xcals_ends)
+        for cc in CORE_TRACKED_CALENDARS:
+            try:
+                xcals_ends[cc] = get_xcals_calendar(cc).last_session.date()
+            except Exception:
+                pass
+        report = validate_calendar_supplements(
+            payload,
+            existing_end_by_cal=xcals_ends,
+            horizon_anchor_by_cal=xcals_ends,
+        )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         raise SystemExit(0 if report['ok'] else 1)

@@ -234,8 +234,8 @@ export function CalendarAlertBanner({
     setCheckMsg('')
     try {
       const res = await api<{ status: string; message: string; extended_calendars?: string[] }>(
-        '/api/portfolio/calendar-status/check',
-        { method: 'POST' },
+        '/portfolio/calendar-status/check',
+        {},
       )
       setCheckMsg(res.message || '已完成日历检查。')
       if (res.extended_calendars && res.extended_calendars.length > 0 && onChecked) {
@@ -1247,7 +1247,7 @@ export function PortfolioLiveChartCard({
         attributionLogo: false,
         background: { type: ColorType.Solid, color: 'transparent' },
         textColor: '#5c6670',
-        fontFamily: 'system-ui, -apple-system, "Segoe UI", sans-serif',
+        fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif',
         fontSize: 11,
       },
       grid: {
@@ -1467,9 +1467,9 @@ export function PortfolioLiveChartCard({
     const lastVal = lastNumericVal
     const openVal = activeOpeningRef != null ? Number(activeOpeningRef) : Number.NaN
     const isNeg = chartMetric === 'net_pnl' ? lastVal < 0 : Number.isFinite(openVal) && lastVal < openVal
-    const stroke = isNeg ? '#b83b36' : '#1f6f50'
-    const topColor = isNeg ? 'rgba(184, 59, 54, 0.20)' : 'rgba(31, 111, 80, 0.22)'
-    const bottomColor = isNeg ? 'rgba(184, 59, 54, 0.01)' : 'rgba(31, 111, 80, 0.01)'
+    const stroke = isNeg ? '#e11d48' : '#0d9488'
+    const topColor = isNeg ? 'rgba(225, 29, 72, 0.18)' : 'rgba(13, 148, 136, 0.22)'
+    const bottomColor = isNeg ? 'rgba(225, 29, 72, 0.01)' : 'rgba(13, 148, 136, 0.01)'
     const refVal = chartMetric === 'net_pnl' ? 0 : openVal
 
     const canUpdateInPlace =

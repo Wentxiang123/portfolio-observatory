@@ -114,7 +114,8 @@ def test_unified_market_inference_futures_fx_indices_crypto_and_sz():
 
 
 def test_xshg_boundary_closed_vs_anomaly_degraded_2027_01_04_and_no_anomaly_cache(client, monkeypatch):
-    # Coverage ends 2026-12-31 out of the box
+    # Explicitly test unsupplemented exchange_calendars boundary fallback behavior
+    market_sessions.set_calendar_supplements_override({})
     cov = market_sessions.get_calendar_coverage_info('XSHG')
     assert cov['xcals_last'] == date(2026, 12, 31)
     assert cov['effective_end'] == date(2026, 12, 31)
@@ -247,7 +248,8 @@ def test_xshg_boundary_closed_vs_anomaly_degraded_2027_01_04_and_no_anomaly_cach
 
 
 def test_official_local_supplement_and_90_30_day_daily_alerts_and_api(client, tmp_path, monkeypatch):
-    # 1. 90-day / 30-day / expired alert tiers & daily deduplication
+    # 1. 90-day / 30-day / expired alert tiers & daily deduplication (unsupplemented baseline)
+    market_sessions.set_calendar_supplements_override({})
     t_90d = date(2026, 10, 5)   # 87 days before 2026-12-31
     t_30d = date(2026, 12, 20)  # 11 days before 2026-12-31
     t_exp = date(2027, 1, 4)    # 4 days after 2026-12-31
@@ -277,6 +279,7 @@ def test_official_local_supplement_and_90_30_day_daily_alerts_and_api(client, tm
     assert cm['calendar_alerts'][0]['tier'] == 'reminder'
 
     # 2. Official local supplement file via MARKET_CALENDAR_SUPPLEMENT_PATH extends XSHG through 2027-12-31
+    market_sessions.set_calendar_supplements_override(None)
     supp_path = tmp_path / 'official_supplements.json'
     supp_path.write_text(json.dumps({
         'XSHG': {
@@ -560,6 +563,8 @@ def test_fast_yahoo_spot_url_encoding_1m_vs_5m_and_tick_filtering(monkeypatch):
 
 
 def test_poller_covers_auctions_and_degraded_cn_and_scheduler_daily_alert(client, monkeypatch):
+    # Explicitly test unsupplemented degraded CN polling & daily alert deduplication
+    market_sessions.set_calendar_supplements_override({})
     # 1. Poller thread covers HK CAS (16:05 HKT), HK half-day CAS (12:05 HKT), UK auction (16:33 London),
     #    and degraded CN weekday (2027-01-04 02:00 UTC), while skipping post-close (16:12 HKT / 16:38 London without evidence)
     assert market_sessions.get_session_info('HK', datetime(2026, 12, 18, 16, 5, tzinfo=BJ_TZ).astimezone(timezone.utc))['is_open'] is True
@@ -747,4 +752,59 @@ def test_calendar_init_exception_no_500_forbids_settlement_and_retries(client, m
         assert res_retry['CNY']['calendar_degraded'] is False
         assert res_retry['CNY']['settlement_allowed'] is True
         assert res_retry['CNY']['status'] == 'final'
+
+
+def test_calendar_supplements_put_api_audit_and_system_status_multimarket(client, tmp_path, monkeypatch):
+    supp_file = tmp_path / 'calendar_supplements.json'
+    supp_file.write_text(json.dumps({'_schema': {'description': 'test'}}), encoding='utf-8')
+    monkeypatch.setenv('MARKET_CALENDAR_SUPPLEMENT_PATH', str(supp_file))
+    market_sessions._SUPPLEMENT_FILE_CACHE = None
+    market_sessions._LAST_VALID_SUPPLEMENTS.clear()
+
+    # 1. Rejects placeholder / invalid supplement payload with 422 without modifying disk
+    r_bad = client.put('/api/portfolio/calendar-supplements', json={
+        'supplements': {
+            'XSHG': {
+                'source': 'TBD',
+                'official_url': 'https://www.sse.com.cn/disclosure/dealinstruc/closed/',
+                'coverage_end': '2027-12-31',
+                'holidays': ['2027-01-01'],
+                'extra_sessions': [],
+                'half_days': {},
+            }
+        }
+    })
+    assert r_bad.status_code == 422
+    assert 'XSHG' not in json.loads(supp_file.read_text(encoding='utf-8'))
+
+    # 2. Accepts verified official supplement, creates .bak backup, hot-reloads, and writes audit_log
+    r_ok = client.put('/api/portfolio/calendar-supplements', json={
+        'supplements': {
+            'XSHG': {
+                'source': '关于上海证券交易所2027年部分节假日休市安排的通知（上交所 2026-12-23 发布）',
+                'official_url': 'https://www.sse.com.cn/disclosure/dealinstruc/closed/',
+                'coverage_start': '2027-01-01',
+                'coverage_end': '2027-12-31',
+                'holidays': ['2027-01-01', '2027-02-05'],
+                'extra_sessions': [],
+                'half_days': {},
+            }
+        }
+    })
+    assert r_ok.status_code == 200
+    body_ok = r_ok.json()
+    assert body_ok['ok'] is True
+    assert (tmp_path / 'calendar_supplements.json.bak').exists()
+    persisted = json.loads(supp_file.read_text(encoding='utf-8'))
+    assert '_schema' in persisted and persisted['XSHG']['coverage_end'] == '2027-12-31'
+
+    # 3. System status surfaces multi-market calendar details & Chinese audit label
+    st = client.get('/api/system/status').json()
+    cal_details = {d['market']: d for d in st['calendar']['details']}
+    assert set(cal_details.keys()) == {'CN_SH', 'US', 'HK', 'JP', 'GB', 'MY'}
+    assert cal_details['CN_SH']['coverage_end'] == '2027-12-31'
+    assert cal_details['CN_SH']['has_official_supplement'] is True
+    assert cal_details['US']['has_official_supplement'] is False
+    assert any(a['action'] == 'calendar_supplement' and a['action_label'] == '更新官方补充日历' for a in st['audit'])
+
 

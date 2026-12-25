@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
@@ -7,10 +7,76 @@ import { invalidatePortfolioQueries, qk } from './queries'
 
 type SettingsTab = 'general' | 'audit' | 'diagnostics'
 
+type V3ParityDomain = {
+  status: 'pass' | 'diff' | 'unverified'
+  checked: number
+  diff_count: number
+  unverified_reason?: string | null
+  unsupported_fields?: string[]
+}
+
+type V3ParityMonitor = {
+  last_full_status?: 'pass' | 'diff' | 'unverified'
+  last_full_checked_at?: string | null
+  last_full_success_at?: string | null
+  last_full_diff_count?: number
+  last_incremental_status?: 'pass' | 'diff' | 'unverified'
+  last_incremental_checked_at?: string | null
+  last_incremental_success_at?: string | null
+  last_incremental_diff_count?: number
+  last_incremental_date?: string | null
+  last_close_status?: 'pass' | 'diff' | 'unverified'
+  last_close_checked_at?: string | null
+  last_close_success_at?: string | null
+  last_close_diff_count?: number
+  last_close_check_date?: string | null
+  unverified_domains?: string[]
+  pending_retries?: number
+  last_error?: string | null
+}
+
 type V3ParityResp = {
   ok: boolean
-  diffs: Array<{ check: string; legacy?: unknown; v3?: unknown }>
+  status?: 'pass' | 'diff' | 'unverified'
+  scope?: string
+  checked_at?: string
+  read_only_verified?: boolean
+  total_diff_count?: number
+  truncated_diff_count?: number
+  unverified_domains?: string[]
+  unsupported_fields?: Record<string, string[]>
+  domains?: Record<string, V3ParityDomain>
+  monitor?: V3ParityMonitor
+  diffs: Array<{
+    check: string
+    domain?: string
+    kind?: string
+    key?: unknown
+    field?: string
+    legacy?: unknown
+    v3?: unknown
+    delta?: unknown
+    reason?: string
+  }>
   counts: Record<string, number>
+}
+
+function parityStatusLabel(st?: string): string {
+  if (st === 'pass') return '通过'
+  if (st === 'diff') return '差异'
+  if (st === 'unverified') return '未验证'
+  return '加载中…'
+}
+
+function fmtKeyBrief(k: unknown): string {
+  if (k == null) return '—'
+  if (typeof k === 'string') return k
+  if (typeof k === 'object') {
+    return Object.entries(k as Record<string, unknown>)
+      .map(([ek, ev]) => `${ek}=${String(ev ?? '')}`)
+      .join(', ')
+  }
+  return String(k)
 }
 
 type V3SyncResp = {
@@ -19,7 +85,7 @@ type V3SyncResp = {
   parity: V3ParityResp
 }
 
-type SystemStatusResp = {
+export type SystemStatusResp = {
   version: string
   checked_at: string
   database: { status: string; alembic_revision: string | null; size_bytes: number }
@@ -42,6 +108,24 @@ type SystemStatusResp = {
       title?: string
       message: string
     }>
+    details?: Array<{
+      market: string
+      calendar: string
+      label: string
+      coverage_end: string | null
+      xcals_coverage_end?: string | null
+      days_remaining: number | null
+      has_official_supplement: boolean
+      supplement_source?: string | null
+      official_url?: string | null
+    }>
+    upstream_conflicts?: Array<{
+      calendar: string
+      date: string
+      xcals_is_session: boolean
+      supplement_is_session: boolean
+      supplement_source?: string | null
+    }>
   }
   fx: { available: boolean; source?: string; as_of_date?: string; updated_at?: string; currency_count?: number }
   mappings: {
@@ -62,6 +146,7 @@ type SystemStatusResp = {
     } | null
   }
   audit: Array<{ created_at: string; action: string; action_label: string; target: string; target_label?: string }>
+  v3_parity_monitor?: V3ParityMonitor
 }
 
 function fmtBytes(n: number | undefined): string {
@@ -79,6 +164,8 @@ function quoteSourceLabel(src: string): string {
 
 export function SystemStatusPage({
   ownerKey,
+  initialTab,
+  onChangeTab,
   onNotice,
   onError,
   onOpenManualQuote,
@@ -89,6 +176,8 @@ export function SystemStatusPage({
   diagnosticsSlot,
 }: {
   ownerKey: string
+  initialTab?: SettingsTab
+  onChangeTab?: (tab: SettingsTab) => void
   onNotice?: (msg: string) => void
   onError?: (msg: string) => void
   onOpenManualQuote?: () => void
@@ -98,21 +187,40 @@ export function SystemStatusPage({
   onOpenTrades?: () => void
   diagnosticsSlot?: ReactNode
 }) {
-  const [tab, setTab] = useState<SettingsTab>('general')
+  const [localTab, setLocalTab] = useState<SettingsTab>(initialTab ?? 'general')
+  const tab = initialTab ?? localTab
+  const selectTab = (next: SettingsTab) => {
+    setLocalTab(next)
+    onChangeTab?.(next)
+  }
   const [syncingV3, setSyncingV3] = useState(false)
   const [repairingCurve, setRepairingCurve] = useState(false)
   const [refreshingFx, setRefreshingFx] = useState(false)
   const [backingUp, setBackingUp] = useState(false)
   const [showProxyModal, setShowProxyModal] = useState(false)
+
+  useEffect(() => {
+    if (!showProxyModal) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowProxyModal(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [showProxyModal])
   const [proxyCode, setProxyCode] = useState('')
   const [proxySymbol, setProxySymbol] = useState('')
   const [proxyRatio, setProxyRatio] = useState('0.95')
   const [proxyLabel, setProxyLabel] = useState('')
   const [savingProxy, setSavingProxy] = useState(false)
+  const [checkingCalendar, setCheckingCalendar] = useState(false)
+  const [calendarEditorOpen, setCalendarEditorOpen] = useState(false)
+  const [calendarDraft, setCalendarDraft] = useState<string | null>(null)
+  const [savingCalendar, setSavingCalendar] = useState(false)
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: qk.systemStatus(ownerKey),
     queryFn: () => apiGet<'/api/system/status', SystemStatusResp>('/api/system/status'),
+    staleTime: 60_000,
   })
   const parityQuery = useQuery({
     queryKey: ['v3Parity', ownerKey] as const,
@@ -120,17 +228,81 @@ export function SystemStatusPage({
     enabled: tab === 'diagnostics' && Boolean(data),
     staleTime: 30_000,
   })
+  const calendarStatusQuery = useQuery({
+    queryKey: ['calendarStatus', ownerKey] as const,
+    queryFn: () =>
+      apiGet<
+        '/api/portfolio/calendar-status',
+        { supplements?: Record<string, unknown>; supplement_path?: string }
+      >('/api/portfolio/calendar-status'),
+    enabled: tab === 'diagnostics' && calendarEditorOpen,
+    staleTime: 30_000,
+  })
+
+  async function handleCheckCalendar() {
+    setCheckingCalendar(true)
+    try {
+      const res = await api<{ status: string; message: string }>('/portfolio/calendar-status/check', {})
+      await Promise.all([refetch(), invalidatePortfolioQueries(ownerKey)])
+      if (calendarEditorOpen) {
+        await calendarStatusQuery.refetch()
+      }
+      onNotice?.(res.message || '已完成交易日历检查。')
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : '检查交易日历失败')
+    } finally {
+      setCheckingCalendar(false)
+    }
+  }
+
+  async function handleSaveCalendarSupplements() {
+    const rawText = (calendarDraft ?? JSON.stringify(calendarStatusQuery.data?.supplements ?? {}, null, 2)).trim()
+    let parsed: Record<string, unknown>
+    try {
+      const obj = JSON.parse(rawText)
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        onError?.('补充日历 JSON 根节点必须是对象（如 {"XSHG": {...}}）。')
+        return
+      }
+      parsed = obj as Record<string, unknown>
+    } catch (err) {
+      onError?.(`JSON 语法错误：${err instanceof Error ? err.message : '请检查括号与引号'}`)
+      return
+    }
+    setSavingCalendar(true)
+    try {
+      await api('/portfolio/calendar-supplements', { supplements: parsed }, 'PUT')
+      setCalendarDraft(null)
+      await Promise.all([calendarStatusQuery.refetch(), refetch(), invalidatePortfolioQueries(ownerKey)])
+      onNotice?.('官方补充日历已通过校验并热更新生效。')
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : '保存补充日历失败')
+    } finally {
+      setSavingCalendar(false)
+    }
+  }
 
   async function handleSyncV3() {
     setSyncingV3(true)
     try {
       const res = await api<V3SyncResp>('/system/v3-sync', {})
       await Promise.all([parityQuery.refetch(), refetch()])
-      onNotice?.(
-        res.ok
-          ? '关系表同步完成，新旧数据一致。'
-          : `同步完成，仍有 ${res.parity.diffs.length} 项差异待核查。`,
-      )
+      const pStatus = res.parity.status ?? (res.ok ? 'pass' : 'diff')
+      const totalDiff = res.parity.total_diff_count ?? res.parity.diffs.length
+      const unvDomains = res.parity.unverified_domains ?? []
+      if (res.ok && pStatus === 'pass') {
+        onNotice?.('关系表同步完成，新旧数据一致。')
+      } else if (pStatus === 'unverified') {
+        onNotice?.(
+          unvDomains.length > 0
+            ? `同步完成，但有 ${unvDomains.length} 个域未验证（${unvDomains.join('、')}）${totalDiff > 0 ? `，另有 ${totalDiff} 项差异` : ''}。`
+            : `同步完成，但校验结果为未验证${totalDiff > 0 ? `（${totalDiff} 项差异）` : ''}。`,
+        )
+      } else {
+        onNotice?.(
+          `同步完成，仍有 ${totalDiff} 项差异待核查${unvDomains.length > 0 ? `（未验证域：${unvDomains.join('、')}）` : ''}。`,
+        )
+      }
     } catch (err) {
       onError?.(err instanceof Error ? err.message : '同步失败')
     } finally {
@@ -227,7 +399,7 @@ export function SystemStatusPage({
           role="tab"
           aria-selected={tab === 'general'}
           className={tab === 'general' ? 'active' : ''}
-          onClick={() => setTab('general')}
+          onClick={() => selectTab('general')}
         >
           <b>常规与数据</b>
           <small>备份、导出与常用配置</small>
@@ -237,7 +409,7 @@ export function SystemStatusPage({
           role="tab"
           aria-selected={tab === 'audit'}
           className={tab === 'audit' ? 'active' : ''}
-          onClick={() => setTab('audit')}
+          onClick={() => selectTab('audit')}
         >
           <b>操作记录</b>
           <small>近期改动追踪</small>
@@ -247,7 +419,7 @@ export function SystemStatusPage({
           role="tab"
           aria-selected={tab === 'diagnostics'}
           className={tab === 'diagnostics' ? 'active' : ''}
-          onClick={() => setTab('diagnostics')}
+          onClick={() => selectTab('diagnostics')}
         >
           <b>系统诊断</b>
           <small>高级运维与核验</small>
@@ -398,11 +570,104 @@ export function SystemStatusPage({
                 <small>{data.engine.quote_worker_heartbeat ? new Date(data.engine.quote_worker_heartbeat).toLocaleString('zh-CN', { hour12: false }) : '—'}</small>
               </div>
               <div>
-                <span>v3 双写核验</span>
-                <strong>{parityQuery.data ? (parityQuery.data.ok ? '一致' : `${parityQuery.data.diffs.length} 项差异`) : '加载中…'}</strong>
-                <small>{parityQuery.data ? `曲线 ${parityQuery.data.counts.portfolio_curve_points ?? 0} · 基线 ${parityQuery.data.counts.position_baselines ?? 0}` : '—'}</small>
+                <span>v3 内容级对账</span>
+                <strong>
+                  {parityQuery.data
+                    ? (
+                      parityQuery.data.status === 'diff'
+                        ? `差异（${parityQuery.data.total_diff_count ?? parityQuery.data.diffs.length} 项）`
+                        : parityQuery.data.status === 'unverified'
+                          ? `未验证（${parityQuery.data.unverified_domains?.length ?? 0} 域）`
+                          : parityStatusLabel(parityQuery.data.status ?? (parityQuery.data.ok ? 'pass' : 'diff'))
+                    )
+                    : parityStatusLabel(data.v3_parity_monitor?.last_full_status)}
+                </strong>
+                <small>
+                  {parityQuery.data
+                    ? `${parityQuery.data.read_only_verified ? '只读一致快照' : '事务快照'} · 曲线 ${parityQuery.data.counts.portfolio_curve_points ?? 0} · 基线 ${parityQuery.data.counts.position_baselines ?? 0}`
+                    : '点击刷新核验'}
+                </small>
               </div>
             </div>
+
+            {(() => {
+              const mon = parityQuery.data?.monitor ?? data.v3_parity_monitor
+              const pData = parityQuery.data
+              const domains = Object.entries(pData?.domains ?? {})
+              return (
+                <div className="info-note" style={{ marginBottom: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <b>
+                      v3.0 内容级只读对账状态：{pData ? parityStatusLabel(pData.status ?? (pData.ok ? 'pass' : 'diff')) : parityStatusLabel(mon?.last_full_status)}
+                    </b>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={parityQuery.isFetching}
+                      onClick={() => void parityQuery.refetch()}
+                    >
+                      {parityQuery.isFetching ? '核验中…' : '重新核验（只读）'}
+                    </button>
+                  </div>
+                  <small style={{ display: 'block', marginTop: 4 }}>
+                    最近全量通过：{mon?.last_full_success_at ? new Date(mon.last_full_success_at).toLocaleString('zh-CN', { hour12: false }) : '尚未记录'}
+                    {' · '}最近增量通过：{mon?.last_incremental_success_at ? new Date(mon.last_incremental_success_at).toLocaleString('zh-CN', { hour12: false }) : '尚未记录'}
+                    {' · '}最近收盘核对：{mon?.last_close_check_date ? `${mon.last_close_check_date}（${parityStatusLabel(mon.last_close_status)}）` : '尚未记录'}
+                    {mon?.pending_retries ? ` · 待重试 ${mon.pending_retries}` : ''}
+                  </small>
+                  {(pData?.unverified_domains?.length ?? 0) > 0 && (
+                    <small style={{ display: 'block', marginTop: 4 }}>
+                      未验证范围：{pData?.unverified_domains?.join('、')}
+                    </small>
+                  )}
+                  {pData && pData.diffs.length > 0 && (
+                    <div className="table-scroll" style={{ marginTop: 8 }}>
+                      <table>
+                        <thead>
+                          <tr><th>域</th><th>类型</th><th>业务键</th><th>字段</th><th>旧源</th><th>v3</th><th>差额</th></tr>
+                        </thead>
+                        <tbody>
+                          {pData.diffs.slice(0, 15).map((d, i) => (
+                            <tr key={`${d.check}-${i}`}>
+                              <td>{d.domain || d.check}</td>
+                              <td>{d.kind || 'diff'}</td>
+                              <td className="mono">{fmtKeyBrief(d.key)}</td>
+                              <td className="mono">{d.field || '—'}</td>
+                              <td className="mono">{d.legacy == null ? '—' : JSON.stringify(d.legacy)}</td>
+                              <td className="mono">{d.v3 == null ? '—' : JSON.stringify(d.v3)}</td>
+                              <td className="mono">{d.delta == null ? (d.reason || '—') : String(d.delta)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {(() => {
+                        const total = pData.total_diff_count ?? (pData.diffs.length + (pData.truncated_diff_count ?? 0))
+                        const omitted = Math.max(0, total - Math.min(15, pData.diffs.length))
+                        return omitted > 0 ? (
+                          <small>另有 {omitted} 条差异已省略（仅展示前 15 条定位样例，总计 {total} 项）。</small>
+                        ) : null
+                      })()}
+                    </div>
+                  )}
+                  {domains.length > 0 && (
+                    <details style={{ marginTop: 8 }}>
+                      <summary>查看 {domains.length} 个核验域范围与未支持独立列说明</summary>
+                      <ul className="quality-list" style={{ marginTop: 6 }}>
+                        {domains.map(([domName, dom]) => (
+                          <li key={domName}>
+                            <b>{domName}</b>：{parityStatusLabel(dom.status)}（核对 {dom.checked}，差异 {dom.diff_count}）
+                            {dom.unverified_reason ? ` · 原因：${dom.unverified_reason}` : ''}
+                            {(dom.unsupported_fields?.length ?? 0) > 0
+                              ? ` · 未独立建列：${dom.unsupported_fields?.join('；')}`
+                              : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </div>
+              )
+            })()}
 
             {data.calendar.alerts.length > 0 && (
               <div style={{ marginBottom: 12 }}>
@@ -414,12 +679,98 @@ export function SystemStatusPage({
               </div>
             )}
 
-            <h3>交易日历覆盖截止</h3>
-            <dl style={{ marginBottom: 14 }}>
-              {Object.entries(data.calendar.coverage_end).map(([mkt, end]) => (
-                <div key={mkt}><dt>{mkt}</dt><dd className="mono">{end}</dd></div>
-              ))}
-            </dl>
+            {(data.calendar.upstream_conflicts?.length ?? 0) > 0 && (
+              <p className="info-note" style={{ marginBottom: 12 }}>
+                <b>内置日历与官方补丁差异提示</b>：检测到 {data.calendar.upstream_conflicts?.length} 个日期与第三方库不一致（如 {data.calendar.upstream_conflicts?.[0]?.calendar} {data.calendar.upstream_conflicts?.[0]?.date}），系统已优先采用经核验的官方补充日历。
+              </p>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>交易日历覆盖截止</h3>
+              <button type="button" className="secondary" disabled={checkingCalendar} onClick={() => void handleCheckCalendar()}>
+                {checkingCalendar ? '检查中…' : '检查日历更新'}
+              </button>
+            </div>
+            {data.calendar.details && data.calendar.details.length > 0 ? (
+              <div className="table-scroll" style={{ marginBottom: 10 }}>
+                <table>
+                  <thead>
+                    <tr><th>市场</th><th>交易所</th><th>覆盖截止</th><th>剩余天数</th><th>数据来源</th></tr>
+                  </thead>
+                  <tbody>
+                    {data.calendar.details.map((item) => (
+                      <tr key={item.market}>
+                        <td><b>{item.label}</b>（{item.market}）</td>
+                        <td className="mono">{item.calendar}</td>
+                        <td className="mono">{item.coverage_end ?? '—'}</td>
+                        <td className="mono">{item.days_remaining != null ? `${item.days_remaining} 天` : '—'}</td>
+                        <td>
+                          {item.has_official_supplement ? (
+                            item.official_url ? (
+                              <a href={item.official_url} target="_blank" rel="noreferrer">
+                                官方补丁
+                              </a>
+                            ) : (
+                              '官方补丁'
+                            )
+                          ) : (
+                            '内置日历'
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <dl style={{ marginBottom: 10 }}>
+                {Object.entries(data.calendar.coverage_end).map(([mkt, end]) => (
+                  <div key={mkt}><dt>{mkt}</dt><dd className="mono">{end}</dd></div>
+                ))}
+              </dl>
+            )}
+
+            <details
+              style={{ marginBottom: 16 }}
+              onToggle={(e) => setCalendarEditorOpen((e.currentTarget as HTMLDetailsElement).open)}
+            >
+              <summary style={{ cursor: 'pointer', fontSize: 13 }}>维护官方补充日历（JSON 校验与热更新）</summary>
+              <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <small className="muted">
+                  仅录入交易所官网正式发布的休市公告（必须包含 source、official_url、coverage_end 与 holidays；A 股周末调休上班日严禁填入 extra_sessions）。保存时自动执行防捏造校验并热加载生效。
+                </small>
+                <textarea
+                  aria-label="官方补充日历JSON"
+                  className="mono"
+                  rows={12}
+                  style={{ width: '100%', fontSize: 12, padding: 8, borderRadius: 8, border: '1px solid var(--line, #dce3ec)' }}
+                  value={
+                    calendarDraft ??
+                    (calendarStatusQuery.data?.supplements
+                      ? JSON.stringify(calendarStatusQuery.data.supplements, null, 2)
+                      : '{\n}')
+                  }
+                  onChange={(e) => setCalendarDraft(e.target.value)}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={savingCalendar || calendarDraft === null}
+                    onClick={() => setCalendarDraft(null)}
+                  >
+                    恢复当前配置
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingCalendar || calendarStatusQuery.isLoading}
+                    onClick={() => void handleSaveCalendarSupplements()}
+                  >
+                    {savingCalendar ? '校验保存中…' : '校验并保存'}
+                  </button>
+                </div>
+              </div>
+            </details>
 
             <h3>持仓行情映射（{data.mappings.quotes.length}）</h3>
             {data.mappings.quotes.length === 0 ? (

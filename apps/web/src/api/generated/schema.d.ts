@@ -260,6 +260,25 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/batches/{bid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Batch Detail */
+        get: operations["get_batch_detail_api_batches__bid__get"];
+        /** Review */
+        put: operations["review_api_batches__bid__put"];
+        post?: never;
+        /** Delete Batch */
+        delete: operations["delete_batch_api_batches__bid__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/batches/{bid}/source": {
         parameters: {
             query?: never;
@@ -272,24 +291,6 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/batches/{bid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Review */
-        put: operations["review_api_batches__bid__put"];
-        post?: never;
-        /** Delete Batch */
-        delete: operations["delete_batch_api_batches__bid__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1385,6 +1386,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/portfolio/calendar-supplements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Api Put Calendar Supplements
+         * @description Validate, atomically persist, and hot-reload official exchange calendar supplements.
+         */
+        put: operations["api_put_calendar_supplements_api_portfolio_calendar_supplements_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/portfolio/live-pnl/stream": {
         parameters: {
             query?: never;
@@ -1411,10 +1432,241 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ingestion/platforms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion Platforms */
+        get: operations["api_ingestion_platforms_api_ingestion_platforms_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion List Sources */
+        get: operations["api_ingestion_list_sources_api_ingestion_sources_get"];
+        put?: never;
+        /** Api Ingestion Create Source */
+        post: operations["api_ingestion_create_source_api_ingestion_sources_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion Get Source */
+        get: operations["api_ingestion_get_source_api_ingestion_sources__source_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Api Ingestion Review Source */
+        put: operations["api_ingestion_review_source_api_ingestion_sources__source_id__review_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/mapping-fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion Mapping Fields */
+        get: operations["api_ingestion_mapping_fields_api_ingestion_mapping_fields_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/mapping": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Api Ingestion Apply Mapping */
+        put: operations["api_ingestion_apply_mapping_api_ingestion_sources__source_id__mapping_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/reparse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Ingestion Reparse Source */
+        post: operations["api_ingestion_reparse_source_api_ingestion_sources__source_id__reparse_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Ingestion Preview Source */
+        post: operations["api_ingestion_preview_source_api_ingestion_sources__source_id__preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/commit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Ingestion Commit Source */
+        post: operations["api_ingestion_commit_source_api_ingestion_sources__source_id__commit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Ingestion Cancel Source */
+        post: operations["api_ingestion_cancel_source_api_ingestion_sources__source_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/commit-groups/{group_id}/retract": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Ingestion Retract Group */
+        post: operations["api_ingestion_retract_group_api_ingestion_commit_groups__group_id__retract_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/sources/{source_id}/original": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion Download Original */
+        get: operations["api_ingestion_download_original_api_ingestion_sources__source_id__original_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/trace/batch/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Ingestion Trace Batch */
+        get: operations["api_ingestion_trace_batch_api_ingestion_trace_batch__batch_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Body_api_ingestion_create_source_api_ingestion_sources_post */
+        Body_api_ingestion_create_source_api_ingestion_sources_post: {
+            /** File */
+            file: string;
+            /** Platform Hint */
+            platform_hint?: string | null;
+            /** Currency Hint */
+            currency_hint?: string | null;
+        };
         /** Body_api_preview_trade_import_api_position_actions_import_preview_post */
         Body_api_preview_trade_import_api_position_actions_import_preview_post: {
             /** File */
@@ -1469,6 +1721,8 @@ export interface components {
             platform: string;
             /** Currency */
             currency: string;
+            /** Account Id */
+            account_id?: string | null;
             /**
              * Sync Parse
              * @default false
@@ -1484,6 +1738,13 @@ export interface components {
              * @default auto
              */
             commit_mode: string;
+            /**
+             * Timezone Mode
+             * @default auto
+             */
+            timezone_mode: string;
+            /** Timezone Iana */
+            timezone_iana?: string | null;
             /** Timezone Offset */
             timezone_offset?: string | null;
             /**
@@ -1522,6 +1783,13 @@ export interface components {
              * @default false
              */
             force: boolean;
+        };
+        /** CalendarSupplementsUpdateInput */
+        CalendarSupplementsUpdateInput: {
+            /** Supplements */
+            supplements: {
+                [key: string]: unknown;
+            };
         };
         /** CashBalanceInput */
         CashBalanceInput: {
@@ -1749,11 +2017,13 @@ export interface components {
             price?: number | string | null;
             /** Amount */
             amount?: number | string | null;
+            /** Fee */
+            fee?: number | string | null;
             /**
-             * Fee
-             * @default 0
+             * Fee Missing
+             * @default false
              */
-            fee: number | string;
+            fee_missing: boolean;
             /**
              * Note
              * @default
@@ -2226,12 +2496,135 @@ export interface components {
             rows: {
                 [key: string]: unknown;
             }[];
-            /** Timezone Confirmed */
-            timezone_confirmed?: boolean | null;
+            /** Timezone Mode */
+            timezone_mode?: string | null;
+            /** Timezone Iana */
+            timezone_iana?: string | null;
             /** Timezone Offset */
             timezone_offset?: string | null;
+            /** Timezone Confirmed */
+            timezone_confirmed?: boolean | null;
             /** Reconciliation Acknowledged */
             reconciliation_acknowledged?: boolean | null;
+            /** Mode */
+            mode?: string | null;
+        };
+        /** ReviewRowEdit */
+        ReviewRowEdit: {
+            /** Row Index */
+            row_index: number;
+            /** Role */
+            role?: string | null;
+            /** Included */
+            included?: boolean | null;
+            /** Kind */
+            kind?: string | null;
+            /** Symbol */
+            symbol?: string | null;
+            /** Trade Currency */
+            trade_currency?: string | null;
+            /** Quantity */
+            quantity?: string | null;
+            /** Price */
+            price?: string | null;
+            /** Gross Amount */
+            gross_amount?: string | null;
+            /** Net Amount */
+            net_amount?: string | null;
+            /** Fee */
+            fee?: string | null;
+            /** Fee Currency */
+            fee_currency?: string | null;
+            /** External Ref */
+            external_ref?: string | null;
+            /** Occurred At */
+            occurred_at?: string | null;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** SectionMappingItem */
+        SectionMappingItem: {
+            /** Section Id */
+            section_id: string;
+            /** Header Row */
+            header_row?: number | null;
+            /** Mapping */
+            mapping?: {
+                [key: string]: string | null;
+            };
+            /**
+             * Skip Section
+             * @default false
+             */
+            skip_section: boolean;
+        };
+        /** SourceCommitReq */
+        SourceCommitReq: {
+            /** Version No */
+            version_no: number;
+            /** Preview Digest */
+            preview_digest: string;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Mode */
+            mode?: string | null;
+            /** Account Id */
+            account_id?: string | null;
+            /** Create Account */
+            create_account?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** SourceMappingReq */
+        SourceMappingReq: {
+            /** Section Mappings */
+            section_mappings: components["schemas"]["SectionMappingItem"][];
+            /**
+             * Edit Reason
+             * @default
+             */
+            edit_reason: string;
+        };
+        /** SourceReviewReq */
+        SourceReviewReq: {
+            /** Platform Display */
+            platform_display?: string | null;
+            /** Selected Account Id */
+            selected_account_id?: string | null;
+            /**
+             * Clear Account
+             * @default false
+             */
+            clear_account: boolean;
+            /** New Account Spec */
+            new_account_spec?: {
+                [key: string]: unknown;
+            } | null;
+            /** Selected Mode */
+            selected_mode?: string | null;
+            /** Timezone Mode */
+            timezone_mode?: string | null;
+            /** Timezone Spec */
+            timezone_spec?: string | null;
+            /** Timezone Confirmed */
+            timezone_confirmed?: boolean | null;
+            /**
+             * Confirm Date Only Cashflows
+             * @default false
+             */
+            confirm_date_only_cashflows: boolean;
+            /**
+             * Exclude Non Trade Cashflows
+             * @default false
+             */
+            exclude_non_trade_cashflows: boolean;
+            /** Row Edits */
+            row_edits?: components["schemas"]["ReviewRowEdit"][] | null;
+            /**
+             * Edit Reason
+             * @default
+             */
+            edit_reason: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -2764,7 +3157,7 @@ export interface operations {
             };
         };
     };
-    source_api_batches__bid__source_get: {
+    get_batch_detail_api_batches__bid__get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2831,6 +3224,37 @@ export interface operations {
         };
     };
     delete_batch_api_batches__bid__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    source_api_batches__bid__source_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3131,6 +3555,7 @@ export interface operations {
                 currency?: string;
                 action?: string;
                 status?: string;
+                batch_id?: string;
                 date_from?: string;
                 date_to?: string;
                 page?: number;
@@ -3170,6 +3595,7 @@ export interface operations {
                 currency?: string;
                 action?: string;
                 status?: string;
+                batch_id?: string;
                 date_from?: string;
                 date_to?: string;
             };
@@ -3241,7 +3667,10 @@ export interface operations {
     };
     api_system_v3_parity_api_system_v3_parity_get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: string;
+                date?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3255,6 +3684,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4857,6 +5295,136 @@ export interface operations {
     };
     api_check_calendar_status_api_portfolio_calendar_status_check_post: {
         parameters: {
+            query?: {
+                probe_official?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_put_calendar_supplements_api_portfolio_calendar_supplements_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CalendarSupplementsUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_stream_portfolio_live_pnl_api_portfolio_live_pnl_stream_get: {
+        parameters: {
+            query?: {
+                display_currency?: string;
+                mode?: string;
+                after_seq?: number;
+                client_date?: string | null;
+                client_curve_version?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_platforms_api_ingestion_platforms_get: {
+        parameters: {
+            query?: {
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_list_sources_api_ingestion_sources_get: {
+        parameters: {
             query?: never;
             header?: never;
             path?: never;
@@ -4875,17 +5443,359 @@ export interface operations {
             };
         };
     };
-    api_stream_portfolio_live_pnl_api_portfolio_live_pnl_stream_get: {
+    api_ingestion_create_source_api_ingestion_sources_post: {
         parameters: {
-            query?: {
-                display_currency?: string;
-                mode?: string;
-                after_seq?: number;
-                client_date?: string | null;
-                client_curve_version?: number | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_api_ingestion_create_source_api_ingestion_sources_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_get_source_api_ingestion_sources__source_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_review_source_api_ingestion_sources__source_id__review_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceReviewReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_mapping_fields_api_ingestion_mapping_fields_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    api_ingestion_apply_mapping_api_ingestion_sources__source_id__mapping_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceMappingReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_reparse_source_api_ingestion_sources__source_id__reparse_post: {
+        parameters: {
+            query?: {
+                reset_mapping?: boolean;
+            };
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_preview_source_api_ingestion_sources__source_id__preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_commit_source_api_ingestion_sources__source_id__commit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceCommitReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_cancel_source_api_ingestion_sources__source_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_retract_group_api_ingestion_commit_groups__group_id__retract_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_download_original_api_ingestion_sources__source_id__original_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_trace_batch_api_ingestion_trace_batch__batch_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;

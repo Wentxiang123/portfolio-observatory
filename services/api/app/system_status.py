@@ -40,6 +40,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     'v3_sync': '同步 v3 关系表快照',
     'position_action': '持仓交易操作',
     'fund_proxy': '联接基金代理设置',
+    'calendar_supplement': '更新官方补充日历',
 }
 
 
@@ -136,14 +137,29 @@ def build_system_status(
     today_bj = market_sessions.now().astimezone(market_sessions.BJ_TZ).date()
     cal_alerts = market_sessions.get_calendar_coverage_alerts(today_bj)
     cal_coverage: dict[str, str] = {}
+    cal_details: list[dict[str, Any]] = []
     for mkt in ('CN_SH', 'US', 'HK', 'JP', 'GB', 'MY'):
         if mkt not in market_sessions.MARKETS:
             continue
         cal_code = market_sessions.MARKETS[mkt][0]
         info = market_sessions.get_calendar_coverage_info(cal_code)
         eff_end = info.get('effective_end')
+        xcals_end = info.get('xcals_last')
+        supp = info.get('supplement')
         if eff_end is not None:
             cal_coverage[mkt] = eff_end.isoformat()
+        cal_details.append({
+            'market': mkt,
+            'calendar': cal_code,
+            'label': market_sessions.CALENDAR_DISPLAY_LABELS.get(cal_code, cal_code),
+            'coverage_end': eff_end.isoformat() if eff_end is not None else None,
+            'xcals_coverage_end': xcals_end.isoformat() if xcals_end is not None else None,
+            'days_remaining': (eff_end - today_bj).days if eff_end is not None else None,
+            'has_official_supplement': supp is not None,
+            'supplement_source': supp.source if supp is not None else None,
+            'official_url': supp.official_url if supp is not None else None,
+        })
+    cal_conflicts = market_sessions.cross_check_all_supplements_against_xcals()
 
     # 5. FX cache status
     fx_info: dict[str, Any] = {'available': False}
@@ -231,6 +247,7 @@ def build_system_status(
         for a in raw_audits
     ]
 
+    from .v3_parity_tracker import get_parity_monitor_status
     return {
         'version': APP_VERSION,
         'checked_at': cur_now.isoformat(),
@@ -255,6 +272,8 @@ def build_system_status(
         'calendar': {
             'coverage_end': cal_coverage,
             'alerts': cal_alerts,
+            'details': cal_details,
+            'upstream_conflicts': cal_conflicts,
         },
         'fx': fx_info,
         'mappings': {
@@ -263,4 +282,5 @@ def build_system_status(
         },
         'backup': _read_latest_backup_summary(),
         'audit': audit_rows,
+        'v3_parity_monitor': get_parity_monitor_status(eff_owner),
     }

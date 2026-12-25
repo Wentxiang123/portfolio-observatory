@@ -331,25 +331,29 @@ def test_p3e_validate_calendar_supplements_rules():
 
 
 def test_p3e_alert_tiers_exact_spec():
-    # XSHG xcals coverage ends 2026-12-31
-    assert ms.get_calendar_coverage_alerts(date(2026, 9, 15)) == []  # >90d hidden
+    # XSHG xcals coverage ends 2026-12-31 (test unsupplemented tier boundaries explicitly)
+    ms.set_calendar_supplements_override({})
+    try:
+        assert ms.get_calendar_coverage_alerts(date(2026, 9, 15)) == []  # >90d hidden
 
-    a_maint = ms.get_calendar_coverage_alerts(date(2026, 11, 15))  # 46d
-    assert a_maint[0]['tier'] == 'maintenance' and a_maint[0]['severity'] == 'info'
+        a_maint = ms.get_calendar_coverage_alerts(date(2026, 11, 15))  # 46d
+        assert a_maint[0]['tier'] == 'maintenance' and a_maint[0]['severity'] == 'info'
 
-    a_rem = ms.get_calendar_coverage_alerts(date(2026, 12, 20))  # 11d
-    assert a_rem[0]['tier'] == 'reminder' and a_rem[0]['severity'] == 'warning'
-    assert a_rem[0]['collapsible'] is True
-    assert '沪深交易日历即将到期' in a_rem[0]['title']
-    assert '现有行情及收益计算正常' in a_rem[0]['message']
+        a_rem = ms.get_calendar_coverage_alerts(date(2026, 12, 20))  # 11d
+        assert a_rem[0]['tier'] == 'reminder' and a_rem[0]['severity'] == 'warning'
+        assert a_rem[0]['collapsible'] is True
+        assert '沪深交易日历即将到期' in a_rem[0]['title']
+        assert '现有行情及收益计算正常' in a_rem[0]['message']
 
-    a_urg = ms.get_calendar_coverage_alerts(date(2026, 12, 27))  # 4d
-    assert a_urg[0]['tier'] == 'urgent' and a_urg[0]['severity'] == 'urgent'
+        a_urg = ms.get_calendar_coverage_alerts(date(2026, 12, 27))  # 4d
+        assert a_urg[0]['tier'] == 'urgent' and a_urg[0]['severity'] == 'urgent'
 
-    a_exp = ms.get_calendar_coverage_alerts(date(2027, 1, 2))  # -2d
-    assert a_exp[0]['tier'] == 'expired' and a_exp[0]['severity'] == 'critical'
-    assert a_exp[0]['degraded'] is True and a_exp[0]['settlement_allowed'] is False
-    assert '沪深交易日历暂未确认' in a_exp[0]['title']
+        a_exp = ms.get_calendar_coverage_alerts(date(2027, 1, 2))  # -2d
+        assert a_exp[0]['tier'] == 'expired' and a_exp[0]['severity'] == 'critical'
+        assert a_exp[0]['degraded'] is True and a_exp[0]['settlement_allowed'] is False
+        assert '沪深交易日历暂未确认' in a_exp[0]['title']
+    finally:
+        ms.set_calendar_supplements_override(None)
 
 
 def test_p3e_corrupt_supplement_falls_back_to_last_valid(tmp_path: Path, monkeypatch):
@@ -388,11 +392,22 @@ def test_p3e_corrupt_supplement_falls_back_to_last_valid(tmp_path: Path, monkeyp
         ms._clear_calendar_runtime_caches()
 
 
-def test_p3e_check_calendar_updates_official_pending():
-    res = ms.check_calendar_updates(as_of_date=date(2026, 12, 20), probe_official_urls=False)
-    assert res['status'] == 'official_pending'
-    assert res['coverage_after']['XSHG'] == '2026-12-31'
-    assert res['extended_calendars'] == []
+def test_p3e_check_calendar_updates_official_pending(tmp_path: Path, monkeypatch):
+    empty_supp = tmp_path / 'empty_supplements.json'
+    empty_supp.write_text(json.dumps({'_schema': {'description': 'pending'}}), encoding='utf-8')
+    monkeypatch.setenv('MARKET_CALENDAR_SUPPLEMENT_PATH', str(empty_supp))
+    ms.set_calendar_supplements_override(None)
+    ms._SUPPLEMENT_FILE_CACHE = None
+    ms._LAST_VALID_SUPPLEMENTS.clear()
+    try:
+        res = ms.check_calendar_updates(as_of_date=date(2026, 12, 20), probe_official_urls=False)
+        assert res['status'] == 'official_pending'
+        assert res['coverage_after']['XSHG'] == '2026-12-31'
+        assert res['extended_calendars'] == []
+    finally:
+        ms._SUPPLEMENT_FILE_CACHE = None
+        ms._LAST_VALID_SUPPLEMENTS.clear()
+        ms._clear_calendar_runtime_caches()
 
 
 def test_p3d_repair_api_and_p3a_stale_guard_integration(monkeypatch):
@@ -530,3 +545,106 @@ def test_p3d_repair_api_and_p3a_stale_guard_integration(monkeypatch):
     assert out['points'][-1]['ts'] == t1
     assert out['all_active_stale'] is True
     assert any('未生成虚假行情点' in w for w in out['stale_warnings'])
+
+
+def test_2027_production_xshg_supplement_dca_rollover_multimarket_and_upstream_crosscheck(monkeypatch):
+    """End-to-end verification of the shipped 2027 SSE XSHG supplement, DCA holiday rollover,
+    multi-market 2027-12-20 expiry monitoring, and upstream exchange_calendars cross-check.
+    """
+    from app import position_events as pe
+
+    monkeypatch.delenv('MARKET_CALENDAR_SUPPLEMENT_PATH', raising=False)
+    ms.set_calendar_supplements_override(None)
+    ms._SUPPLEMENT_FILE_CACHE = None
+    ms._LAST_VALID_SUPPLEMENTS.clear()
+
+    # 1. Production calendar_supplements.json extends XSHG to 2027-12-31 and clears 2026-12-25 alerts
+    cov = ms.get_calendar_coverage_info('XSHG')
+    assert cov['effective_end'] == date(2027, 12, 31)
+    assert cov['supplement'] is not None
+    assert cov['supplement'].effective_start == date(2027, 1, 1)
+    assert len(cov['supplement'].holidays) == 18
+    assert ms.get_calendar_coverage_alerts(date(2026, 12, 25)) == []
+
+    # 2. All 18 weekday holidays & 5 weekend make-up workdays in 2027 are closed (not degraded!)
+    expected_holidays = [
+        date(2027, 1, 1),
+        date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9),
+        date(2027, 2, 10), date(2027, 2, 11), date(2027, 2, 12),
+        date(2027, 4, 5),
+        date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+        date(2027, 6, 9),
+        date(2027, 9, 15),
+        date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+        date(2027, 10, 6), date(2027, 10, 7),
+    ]
+    makeup_weekends = [
+        date(2027, 1, 31), date(2027, 2, 14), date(2027, 5, 8),
+        date(2027, 9, 26), date(2027, 10, 9),
+    ]
+    for hd in expected_holidays + makeup_weekends:
+        info_cn = ms.is_trading_day_detailed('CN_SH', hd)
+        assert info_cn['is_trading_day'] is False, f'{hd} must be closed'
+        assert info_cn['calendar_degraded'] is False
+        assert info_cn['settlement_allowed'] is True
+        assert ms.get_session_bounds_utc('CN_SH', hd) is None
+
+    # 3. 2027-01-04 (Mon) & 2027-02-15 (Mon) open normally with official settlement allowed
+    for open_d in (date(2027, 1, 4), date(2027, 2, 15), date(2027, 10, 8), date(2027, 12, 31)):
+        info_open = ms.is_trading_day_detailed('CN_SZ', open_d)
+        assert info_open['is_trading_day'] is True
+        assert info_open['calendar_degraded'] is False
+        assert info_open['settlement_allowed'] is True
+        assert info_open['source'] == 'official_supplement'
+        bounds = ms.get_session_bounds_utc('CN_SZ', open_d)
+        assert bounds is not None and bounds.settlement_allowed is True and bounds.calendar_degraded is False
+
+    # Total A-share trading days in 2027 == 243 (261 weekdays - 18 weekday holidays)
+    trading_days_2027 = sum(
+        1 for ord_d in range(date(2027, 1, 1).toordinal(), date(2027, 12, 31).toordinal() + 1)
+        if ms.is_trading_day('CN_SH', date.fromordinal(ord_d))
+    )
+    assert trading_days_2027 == 243
+
+    # 4. DCA schedule & FUND_CN NAV rollover across 2027 holidays
+    assert pe.next_trading_day('CN_SH', date(2027, 1, 1)) == date(2027, 1, 4)
+    assert pe.next_trading_day('FUND_CN', date(2027, 2, 5)) == date(2027, 2, 15)
+    assert pe.compute_fund_cn_nav_date(datetime(2027, 1, 1, 10, 0, tzinfo=BJ_TZ)) == date(2027, 1, 4)
+    plan = {
+        'frequency': 'monthly',
+        'monthday': 1,
+        'start_date': '2027-01-01',
+        'market': 'CN_SH',
+        'enabled': True,
+    }
+    sched = dict(pe.generate_plan_schedule(plan, date(2027, 10, 15)))
+    assert sched[date(2027, 1, 1)] == date(2027, 1, 4)   # New Year Friday -> Monday Jan 4
+    assert sched[date(2027, 5, 1)] == date(2027, 5, 6)   # Labor Day -> Thursday May 6
+    assert sched[date(2027, 10, 1)] == date(2027, 10, 8) # National Day -> Friday Oct 8
+
+    # 5. Multi-market expiry monitoring catches HK/US/JP/GB/MY approaching 2027-12-20
+    dec_2027_alerts = {a['calendar']: a for a in ms.get_calendar_coverage_alerts(date(2027, 12, 1))}
+    for cal_code in ('XSHG', 'XHKG', 'XNYS', 'XTKS', 'XLON', 'XKLS'):
+        assert cal_code in dec_2027_alerts
+    assert '港股' in dec_2027_alerts['XHKG']['title']
+    assert '美股' in dec_2027_alerts['XNYS']['title']
+
+    # 6. Upstream cross-check detects overlapping conflict & official_supplement wins inside covered window
+    ms.set_calendar_supplements_override({
+        'XSHG': {
+            'source': '官方临时休市核验测试',
+            'official_url': 'https://www.sse.com.cn/disclosure/dealinstruc/closed/',
+            'coverage_start': '2026-12-18',
+            'coverage_end': '2026-12-31',
+            'holidays': ['2026-12-18'],
+            'extra_sessions': [],
+            'half_days': {},
+        }
+    })
+    try:
+        conflicts = ms.cross_check_supplement_against_xcals('XSHG')
+        assert len(conflicts) == 1 and conflicts[0]['date'] == '2026-12-18'
+        assert ms.is_trading_day('CN_SH', date(2026, 12, 18)) is False
+    finally:
+        ms.set_calendar_supplements_override(None)
+
