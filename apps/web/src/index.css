@@ -1,73 +1,76 @@
 :root {
-  /* Core Institutional Palette */
-  --nav-bg: #0b1628;
-  --nav-bg-deep: #07101f;
-  --nav-surface: rgba(255, 255, 255, 0.045);
-  --nav-hover: rgba(148, 163, 184, 0.12);
-  --nav-active-bg: rgba(14, 165, 233, 0.16);
-  --nav-border: rgba(148, 163, 184, 0.14);
-  --nav-ink: #cbd5e1;
-  --nav-ink-muted: #7b90ab;
-  --nav-ink-active: #ffffff;
-  --nav-accent: #38bdf8;
+  /* ===== Warm Daylight Studio Palette (Fresh · Calm · Zero Corporate Slop) ===== */
+  --nav-bg: #fcfbf8;
+  --nav-bg-deep: #f6f4ee;
+  --nav-surface: #f2efe7;
+  --nav-hover: #efeae0;
+  --nav-active-bg: #e6f6f0;
+  --nav-border: #e7e3d9;
+  --nav-ink: #4a4840;
+  --nav-ink-muted: #8a8679;
+  --nav-ink-active: #0c5f53;
+  --nav-accent: #10b981;
 
-  /* Analytical Light Canvas */
-  --canvas-bg: #f1f5f9;
+  /* Warm Alabaster Canvas & Tactile Surfaces */
+  --canvas-bg: #f6f5f0;
   --surface: #ffffff;
-  --surface-subtle: #f8fafc;
-  --surface-muted: #eef3f8;
-  --surface-tint: #f0f7ff;
-  --border: #dce4ee;
-  --border-subtle: #e8eef5;
-  --border-strong: #c5d2e1;
+  --surface-subtle: #faf9f5;
+  --surface-muted: #f0eee7;
+  --surface-tint: #eef9f4;
+  --border: #e6e3da;
+  --border-subtle: #eeeae0;
+  --border-strong: #d5d0c3;
 
-  /* Typography Ink */
-  --ink: #0f172a;
-  --ink-secondary: #334155;
-  --ink-muted: #5c6d82;
-  --ink-subtle: #7c8da3;
+  /* Warm Editorial Ink */
+  --ink: #18181b;
+  --ink-secondary: #3f3f46;
+  --ink-muted: #6c695f;
+  --ink-subtle: #8e8a7e;
 
-  /* Brand & Interactive Accents (Navy / Sapphire / Cyan) */
-  --brand: #0f4c81;
-  --brand-hover: #0a3a66;
-  --brand-deep: #0b1e39;
-  --accent-cyan: #0284c7;
-  --accent-cyan-bright: #0ea5e9;
-  --accent-cyan-soft: #e0f2fe;
-  --accent-cyan-border: #bae6fd;
+  /* Botanical Emerald Brand & Fresh Interactive Accents */
+  --brand: #0f766e;
+  --brand-hover: #0d625b;
+  --brand-deep: #134e4a;
+  --accent-cyan: #0d9488;
+  --accent-cyan-bright: #10b981;
+  --accent-cyan-soft: #e6f7f1;
+  --accent-cyan-border: #b7e6d6;
 
-  /* Financial Semantic Colors */
+  /* Financial Semantic Colors (Vivid yet Comfortable) */
   --pnl-pos: #047857;
   --pnl-pos-bright: #10b981;
   --pnl-pos-bg: #ecfdf5;
   --pnl-pos-border: #a7f3d0;
 
-  --pnl-neg: #be123c;
-  --pnl-neg-bright: #e11d48;
-  --pnl-neg-bg: #fff1f2;
+  --pnl-neg: #d92d4f;
+  --pnl-neg-bright: #f43f5e;
+  --pnl-neg-bg: #fff1f3;
   --pnl-neg-border: #fecdd3;
 
-  --warn: #b45309;
-  --warn-ink: #92400e;
-  --warn-bg: #fffbeb;
-  --warn-border: #fde68a;
+  --warn: #c2610c;
+  --warn-ink: #9a3412;
+  --warn-bg: #fff7ed;
+  --warn-border: #fed7aa;
 
-  --danger: #dc2626;
-  --danger-hover: #b91c1c;
-  --danger-bg: #fef2f2;
-  --danger-border: #fecaca;
+  --danger: #d92d4f;
+  --danger-hover: #be123c;
+  --danger-bg: #fff1f3;
+  --danger-border: #fecdd3;
 
-  /* Typography Stacks (Local-Only, Zero Remote Dependencies) */
-  --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  --font-num: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", "Consolas", "Liberation Mono", "Segoe UI", monospace;
+  /* Harmonious Local-Only Typography (Zero Remote Dependencies · No Coding Mono Abuse) */
+  --font-sans: "Segoe UI Variable Text", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  /* Proportional lining tabular figures: vertically aligned columns without clunky Consolas coding slashes */
+  --font-num: "Segoe UI Variable Display", "Segoe UI Variable Text", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 
-  /* Shadows & Radii */
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 14px -4px rgba(15, 23, 42, 0.05);
-  --shadow-card-hover: 0 4px 16px -2px rgba(15, 76, 129, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
-  --shadow-modal: 0 24px 64px -12px rgba(7, 16, 31, 0.42), 0 8px 24px -6px rgba(7, 16, 31, 0.2);
-  --radius-sm: 6px;
-  --radius-md: 9px;
-  --radius-lg: 12px;
+  /* Soft Warm Elevation & Tactile Radii */
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.03), 0 6px 20px -10px rgba(24, 24, 27, 0.07);
+  --shadow-card-hover: 0 10px 28px -10px rgba(15, 118, 110, 0.14), 0 2px 8px rgba(24, 24, 27, 0.05);
+  --shadow-modal: 0 24px 64px -16px rgba(24, 24, 27, 0.28), 0 8px 24px -8px rgba(24, 24, 27, 0.12);
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 16px;
 
   font-family: var(--font-sans);
   color: var(--ink);
@@ -78,7 +81,79 @@
   -moz-osx-font-smoothing: grayscale;
   font-weight: 400;
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
+}
+
+/* ---------- Living Micro-Interaction Keyframes ---------- */
+@keyframes pageFadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cardReveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes livePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.48);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes ambientDrift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-14px, 10px, 0) scale(1.06);
+  }
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 * {
@@ -122,26 +197,30 @@ summary:focus-visible {
 }
 
 input,
-select {
+select,
+textarea {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  padding: 8px 11px;
+  padding: 8px 12px;
   color: var(--ink);
   background: var(--surface);
   max-width: 100%;
   font-size: 13px;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 
 input:hover:not(:disabled),
-select:hover:not(:disabled) {
-  border-color: #94a3b8;
+select:hover:not(:disabled),
+textarea:hover:not(:disabled) {
+  border-color: #a8a296;
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: var(--accent-cyan);
-  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+  outline: none;
 }
 
 input:disabled,
@@ -177,16 +256,18 @@ p {
 }
 
 h2 {
-  font-size: 16px;
+  font-family: var(--font-display);
+  font-size: 16.5px;
   font-weight: 650;
-  line-height: 1.4;
-  letter-spacing: -0.01em;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
   color: var(--ink);
 }
 
 h3 {
-  font-size: 14px;
-  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 620;
   color: var(--ink);
 }
 
@@ -199,11 +280,11 @@ small {
 }
 
 ::selection {
-  background: #bae6fd;
-  color: var(--brand-deep);
+  background: #ccf0e3;
+  color: #0f4e45;
 }
 
-/* Institutional Compact Financial Tables */
+/* Crisp Breathable Financial Tables */
 table {
   width: 100%;
   border-collapse: separate;
@@ -213,11 +294,11 @@ table {
 }
 
 th {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.01em;
   color: var(--ink-muted);
-  padding: 9px 12px;
+  padding: 10px 12px;
   background: var(--surface-subtle);
   border-top: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border);
@@ -225,17 +306,17 @@ th {
 }
 
 td {
-  padding: 11px 12px;
+  padding: 12px 12px;
   border-bottom: 1px solid var(--border-subtle);
   font-variant-numeric: tabular-nums lining-nums;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--ink);
   vertical-align: top;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.14s ease;
 }
 
 tbody tr:hover td {
-  background: #f8fbff;
+  background: #f5fbf8;
 }
 
 td small {
@@ -254,7 +335,7 @@ tr:last-child td {
 }
 
 details {
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--ink-muted);
   margin-top: 14px;
   border-top: 1px solid var(--border-subtle);
@@ -266,10 +347,11 @@ summary {
   line-height: 1.6;
   font-weight: 500;
   color: var(--ink-secondary);
+  transition: color 0.14s ease;
 }
 
 summary:hover {
-  color: var(--accent-cyan);
+  color: var(--brand);
 }
 
 details p {
@@ -290,10 +372,10 @@ input {
   width: 100%;
 }
 
-/* Subtle Custom Scrollbars */
+/* Warm Subtle Custom Scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -301,10 +383,10 @@ input {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #d9d4c8;
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #bdb7a8;
 }

@@ -469,21 +469,21 @@ export function LiveMarketDrawer({
       layout: {
         attributionLogo: false,
         background: { type: ColorType.Solid, color: '#ffffff' },
-        textColor: '#334155',
-        fontFamily: 'Consolas, ui-monospace, monospace',
+        textColor: '#3f3f46',
+        fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif',
       },
       grid: {
-        vertLines: { color: '#f1f5f9' },
-        horzLines: { color: '#e2e8f0' },
+        vertLines: { color: '#f2efe9' },
+        horzLines: { color: '#e9e5dc' },
       },
       crosshair: { mode: CrosshairMode.Normal },
-      rightPriceScale: { borderColor: '#cbd5e1' },
+      rightPriceScale: { borderColor: '#d5d0c3' },
       localization: {
         timeFormatter: (time: number | string) =>
           typeof time === 'string' ? time : `${formatBarTimeInTz(time, 'Asia/Shanghai', rangeKey !== '1d')} 北京`,
       },
       timeScale: {
-        borderColor: '#cbd5e1',
+        borderColor: '#d5d0c3',
         timeVisible: rangeKey === '1d' || rangeKey === '5d',
         secondsVisible: false,
         tickMarkFormatter: (time: number | string) =>
@@ -534,7 +534,7 @@ export function LiveMarketDrawer({
     if (Number.isFinite(avgCostNum) && avgCostNum > 0) {
       mainSeries.createPriceLine({
         price: avgCostNum,
-        color: '#0f4c81',
+        color: '#0f766e',
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,

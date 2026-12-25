@@ -512,10 +512,10 @@ export function PnlCalendar({
       grid: { left: 64, right: 24, top: 20, bottom: 32 },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#0b1628',
-        borderColor: '#1e3a5f',
+        backgroundColor: '#18181b',
+        borderColor: '#27272a',
         borderWidth: 1,
-        textStyle: { color: '#f8fafc', fontSize: 12 },
+        textStyle: { color: '#fafaf9', fontSize: 12, fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif' },
         formatter: (params: Array<{ data?: ChartPoint }>) => {
           const datum = params?.[0]?.data
           if (!datum || datum.value[1] == null) return ''
@@ -531,10 +531,10 @@ export function PnlCalendar({
       },
       xAxis: {
         type: 'time',
-        axisLine: { lineStyle: { color: '#cbd5e1' } },
+        axisLine: { lineStyle: { color: '#d5d0c3' } },
         axisLabel: {
-          color: '#475569',
-          fontFamily: 'Consolas, monospace',
+          color: '#6c695f',
+          fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", sans-serif',
           fontSize: 11,
           formatter: (val: number) => formatUtcClock(val),
         },
@@ -543,12 +543,12 @@ export function PnlCalendar({
         type: 'value',
         scale: true,
         axisLabel: {
-          color: '#64748b',
-          fontFamily: 'Consolas, monospace',
+          color: '#6c695f',
+          fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", sans-serif',
           fontSize: 11,
           formatter: (v: number) => signedMoney(String(v), 2),
         },
-        splitLine: { lineStyle: { color: '#e2e8f0', type: 'dashed' } },
+        splitLine: { lineStyle: { color: '#e6e3da', type: 'dashed' } },
       },
       series: [
         {

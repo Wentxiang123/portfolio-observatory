@@ -130,7 +130,7 @@ export function TotalAssetsCard({
     <section className="card total-assets-hero" aria-label="总资产汇总">
       <div className="total-assets-top">
         <div>
-          <span className="eyebrow">TOTAL PORTFOLIO ASSETS</span>
+          <span className="eyebrow">个人资产 · 实时折算</span>
           <h2>
             总资产汇总
             {!summary.allValuationComplete && <span className="total-sub-badge">部分估值</span>}
@@ -164,6 +164,21 @@ export function TotalAssetsCard({
             onClick={() => void onRefreshFx()}
             title="立即拉取最新参考汇率"
           >
+            <svg
+              className={refreshingFx ? 'is-spinning' : ''}
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
             {refreshingFx ? '刷新中…' : '刷新汇率'}
           </button>
         </div>
@@ -243,7 +258,7 @@ export function TotalAssetsCard({
         {fxRates?.error && fxRates?.source && <span className="fx-foot-warn">{fxRates.error}</span>}
       </div>
 
-      <div className="decorative-rings" aria-hidden="true" />
+      <div className="hero-glow-orb" aria-hidden="true" />
     </section>
   )
 }
