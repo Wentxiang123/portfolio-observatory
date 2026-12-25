@@ -1396,6 +1396,74 @@
         }
       }
     },
+    "/api/system/b3-shadow-status": {
+      "get": {
+        "summary": "Api System B3 Shadow Status",
+        "operationId": "api_system_b3_shadow_status_api_system_b3_shadow_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/b3-shadow-check": {
+      "post": {
+        "summary": "Api System B3 Shadow Check",
+        "operationId": "api_system_b3_shadow_check_api_system_b3_shadow_check_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/b3-read-switch": {
+      "put": {
+        "summary": "Api System B3 Read Switch",
+        "operationId": "api_system_b3_read_switch_api_system_b3_read_switch_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/B3ReadSwitchReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/system/backup": {
       "post": {
         "summary": "Api System Backup",
@@ -4320,6 +4388,24 @@
   },
   "components": {
     "schemas": {
+      "B3ReadSwitchReq": {
+        "properties": {
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode"
+          }
+        },
+        "type": "object",
+        "required": [
+          "domain",
+          "mode"
+        ],
+        "title": "B3ReadSwitchReq"
+      },
       "Body_api_ingestion_create_source_api_ingestion_sources_post": {
         "properties": {
           "file": {

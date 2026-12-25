@@ -104,6 +104,17 @@ def health():
         'authentication':'none',
         'owner_fingerprint': owner_fingerprint(oid),
     }
+def get_ledger_version_readonly(s) -> int | None:
+    """Pure read-only ledger version lookup — NEVER executes INSERT/UPDATE."""
+    row = s.scalar(select(Setting).where(Setting.key == ledger_key()))
+    if row is None or not isinstance(row.value, dict) or 'n' not in row.value:
+        return None
+    try:
+        return int(row.value['n'])
+    except (TypeError, ValueError):
+        return None
+
+
 def ledger(s,lock=False):
     key=ledger_key()
     s.execute(insert(Setting).values(key=key,value={'n':0}).on_conflict_do_nothing(index_elements=['key']))
@@ -135,7 +146,8 @@ def snapshot(s,aid):
         quotes[q.symbol]={'price':str(q.price),'as_of':q.as_of.isoformat(),'source':q.source,'id':q.id,**q.extra,
                           **(quote_status(instrument,q) if instrument else {'delay_label':'已存参考价格','stale':True})}
     result=compute(rows,quotes,a.currency)
-    result['ledger_version']=ledger(s).value['n']
+    lv=get_ledger_version_readonly(s)
+    result['ledger_version']=lv if lv is not None else 0
     result['account']={'id':a.id,'name':a.name,'platform':a.platform,'currency':a.currency,'confirmed_at':a.confirmed_at}
     result['events']=sorted(rows,key=lambda r:r['occurred_at'],reverse=True)
     result['warnings']+=['统计范围为当前子账户；账户间划转不代表全平台新增投入。','尚无完整净值序列：TWR、最大回撤、夏普、年化波动率暂不计算。']
@@ -202,8 +214,9 @@ def portfolio_snapshot(s):
               'attribution':{'market_appreciation':None,'trade_fee_drag':None,'change_24h':None,'opening_pnl':None,'notes':['多币种按计价币分别归因，不将 USD、USDT、CNY 相加。']},'scenarios':[],
               'warnings':list(dict.fromkeys(n for g in groups for n in g['warnings']))}
         result['events'].sort(key=lambda r:r['occurred_at'],reverse=True)
+        lv_all=get_ledger_version_readonly(s)
         result.update(account={'id':'all','name':'我的投资账户','platform':'ALL','currency':result['currency'],'confirmed_at':None},
-          ledger_version=ledger(s).value['n'],groups=groups,sources=sources,multi_currency=len(groups)>1)
+          ledger_version=lv_all if lv_all is not None else 0,groups=groups,sources=sources,multi_currency=len(groups)>1)
         result['warnings']+=['所有平台属于同一个投资账户；保留来源用于凭证、费用与余额核对。','不同币种分栏展示；暂未折算全账户总资产或集中度。平台之间转账不能视为新增投入。']
         for d in active:
             if d['concentration'] is not None and D(d['concentration'])>D('.5'):
@@ -1310,12 +1323,12 @@ def api_unified_trades(
     page: int = 1,
     page_size: int = 50,
 ):
-    from .trades_unified import collect_unified_trades, filter_and_summarize_unified_trades
+    from .v3_read_shadow import query_unified_trades_with_switch, record_shadow_observation
     owner = require_active_owner()
     with Session() as s:
-        all_rows = collect_unified_trades(s, owner)
-        return filter_and_summarize_unified_trades(
-            all_rows,
+        resp, shadow = query_unified_trades_with_switch(
+            s,
+            owner,
             q=q,
             source_kind=source_kind,
             currency=currency,
@@ -1327,6 +1340,22 @@ def api_unified_trades(
             page=page,
             page_size=page_size,
         )
+    if shadow is not None:
+        try:
+            with Session.begin() as ws:
+                record_shadow_observation(
+                    ws,
+                    owner,
+                    'trades',
+                    ok=bool(shadow['ok']),
+                    diff_count=int(shadow['diff_count']),
+                    diffs=shadow['diffs'],
+                    legacy_ms=float(shadow['legacy_ms']),
+                    v3_ms=float(shadow['v3_ms']),
+                )
+        except Exception:
+            pass
+    return resp
 
 
 @workspace_router.get('/api/trades/unified/export.csv')
@@ -1340,12 +1369,13 @@ def api_unified_trades_csv(
     date_from: str = '',
     date_to: str = '',
 ):
-    from .trades_unified import collect_unified_trades, filter_and_summarize_unified_trades, render_unified_trades_csv
+    from .trades_unified import render_unified_trades_csv
+    from .v3_read_shadow import query_unified_trades_with_switch
     owner = require_active_owner()
     with Session() as s:
-        all_rows = collect_unified_trades(s, owner)
-        filtered = filter_and_summarize_unified_trades(
-            all_rows,
+        filtered, _shadow = query_unified_trades_with_switch(
+            s,
+            owner,
             q=q,
             source_kind=source_kind,
             currency=currency,
@@ -1441,6 +1471,56 @@ def api_system_v3_sync():
         s.add(Audit(action='v3_sync', target=owner, details={'ok': parity.get('ok'), 'status': parity.get('status'), 'diffs': parity.get('total_diff_count', len(parity.get('diffs') or []))}))
     record_parity_result(owner, parity)
     return {'ok': bool(parity.get('ok')), 'synced': synced, 'parity': {**parity, 'monitor': get_parity_monitor_status(owner)}}
+
+
+class B3ReadSwitchReq(BaseModel):
+    domain: str
+    mode: str
+
+
+@workspace_router.get('/api/system/b3-shadow-status')
+def api_system_b3_shadow_status():
+    from .v3_read_shadow import get_b3_shadow_status
+    owner = require_active_owner()
+    with Session() as s:
+        return get_b3_shadow_status(s, owner)
+
+
+@workspace_router.post('/api/system/b3-shadow-check')
+def api_system_b3_shadow_check():
+    from .db import engine as db_engine
+    from .v3_read_shadow import get_b3_shadow_status, record_shadow_observation, run_readonly_trades_shadow_check
+    owner = require_active_owner()
+    bind_engine = Session.kw.get('bind') or db_engine
+    res = run_readonly_trades_shadow_check(bind_engine, owner)
+    with Session.begin() as s:
+        record_shadow_observation(
+            s,
+            owner,
+            'trades',
+            ok=bool(res['ok']),
+            diff_count=int(res['diff_count']),
+            diffs=res['diffs'],
+            legacy_ms=float(res['legacy_ms']),
+            v3_ms=float(res['v3_ms']),
+        )
+        status = get_b3_shadow_status(s, owner)
+    return {**res, 'shadow_status': status}
+
+
+@workspace_router.put('/api/system/b3-read-switch')
+def api_system_b3_read_switch(body: B3ReadSwitchReq):
+    from .v3_read_shadow import get_b3_shadow_status, set_b3_read_switch
+    owner = require_active_owner()
+    with Session.begin() as s:
+        switches = set_b3_read_switch(s, owner, body.domain, body.mode)
+        s.add(Audit(
+            action='b3_read_switch',
+            target=body.domain,
+            details={'domain': body.domain, 'mode': body.mode, 'switches': switches},
+        ))
+        status = get_b3_shadow_status(s, owner)
+    return {'ok': True, 'switches': switches, 'shadow_status': status}
 
 
 import threading as _threading  # noqa: E402

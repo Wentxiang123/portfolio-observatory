@@ -41,6 +41,7 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     'position_action': '持仓交易操作',
     'fund_proxy': '联接基金代理设置',
     'calendar_supplement': '更新官方补充日历',
+    'b3_read_switch': '切换 v3 读源开关',
 }
 
 

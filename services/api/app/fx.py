@@ -363,8 +363,12 @@ def _format_response(snapshot: dict) -> dict:
     }
 
 
-def get_fx_rates(session=None, *, force_refresh: bool = False) -> dict:
-    """Return cached FX rates or refresh when missing/expired/forced."""
+def get_fx_rates(session=None, *, force_refresh: bool = False, allow_network: bool = True) -> dict:
+    """Return cached FX rates or refresh when missing/expired/forced.
+
+    When `allow_network=False`, strictly reads local DB cache without opening new sessions,
+    calling upstream APIs, or writing cache rows (safe inside `READ ONLY` transactions).
+    """
     stamp = now()
     cached: dict | None = None
     if session is not None:
@@ -375,6 +379,27 @@ def get_fx_rates(session=None, *, force_refresh: bool = False) -> dict:
 
     if not force_refresh and cached and _is_cache_fresh(cached, stamp):
         return _format_response({**cached, 'stale': False})
+
+    if not allow_network:
+        if cached and cached.get('rates'):
+            out = _format_response({
+                **cached,
+                'stale': not _is_cache_fresh(cached, stamp),
+            })
+            out['read_only'] = True
+            return out
+        out = _format_response({
+            'base': 'USD',
+            'rates': {},
+            'source': None,
+            'as_of': None,
+            'fetched_at': None,
+            'stale': True,
+            'error': '本地暂无缓存汇率（只读模式未触发联网）。',
+        })
+        out['read_only'] = True
+        out['missing'] = True
+        return out
 
     with _fetch_lock:
         # Re-check DB cache inside lock in case another request just refreshed it
@@ -403,6 +428,11 @@ def get_fx_rates(session=None, *, force_refresh: bool = False) -> dict:
                 'stale': True,
                 'error': '暂无法获取汇率数据，请检查网络后点击刷新汇率。',
             })
+
+
+def get_fx_rates_readonly(session) -> dict:
+    """Pure read-only FX snapshot lookup (zero network, zero DB writes)."""
+    return get_fx_rates(session, force_refresh=False, allow_network=False)
 
 
 def convert_amount(amount: Decimal, from_cur: str, to_cur: str, rates: dict[str, str]) -> Decimal | None:
