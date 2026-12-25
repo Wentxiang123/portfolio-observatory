@@ -375,37 +375,53 @@ def _run_v3_guard(session, fn) -> bool:
         raise
 
 
+def ledger_event_idem_key(account_id: str, source_id: str) -> str:
+    """Deterministic `idempotency_key` for ledger events (preserves short keys, hashes >160-char keys)."""
+    raw = f'ev:{account_id}:{source_id}'
+    if len(raw) <= 160:
+        return raw
+    digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+    return f'ev:{account_id[:36]}:{digest}:{source_id[-40:]}'[:160]
+
+
 def sync_ledger_event_v3(session, ev: Event) -> bool:
-    """Dual-write a single ledger `Event` (insert or retract) into `transactions` + `transaction_legs`."""
+    """Dual-write a single ledger `Event` (insert, retract, or archive-ref) into `transactions` + `transaction_legs`."""
     def _do() -> None:
-        idem_key = f'ev:{ev.account_id}:{ev.source_id}'
+        idem_key = ledger_event_idem_key(ev.account_id, ev.source_id)
         tx_id = _det_id('tx_ev', f'{ev.owner_id}:{ev.id}')
         tx_status = 'active' if ev.active else 'reverted'
         ev_payload = ev.evidence if isinstance(ev.evidence, dict) else {}
-        session.execute(
-            pg_insert(TransactionRow)
-            .values(
-                id=tx_id,
-                owner_id=ev.owner_id,
-                account_id=ev.account_id,
-                transaction_type=str(ev.kind or '').lower()[:32],
-                occurred_at=ev.occurred_at,
-                effective_at=ev.occurred_at,
-                settled_at=ev.occurred_at,
-                status=tx_status,
-                source_type='ledger',
-                source_batch_id=ev.batch_id,
-                external_ref=ev.source_id,
-                idempotency_key=idem_key[:160],
-                record_only=False,
-                payload=ev_payload,
-                created_at=now(),
+        existing_tx = session.get(TransactionRow, tx_id)
+        if existing_tx is not None:
+            existing_tx.status = tx_status
+            existing_tx.external_ref = ev.source_id
+            existing_tx.idempotency_key = idem_key
+            existing_tx.payload = ev_payload
+        else:
+            session.execute(
+                pg_insert(TransactionRow)
+                .values(
+                    id=tx_id,
+                    owner_id=ev.owner_id,
+                    account_id=ev.account_id,
+                    transaction_type=str(ev.kind or '').lower()[:32],
+                    occurred_at=ev.occurred_at,
+                    effective_at=ev.occurred_at,
+                    settled_at=ev.occurred_at,
+                    status=tx_status,
+                    source_type='ledger',
+                    source_batch_id=ev.batch_id,
+                    external_ref=ev.source_id,
+                    idempotency_key=idem_key,
+                    record_only=False,
+                    payload=ev_payload,
+                    created_at=now(),
+                )
+                .on_conflict_do_update(
+                    index_elements=[TransactionRow.owner_id, TransactionRow.idempotency_key],
+                    set_={'status': tx_status, 'payload': ev_payload},
+                )
             )
-            .on_conflict_do_update(
-                index_elements=[TransactionRow.owner_id, TransactionRow.idempotency_key],
-                set_={'status': tx_status, 'payload': ev_payload},
-            )
-        )
         qty = vc.to_decimal(ev.quantity) or Decimal(0)
         px = vc.to_decimal(ev.price) or Decimal(0)
         fee = vc.to_decimal(ev.fee) or Decimal(0)
@@ -960,7 +976,7 @@ def backfill_all_v3_tables(
     if owner_filter:
         ev_stmt = ev_stmt.where(Event.owner_id == owner_filter)
     for ev in session.scalars(ev_stmt):
-        idem_key = f'ev:{ev.account_id}:{ev.source_id}'
+        idem_key = ledger_event_idem_key(ev.account_id, ev.source_id)
         tx_id = _det_id('tx_ev', f'{ev.owner_id}:{ev.id}')
         tx_status = 'active' if ev.active else 'reverted'
         ev_payload = ev.evidence if isinstance(ev.evidence, dict) else {}
@@ -978,7 +994,7 @@ def backfill_all_v3_tables(
                 source_type='ledger',
                 source_batch_id=ev.batch_id,
                 external_ref=ev.source_id,
-                idempotency_key=idem_key[:160],
+                idempotency_key=idem_key,
                 record_only=False,
                 payload=ev_payload,
                 created_at=now(),
@@ -1598,232 +1614,22 @@ def backfill_all_v3_tables(
     return counts
 
 
-def verify_v3_parity(session, *, owner_filter: str | None = None) -> dict[str, Any]:
-    """Strict count & numeric parity check across ALL A4.1-A4.6 batches."""
-    diffs: list[dict[str, Any]] = []
-
-    # 1. Ledger events vs transactions (count + qty + fee sum per currency!)
-    ev_stmt = select(Event)
-    if owner_filter:
-        ev_stmt = ev_stmt.where(Event.owner_id == owner_filter)
-    ev_rows = list(session.scalars(ev_stmt))
-    tx_ev_stmt = select(TransactionRow).where(TransactionRow.source_type == 'ledger')
-    if owner_filter:
-        tx_ev_stmt = tx_ev_stmt.where(TransactionRow.owner_id == owner_filter)
-    tx_ev_rows = list(session.scalars(tx_ev_stmt))
-    if len(ev_rows) != len(tx_ev_rows):
-        diffs.append({'check': 'events_vs_transactions_count', 'legacy': len(ev_rows), 'v3': len(tx_ev_rows)})
-
-    ev_active_qty: dict[str, Decimal] = {}
-    ev_active_fee: dict[str, Decimal] = {}
-    for ev in ev_rows:
-        if ev.active:
-            q = vc.to_decimal(ev.quantity) or Decimal(0)
-            s_q = -q if ev.kind == 'SELL' else q
-            ev_active_qty[ev.currency] = ev_active_qty.get(ev.currency, Decimal(0)) + s_q
-            fee = vc.to_decimal(ev.fee) or Decimal(0)
-            if fee != 0:
-                fcur = ev.fee_currency or ev.currency
-                ev_active_fee[fcur] = ev_active_fee.get(fcur, Decimal(0)) + fee
-    tx_ev_ids = {t.id for t in tx_ev_rows if t.status == 'active'}
-    v3_active_qty: dict[str, Decimal] = {}
-    v3_active_fee: dict[str, Decimal] = {}
-    if tx_ev_ids:
-        for leg in session.scalars(select(TransactionLegRow).where(TransactionLegRow.transaction_id.in_(tx_ev_ids), TransactionLegRow.leg_type == 'asset')):
-            v3_active_qty[leg.currency] = v3_active_qty.get(leg.currency, Decimal(0)) + (vc.to_decimal(leg.quantity) or Decimal(0))
-        for leg in session.scalars(select(TransactionLegRow).where(TransactionLegRow.transaction_id.in_(tx_ev_ids), TransactionLegRow.leg_type == 'fee')):
-            v3_active_fee[leg.currency] = v3_active_fee.get(leg.currency, Decimal(0)) + (vc.to_decimal(leg.amount) or Decimal(0))
-    if {k: _norm_dec(v) for k, v in ev_active_qty.items()} != {k: _norm_dec(v) for k, v in v3_active_qty.items()}:
-        diffs.append({
-            'check': 'events_active_qty_by_currency',
-            'legacy': {k: _fmt_dec(v) for k, v in sorted(ev_active_qty.items())},
-            'v3': {k: _fmt_dec(v) for k, v in sorted(v3_active_qty.items())},
-        })
-    if {k: _norm_dec(v) for k, v in ev_active_fee.items()} != {k: _norm_dec(v) for k, v in v3_active_fee.items()}:
-        diffs.append({
-            'check': 'events_active_fee_by_currency',
-            'legacy': {k: _fmt_dec(v) for k, v in sorted(ev_active_fee.items())},
-            'v3': {k: _fmt_dec(v) for k, v in sorted(v3_active_fee.items())},
-        })
-
-    # 2. Manual snapshots vs position_baselines (count + active value sum!)
-    ms_stmt = select(ManualSnapshot)
-    pb_stmt = select(PositionBaselineRow)
-    if owner_filter:
-        ms_stmt = ms_stmt.where(ManualSnapshot.owner_id == owner_filter)
-        pb_stmt = pb_stmt.where(PositionBaselineRow.owner_id == owner_filter)
-    ms_rows = list(session.scalars(ms_stmt))
-    pb_rows = list(session.scalars(pb_stmt))
-    if len(ms_rows) != len(pb_rows):
-        diffs.append({'check': 'manual_snapshots_vs_baselines_count', 'legacy': len(ms_rows), 'v3': len(pb_rows)})
-    ms_active_val = _norm_dec(sum((vc.to_decimal(r.value) or Decimal(0) for r in ms_rows if not r.archived), Decimal(0)))
-    pb_active_val = _norm_dec(sum((vc.to_decimal(r.value) or Decimal(0) for r in pb_rows if not r.archived), Decimal(0)))
-    if ms_active_val != pb_active_val:
-        diffs.append({'check': 'baselines_active_value_sum', 'legacy': _fmt_dec(ms_active_val), 'v3': _fmt_dec(pb_active_val)})
-    ms_active_cost = _norm_dec(sum((vc.to_decimal(r.cost) or Decimal(0) for r in ms_rows if not r.archived), Decimal(0)))
-    pb_active_cost = _norm_dec(sum((vc.to_decimal(r.cost) or Decimal(0) for r in pb_rows if not r.archived), Decimal(0)))
-    if ms_active_cost != pb_active_cost:
-        diffs.append({'check': 'baselines_active_cost_sum', 'legacy': _fmt_dec(ms_active_cost), 'v3': _fmt_dec(pb_active_cost)})
-
-    # 3. Cash balances exact match
-    all_settings = list(session.scalars(select(Setting)))
-    legacy_cash: dict[tuple[str, str], Decimal] = {}
-    legacy_pa_cnt = 0
-    legacy_dp_cnt = 0
-    legacy_de_cnt = 0
-    legacy_fp_cnt = 0
-    legacy_pl_days = 0
-    legacy_pl_pts = 0
-    legacy_la_pts_set: set[tuple[str, str, str, int]] = set()
-    legacy_cal_pnl_by_cur: dict[str, Decimal] = {}
-    legacy_cal_cnt = 0
-
-    for st in all_settings:
-        key = str(st.key)
-        val = st.value if isinstance(st.value, dict) else {}
-        if key.startswith('portfolio_cash:'):
-            owner = key[len('portfolio_cash:'):]
-            if owner_filter and owner != owner_filter:
-                continue
-            for c, v in val.items():
-                d = vc.to_decimal(v)
-                if d is not None:
-                    legacy_cash[(owner, str(c).upper())] = _norm_dec(d)
-        elif key.startswith('pos_actions:'):
-            owner = key[len('pos_actions:'):]
-            if owner_filter and owner != owner_filter:
-                continue
-            legacy_pa_cnt += sum(1 for x in (val.get('items') or []) if isinstance(x, dict))
-        elif key.startswith('dca_plans:'):
-            owner = key[len('dca_plans:'):]
-            if owner_filter and owner != owner_filter:
-                continue
-            legacy_dp_cnt += sum(1 for x in (val.get('items') or []) if isinstance(x, dict) and x.get('id'))
-        elif key.startswith('dca_execs:'):
-            owner = key[len('dca_execs:'):]
-            if owner_filter and owner != owner_filter:
-                continue
-            legacy_de_cnt += sum(1 for x in (val.get('items') or []) if isinstance(x, dict) and x.get('id'))
-        elif key.startswith('fund_proxy:'):
-            owner = key[len('fund_proxy:'):]
-            if owner_filter and owner != owner_filter:
-                continue
-            raw_items = val.get('items') if isinstance(val.get('items'), dict) else {}
-            legacy_fp_cnt += sum(1 for x in raw_items.values() if isinstance(x, dict))
-        elif key.startswith('portfolio_live:'):
-            parts = key.split(':')
-            if len(parts) < 3:
-                continue
-            owner = ':'.join(parts[1:-1])
-            if owner_filter and owner != owner_filter:
-                continue
-            legacy_pl_days += 1
-            seen_ts = {int(p['ts']) for p in (val.get('points') or []) if isinstance(p, dict) and p.get('ts') is not None}
-            legacy_pl_pts += len(seen_ts)
-        elif key.startswith('livepnl_assets:'):
-            parts = key.split(':')
-            if len(parts) < 3:
-                continue
-            day_str = parts[-1]
-            owner = ':'.join(parts[1:-1])
-            if owner_filter and owner != owner_filter:
-                continue
-            for akey, aobj in (val.get('assets') or {}).items():
-                if not isinstance(aobj, dict):
-                    continue
-                for pt in aobj.get('points') or []:
-                    if isinstance(pt, dict) and pt.get('ts') is not None:
-                        legacy_la_pts_set.add((owner, day_str, str(akey)[:160], int(pt['ts'])))
-        elif key.startswith('pnlcal:'):
-            parts = key.split(':')
-            if len(parts) < 4:
-                continue
-            cur = parts[-2].upper()
-            owner = ':'.join(parts[1:-2])
-            if owner_filter and owner != owner_filter:
-                continue
-            legacy_cal_cnt += 1
-            p_val = vc.to_decimal(val.get('net_pnl') if val.get('net_pnl') is not None else val.get('pnl'))
-            if p_val is not None:
-                legacy_cal_pnl_by_cur[cur] = legacy_cal_pnl_by_cur.get(cur, Decimal(0)) + p_val
-
-    v3_cash_q = select(CashBalanceRow)
-    if owner_filter:
-        v3_cash_q = v3_cash_q.where(CashBalanceRow.owner_id == owner_filter)
-    v3_cash = {(r.owner_id, r.currency): _norm_dec(vc.to_decimal(r.amount) or Decimal(0)) for r in session.scalars(v3_cash_q)}
-    if legacy_cash != v3_cash:
-        diffs.append({'check': 'cash_balances_parity', 'legacy': len(legacy_cash), 'v3': len(v3_cash)})
-
-    def _cnt(model, *, owner_col=None, extra=None) -> int:
-        q = select(func.count()).select_from(model)
-        if owner_filter and owner_col is not None:
-            q = q.where(owner_col == owner_filter)
-        if extra is not None:
-            q = q.where(extra)
-        return int(session.execute(q).scalar() or 0)
-
-    v3_pa_cnt = _cnt(TransactionRow, owner_col=TransactionRow.owner_id, extra=TransactionRow.source_type != 'ledger')
-    if legacy_pa_cnt != v3_pa_cnt:
-        diffs.append({'check': 'pos_actions_vs_transactions', 'legacy': legacy_pa_cnt, 'v3': v3_pa_cnt})
-    v3_dp_cnt = _cnt(DcaPlanRow, owner_col=DcaPlanRow.owner_id)
-    if legacy_dp_cnt != v3_dp_cnt:
-        diffs.append({'check': 'dca_plans_count', 'legacy': legacy_dp_cnt, 'v3': v3_dp_cnt})
-    v3_de_cnt = _cnt(DcaExecutionRow, owner_col=DcaExecutionRow.owner_id)
-    if legacy_de_cnt != v3_de_cnt:
-        diffs.append({'check': 'dca_executions_count', 'legacy': legacy_de_cnt, 'v3': v3_de_cnt})
-    v3_fp_cnt = _cnt(FundProxyMappingRow, owner_col=FundProxyMappingRow.owner_id)
-    if legacy_fp_cnt != v3_fp_cnt:
-        diffs.append({'check': 'fund_proxy_mappings_count', 'legacy': legacy_fp_cnt, 'v3': v3_fp_cnt})
-
-    # Curves
-    v3_cd_q = select(PortfolioCurveDayRow)
-    if owner_filter:
-        v3_cd_q = v3_cd_q.where(PortfolioCurveDayRow.owner_id == owner_filter)
-    v3_cd_ids = [r.id for r in session.scalars(v3_cd_q)]
-    v3_cp_cnt = int(session.execute(select(func.count()).select_from(PortfolioCurvePointRow).where(PortfolioCurvePointRow.curve_day_id.in_(v3_cd_ids))).scalar() or 0) if v3_cd_ids else 0
-    if legacy_pl_pts != v3_cp_cnt:
-        diffs.append({'check': 'portfolio_curve_points_count', 'legacy': legacy_pl_pts, 'v3': v3_cp_cnt})
-    v3_acp_cnt = int(session.execute(select(func.count()).select_from(AssetCurvePointRow).where(AssetCurvePointRow.curve_day_id.in_(v3_cd_ids))).scalar() or 0) if v3_cd_ids else 0
-    if len(legacy_la_pts_set) != v3_acp_cnt:
-        diffs.append({'check': 'asset_curve_points_count', 'legacy': len(legacy_la_pts_set), 'v3': v3_acp_cnt})
-
-    # Daily PnL count + sum per currency!
-    v3_dpnl_q = select(DailyPnlRow)
-    if owner_filter:
-        v3_dpnl_q = v3_dpnl_q.where(DailyPnlRow.owner_id == owner_filter)
-    v3_dpnl_rows = list(session.scalars(v3_dpnl_q))
-    if legacy_cal_cnt != len(v3_dpnl_rows):
-        diffs.append({'check': 'daily_pnl_count', 'legacy': legacy_cal_cnt, 'v3': len(v3_dpnl_rows)})
-    v3_cal_pnl_by_cur: dict[str, Decimal] = {}
-    for r in v3_dpnl_rows:
-        if r.net_pnl is not None:
-            v3_cal_pnl_by_cur[r.currency] = v3_cal_pnl_by_cur.get(r.currency, Decimal(0)) + (vc.to_decimal(r.net_pnl) or Decimal(0))
-    if {k: _norm_dec(v) for k, v in legacy_cal_pnl_by_cur.items()} != {k: _norm_dec(v) for k, v in v3_cal_pnl_by_cur.items()}:
-        diffs.append({'check': 'daily_pnl_sum_by_currency', 'legacy': {k: _fmt_dec(v) for k, v in sorted(legacy_cal_pnl_by_cur.items())}, 'v3': {k: _fmt_dec(v) for k, v in sorted(v3_cal_pnl_by_cur.items())}})
-
-    return {
-        'ok': len(diffs) == 0,
-        'diffs': diffs,
-        'counts': {
-            'events': len(ev_rows),
-            'transactions_ledger': len(tx_ev_rows),
-            'transactions_actions': v3_pa_cnt,
-            'position_baselines': len(pb_rows),
-            'cash_balances': len(v3_cash),
-            'dca_plans': v3_dp_cnt,
-            'dca_executions': v3_de_cnt,
-            'fund_proxy_mappings': v3_fp_cnt,
-            'fx_snapshots': _cnt(FxSnapshotRow),
-            'fx_rates': _cnt(FxRateRow),
-            'portfolio_curve_days': len(v3_cd_ids),
-            'portfolio_curve_points': v3_cp_cnt,
-            'asset_curve_points': v3_acp_cnt,
-            'daily_pnl': len(v3_dpnl_rows),
-            'daily_pnl_assets': _cnt(DailyPnlAssetRow, owner_col=DailyPnlAssetRow.owner_id),
-            'backup_records': _cnt(BackupRecordRow),
-            'job_runs': _cnt(JobRunRow),
-        },
-        'daily_pnl_sum_by_currency': {k: _fmt_dec(v) for k, v in sorted(v3_cal_pnl_by_cur.items())},
-        'active_events_qty_by_currency': {k: _fmt_dec(v) for k, v in sorted(v3_active_qty.items())},
-        'active_events_fee_by_currency': {k: _fmt_dec(v) for k, v in sorted(v3_active_fee.items())},
-    }
+def verify_v3_parity(
+    session,
+    *,
+    owner_filter: str | None = None,
+    target_dates: set[str] | list[str] | None = None,
+    scope: str = 'full',
+    backups_dir: Path | None = None,
+    read_only_verified: bool = False,
+) -> dict[str, Any]:
+    """Delegate to the B1 row-by-row content-level parity engine (read-only, zero writes)."""
+    from .v3_parity import verify_v3_parity as _verify_content_parity
+    return _verify_content_parity(
+        session,
+        owner_filter=owner_filter,
+        target_dates=target_dates,
+        scope=scope,
+        backups_dir=backups_dir,
+        read_only_verified=read_only_verified,
+    )

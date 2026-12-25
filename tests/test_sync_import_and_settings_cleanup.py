@@ -164,7 +164,11 @@ def test_sync_parse_and_auto_commit_csv_single_request(tmp_path: Path):
 
 
 def test_audit_profile_bind_label_and_v3_sync_endpoint(tmp_path: Path):
-    eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    schema = 'test_auditv3_' + uuid.uuid4().hex[:10]
+    with admin_eng.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     TestSession = sessionmaker(eng, expire_on_commit=False)
     app_db.Base.metadata.create_all(eng)
     try:
@@ -208,10 +212,17 @@ def test_audit_profile_bind_label_and_v3_sync_endpoint(tmp_path: Path):
             app_db.request_owner.reset(tok)
     finally:
         eng.dispose()
+        with admin_eng.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
+        admin_eng.dispose()
 
 
 def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
-    eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    schema = 'test_sync_mm_' + uuid.uuid4().hex[:10]
+    with admin_eng.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     TestSession = sessionmaker(eng, expire_on_commit=False)
     app_db.Base.metadata.create_all(eng)
     fake_moomoo_payload = {
@@ -236,6 +247,25 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
         'timezone_offset': '+08:00',
         'statement_summary': {'parser': 'moomoo_english_pdf', 'reconciled': True, 'trade_count': 1},
     }
+    def _minimal_pdf_bytes() -> bytes:
+        objs = [
+            b'1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n',
+            b'2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n',
+            b'3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n',
+        ]
+        buf = bytearray(b'%PDF-1.4\n')
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(buf))
+            buf.extend(obj)
+        xref_pos = len(buf)
+        buf.extend(f'xref\n0 {len(objs) + 1}\n0000000000 65535 f \n'.encode('ascii'))
+        for off in offsets[1:]:
+            buf.extend(f'{off:010d} 00000 n \n'.encode('ascii'))
+        buf.extend(f'trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode('ascii'))
+        return bytes(buf)
+
+    valid_pdf_bytes = _minimal_pdf_bytes()
     try:
         owner = 'owner_mm_sync'
         tok = app_db.request_owner.set(owner)
@@ -259,7 +289,7 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
                                 'auto_commit': 'true',
                                 'commit_mode': 'auto',
                             },
-                            files={'file': ('mm1.pdf', b'%PDF-1.4 fake1', 'application/pdf')},
+                            files={'file': ('mm1.pdf', valid_pdf_bytes, 'application/pdf')},
                         )
                         assert r1.status_code == 200, r1.text
                         b1 = r1.json()
@@ -280,7 +310,7 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
                                 'timezone_offset': '+08:00',
                                 'timezone_confirmed': 'true',
                             },
-                            files={'file': ('mm1.pdf', b'%PDF-1.4 fake1', 'application/pdf')},
+                            files={'file': ('mm1.pdf', valid_pdf_bytes, 'application/pdf')},
                         )
                         assert r2.status_code == 200, r2.text
                         b2 = r2.json()
@@ -295,3 +325,6 @@ def test_sync_parse_moomoo_auto_commit_and_tz_gate(tmp_path: Path):
             app_db.request_owner.reset(tok)
     finally:
         eng.dispose()
+        with admin_eng.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
+        admin_eng.dispose()

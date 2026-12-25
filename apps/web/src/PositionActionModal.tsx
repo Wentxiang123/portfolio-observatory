@@ -112,6 +112,14 @@ export function PositionActionModal({
     void loadInTransit()
   }, [loadInTransit])
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, onClose])
+
   const selectedMeta = useMemo(
     () => ACTION_OPTIONS.find((o) => o.value === actionType) ?? ACTION_OPTIONS[0],
     [actionType],

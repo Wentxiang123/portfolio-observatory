@@ -357,6 +357,7 @@ def filter_and_summarize_unified_trades(
     currency: str = 'all',
     action: str = 'all',
     status: str = 'all',
+    batch_id: str = '',
     date_from: str = '',
     date_to: str = '',
     page: int = 1,
@@ -368,6 +369,7 @@ def filter_and_summarize_unified_trades(
     cur_f = (currency or 'all').strip().upper()
     act_f = (action or 'all').strip().lower()
     st_f = (status or 'all').strip().lower()
+    bid_f = (batch_id or '').strip()
     d_from = _parse_filter_date(date_from)
     d_to = _parse_filter_date(date_to)
 
@@ -380,6 +382,8 @@ def filter_and_summarize_unified_trades(
         if act_f != 'all' and r['action'] != act_f:
             continue
         if st_f != 'all' and r['status'] != st_f:
+            continue
+        if bid_f and str(r.get('batch_id') or '').strip() != bid_f:
             continue
         if d_from or d_to:
             rd = _parse_filter_date(str(r.get('occurred_date_bj') or '')) or _to_bj_date(r.get('occurred_at'))

@@ -1,0 +1,822 @@
+"""M1a-R atomic commit coordinator & unified group retract.
+
+Invariants:
+- Draft cancellation creates ZERO financial `Account` / `Batch` / `Event` / `pos_actions`.
+- New financial `Account` is created ONLY inside the commit transaction when explicitly confirmed.
+- Commit NEVER overrides previewed `account_id`, `mode`, or `create_account` (HTTP 409).
+- `idempotency_key` is strictly bound to `(source_id, version_no, preview_digest, mode, account_id, create_account)`.
+- Inside the commit lock (`ledger_state` + `ImportSource` + target `Account`), live deduplication
+  re-runs by `(owner_id, account_id, external_ref, kind)` across sequential & concurrent drafts.
+- `position_action` reuses real `record_position_action` / `revert_position_action` (with dependency guard).
+- `record_only` never mutates holdings, snapshots, or cash.
+- Strict `ledger` requires verified opening + closing balance reconciliation (`balance_checks.reconciled == True`).
+- Retracting a strict `ledger` commit archives `Event.source_id` (preserving `evidence.original_source_id`),
+  so the same `external_ref` can be cleanly re-imported while retaining full audit history.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import re
+from contextlib import ExitStack
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from .. import v3_relational as _v3r
+from ..db import Account, Audit, Batch, Event, Setting, ledger_key, now, request_owner, uid
+from ..domain import compute
+from ..manual_holdings import latest_snapshots
+from ..position_events import (
+    PositionActionInput,
+    load_position_actions,
+    record_position_action,
+    revert_position_action,
+    save_position_actions,
+)
+from .dedup import check_cross_file_duplicate
+from .models import ImportCommitGroup, ImportCommitItem, ImportParseVersion, ImportSource, ImportSourceRow
+from .platforms import resolve_platform_hint
+from .pipeline import _build_existing_lookup, _fmt_dec, get_source_detail
+from .security import resolve_safe_storage_path
+from .verifier import _currency_tolerance
+
+
+class CommitConflictError(ValueError):
+    """HTTP 409 conflict (stale/overridden binding, idempotency reuse, duplicate conflict, dependency guard)."""
+
+
+def _ledger_version_lock(session) -> Setting:
+    k = ledger_key()
+    session.execute(
+        pg_insert(Setting)
+        .values(key=k, value={'n': 0})
+        .on_conflict_do_nothing(index_elements=[Setting.key])
+    )
+    return session.scalar(select(Setting).where(Setting.key == k).with_for_update())
+
+
+def _canonical_asset_key(symbol: str, currency: str, platform: str) -> tuple[str, str, str]:
+    sym = symbol.strip().upper()
+    cur = currency.strip().upper()
+    plat = platform.strip().upper()
+    if plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}:
+        return 'crypto', 'CRYPTO', f'crypto:CRYPTO:{cur}:{sym}'
+    if plat in {'ALIPAY', '天天基金'} or (cur == 'CNY' and sym.isdigit() and len(sym) == 6):
+        return 'fund', 'FUND_CN', f'fund:FUND_CN:{cur}:{sym}'
+    mkt = {'USD': 'US', 'HKD': 'HK', 'CNY': 'CN_SH', 'MYR': 'MY', 'JPY': 'JP', 'GBP': 'GB'}.get(cur, 'US')
+    return 'stock', mkt, f'stock:{mkt}:{cur}:{sym}'
+
+
+def _norm_new_account_spec(spec: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not spec:
+        return None
+    return {
+        'name': str(spec.get('name') or '').strip()[:100],
+        'platform': str(spec.get('platform') or '').strip()[:120],
+        'currency': str(spec.get('currency') or '').strip().upper(),
+        'confirm_create': bool(spec.get('confirm_create')),
+    }
+
+
+def _request_fingerprint(
+    *,
+    source_id: str,
+    version_no: int,
+    preview_digest: str,
+    mode: str | None,
+    account_id: str | None,
+    create_account: dict[str, Any] | None,
+) -> str:
+    payload = {
+        'source_id': str(source_id),
+        'version_no': int(version_no),
+        'preview_digest': str(preview_digest or '').strip(),
+        'mode': (mode.strip().lower() if mode is not None else None),
+        'account_id': (account_id.strip() if account_id is not None else None),
+        'create_account': _norm_new_account_spec(create_account),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def preview_source_draft(session, source_id: str) -> dict[str, Any]:
+    detail = get_source_detail(session, source_id)
+    return {
+        'source_id': detail['id'],
+        'version_no': detail['latest_version_no'],
+        'verdict': detail['verdict'],
+        'preview_digest': detail['preview_digest'],
+        'coverage_counts': detail['coverage_counts'],
+        'hard_blocks': detail['hard_blocks'],
+        'warnings': detail['warnings'],
+        'balance_checks': detail['balance_checks'],
+        'impact_preview': detail['impact_preview'],
+        'account_candidates': detail['account_candidates'],
+        'selected_account_id': detail['selected_account_id'],
+        'new_account_spec': detail['new_account_spec'],
+        'selected_mode': detail['selected_mode'],
+        'auto_commit_eligible': detail['auto_commit_eligible'],
+    }
+
+
+def cancel_source_draft(session, source_id: str) -> dict[str, Any]:
+    """Cancel an uncommitted draft cleanly with ZERO financial writes or orphan accounts."""
+    owner = request_owner.get() or 'legacy'
+    src = session.scalar(
+        select(ImportSource)
+        .where(ImportSource.id == source_id, ImportSource.owner_id == owner)
+        .with_for_update()
+    )
+    if src is None:
+        raise KeyError('未找到该导入草稿。')
+    if src.status == 'committed':
+        raise CommitConflictError('已提交的来源不能取消，请使用撤销提交组。')
+    src.status = 'cancelled'
+    session.add(Audit(owner_id=owner, action='ingestion_cancel', target=src.id, details={'filename': src.filename}))
+    return {'ok': True, 'source_id': src.id, 'status': src.status}
+
+
+def _store_voucher(src: ImportSource, private_dir: Path, rollback_files: ExitStack) -> None:
+    """Copy only the verified bytes. A retry may already have a valid voucher."""
+    source = resolve_safe_storage_path(private_dir / 'ingestion', src.storage_key)
+    if not source or not source.is_file() or source.stat().st_size != src.byte_size:
+        raise CommitConflictError('导入原件缺失或大小已变化，无法提交。')
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != src.sha256:
+        raise CommitConflictError('导入原件内容已变化，无法提交。')
+    uploads = private_dir / 'uploads'
+    uploads.mkdir(parents=True, exist_ok=True)
+    dest = resolve_safe_storage_path(uploads, src.storage_key)
+    if not dest:
+        raise CommitConflictError('备份凭证路径无效。')
+    try:
+        handle = dest.open('xb')
+    except FileExistsError:
+        if not dest.is_file() or dest.read_bytes() != data:
+            raise CommitConflictError('同名凭证内容不一致，无法提交。')
+        return
+    with handle:
+        rollback_files.callback(dest.unlink, missing_ok=True)
+        handle.write(data)
+
+
+def commit_source_draft(
+    session,
+    source_id: str,
+    *,
+    version_no: int,
+    preview_digest: str,
+    idempotency_key: str,
+    mode: str | None = None,
+    account_id: str | None = None,
+    create_account: dict[str, Any] | None = None,
+    private_dir: Path,
+    rollback_files: ExitStack,
+) -> dict[str, Any]:
+    """Atomically commit a reviewed `ImportSource` parse version into legacy + v3 structures."""
+    owner = request_owner.get() or 'legacy'
+    idem = str(idempotency_key or '').strip()[:120]
+    if not idem:
+        raise ValueError('缺少提交幂等键 idempotency_key。')
+
+    digest_clean = str(preview_digest or '').strip()
+
+    # 1. Serialize owner mutations FIRST (prevents concurrent race across two drafts!).
+    ledger_state = _ledger_version_lock(session)
+
+    # 2. Idempotency check bound strictly to the request (source + version + digest + mode + account).
+    existing_grp = session.scalar(
+        select(ImportCommitGroup)
+        .where(ImportCommitGroup.owner_id == owner, ImportCommitGroup.idempotency_key == idem)
+    )
+    if existing_grp is not None:
+        stored_summ = existing_grp.summary or {}
+        stored_fp = stored_summ.get('request_fingerprint')
+        req_fp_exact = _request_fingerprint(
+            source_id=source_id,
+            version_no=version_no,
+            preview_digest=digest_clean,
+            mode=mode,
+            account_id=account_id,
+            create_account=create_account,
+        )
+        same_source = existing_grp.source_id == source_id
+        same_digest = existing_grp.preview_digest == digest_clean
+        same_mode = mode is None or mode.strip().lower() == existing_grp.write_mode
+        same_acct = account_id is None or account_id.strip() == existing_grp.account_id
+        same_create = create_account is None or stored_summ.get('new_account_spec') == _norm_new_account_spec(create_account)
+        same_fp = (stored_fp is None) or (stored_fp == req_fp_exact)
+        if not (same_source and same_digest and same_mode and same_acct and same_create and same_fp):
+            raise CommitConflictError('该幂等键已绑定到其他草稿或不同的提交参数，禁止跨草稿或改参复用。')
+        return {
+            'ok': True,
+            'already_committed': True,
+            'commit_group_id': existing_grp.id,
+            'batch_id': existing_grp.batch_id,
+            'account_id': existing_grp.account_id,
+            'write_mode': existing_grp.write_mode,
+            'summary': stored_summ,
+        }
+
+    src = session.scalar(
+        select(ImportSource)
+        .where(ImportSource.id == source_id, ImportSource.owner_id == owner)
+        .with_for_update()
+    )
+    if src is None:
+        raise KeyError('未找到该导入草稿。')
+    if src.status == 'committed':
+        raise CommitConflictError('该来源已通过其他请求提交，请勿重复操作。')
+    if src.status == 'cancelled':
+        raise CommitConflictError('已取消的草稿不可提交。')
+
+    if int(version_no) != int(src.latest_version_no):
+        raise CommitConflictError(f'预览版本已过期（提交版本 {version_no} != 最新版本 {src.latest_version_no}），请重新预览确认。')
+
+    pv = session.scalar(
+        select(ImportParseVersion)
+        .where(ImportParseVersion.source_id == src.id, ImportParseVersion.version_no == int(version_no))
+    )
+    if pv is None:
+        raise ValueError('未找到对应解析版本。')
+
+    if not digest_clean or digest_clean != pv.preview_digest:
+        raise CommitConflictError('预览摘要（preview_digest）已过期或不匹配，请重新预览核对后再提交。')
+
+    # 3. Forbid commit-time override of previewed mode, account_id, or create_account!
+    eff_mode = (src.selected_mode or 'record_only').strip().lower()
+    if mode is not None and mode.strip().lower() != eff_mode:
+        raise CommitConflictError('提交模式与当前预览模式不一致，请先保存核对并重新预览。')
+    if eff_mode not in {'record_only', 'position_action', 'ledger'}:
+        raise ValueError('写入模式仅支持 record_only、position_action 或 ledger。')
+
+    if account_id is not None and account_id.strip() != (src.selected_account_id or ''):
+        raise CommitConflictError('提交账户与当前预览绑定的账户不一致，禁止提交时覆盖账户。请先在核对台重新保存并预览。')
+
+    preview_new_spec = _norm_new_account_spec(src.new_account_spec)
+    if create_account is not None:
+        req_new_spec = _norm_new_account_spec(create_account)
+        if src.selected_account_id or req_new_spec != preview_new_spec:
+            raise CommitConflictError('提交的新建账户参数与预览不一致，禁止提交时覆盖。请先在核对台重新保存并预览。')
+
+    # Hard blocks CANNOT be overridden!
+    if pv.hard_blocks:
+        msgs = '；'.join(str(b.get('message') or b.get('code')) for b in pv.hard_blocks[:3])
+        raise ValueError(f'存在硬阻断错误，禁止提交：{msgs}')
+
+    # Strict ledger requires verified opening + closing balance reconciliation!
+    if eff_mode == 'ledger':
+        bc = pv.balance_checks if isinstance(pv.balance_checks, dict) else {}
+        if bc.get('status') != 'reconciled' or bc.get('reconciled') is not True:
+            reason = str(bc.get('reason') or '期初/期末余额未完整核平')
+            raise ValueError(f'严格账本阻断：{reason}。无法验证余额平账时禁止入账。')
+
+    # Resolve/bind explicit account from PREVIEW state only (create new ONLY if explicitly confirmed in preview!)
+    created_account = False
+    target_acct: Account | None = None
+    if src.selected_account_id:
+        target_acct = session.scalar(
+            select(Account)
+            .where(Account.id == src.selected_account_id, Account.owner_id == owner)
+            .with_for_update()
+        )
+        if target_acct is None:
+            raise ValueError('绑定账户不存在或不属于当前用户。')
+    elif preview_new_spec and preview_new_spec.get('confirm_create'):
+        cur = preview_new_spec['currency']
+        if not re.fullmatch(r'[A-Z]{2,10}', cur):
+            raise ValueError('新建账户币种无效。')
+        plat_raw = preview_new_spec['platform'] or src.platform_display or 'Custom'
+        plat_info = resolve_platform_hint(plat_raw)
+        legacy_plat = plat_info['legacy_platform'] or plat_raw
+        if len(legacy_plat) > 30:
+            raise ValueError(f'旧账户平台标识超过 30 字符（{len(legacy_plat)}），禁止静默截断，请指定简短内部标识。')
+        target_acct = Account(
+            owner_id=owner,
+            name=preview_new_spec['name'] or f'{plat_raw} · {cur}',
+            platform=legacy_plat,
+            currency=cur,
+        )
+        session.add(target_acct)
+        session.flush()
+        src.selected_account_id = target_acct.id
+        created_account = True
+    else:
+        raise ValueError('尚未明确绑定入账账户，或未勾选确认新建账户。')
+
+    all_pv_rows = list(
+        session.scalars(
+            select(ImportSourceRow)
+            .where(ImportSourceRow.parse_version_id == pv.id)
+            .order_by(ImportSourceRow.row_index)
+        )
+    )
+    if eff_mode == 'ledger':
+        for ar in all_pv_rows:
+            rd = ar.raw_data if isinstance(ar.raw_data, dict) else {}
+            if rd.get('_economic_event') is True and (ar.role != 'trade' or not ar.included) and ar.duplicate_status != 'exact':
+                raise ValueError(
+                    f'严格账本阻断：第 {ar.row_index} 行账单经济事件（{ar.section_name or ar.kind}）未纳入提交，禁止按不完整严格账本入账。'
+                )
+
+    rows = [ar for ar in all_pv_rows if ar.role == 'trade' and bool(ar.included)]
+    if not rows:
+        raise ValueError('没有纳入提交的有效交易行。')
+
+    # Re-verify every row inside the locked transaction!
+    for r in rows:
+        if r.dst_issue:
+            raise ValueError(f'第 {r.row_index} 行存在夏令时异常，禁止提交。')
+        date_cf_ok = (
+            r.time_precision == 'date'
+            and r.kind in {'DEPOSIT', 'WITHDRAWAL', 'DIVIDEND', 'FEE'}
+            and bool((r.field_sources or {}).get('date_only_cashflow_confirmed'))
+            and r.occurred_at_utc is not None
+            and bool(src.timezone_confirmed)
+        )
+        if (r.time_precision == 'date' and not date_cf_ok) or r.occurred_at_utc is None:
+            raise ValueError(f'第 {r.row_index} 行缺少可靠的绝对时刻（纯日期不编造 15:00），禁止提交。')
+        if not r.has_explicit_tz and not bool((r.field_sources or {}).get('manual_explicit_tz')) and not src.timezone_confirmed:
+            raise ValueError(f'第 {r.row_index} 行时间无显式时区偏移，尚未人工勾选确认原时区，禁止提交。')
+        if eff_mode in {'ledger', 'position_action'} and r.trade_currency.upper() != target_acct.currency.upper():
+            raise ValueError(f'第 {r.row_index} 行币种 {r.trade_currency} 与绑定账户币种 {target_acct.currency} 不一致。')
+        if eff_mode in {'ledger', 'position_action'} and (r.fee_missing or r.fee is None):
+            raise ValueError(f'第 {r.row_index} 行费用缺失，{eff_mode} 模式禁止将缺失费用当作 0 入账。')
+        if eff_mode == 'position_action' and Decimal(str(r.fee)) != 0 and r.fee_currency and r.fee_currency.upper() != r.trade_currency.upper():
+            raise ValueError(f'第 {r.row_index} 行手续费币种 {r.fee_currency} 与成交币种 {r.trade_currency} 不一致，禁止异币直接入账。')
+
+    # 4. In-lock live deduplication by (owner_id, account_id, external_ref, kind)!
+    live_by_ref, live_suspected = _build_existing_lookup(session, owner, target_acct.id)
+    seen_in_commit: set[tuple[str, str]] = set()
+    rows_to_write: list[ImportSourceRow] = []
+    skipped_exact_count = 0
+
+    ordered_rows = sorted(rows, key=lambda r: (r.occurred_at_utc.astimezone(timezone.utc), r.row_index))
+    for r in ordered_rows:
+        ext_ref = str(r.external_ref or '').strip()
+        if ext_ref:
+            key = (ext_ref, str(r.kind).upper())
+            if key in seen_in_commit:
+                raise CommitConflictError(f'批次内外部编号重复：{ext_ref}（{r.kind}）。')
+            seen_in_commit.add(key)
+
+        dup_st, dup_reason = check_cross_file_duplicate(
+            {
+                'external_ref': ext_ref,
+                'kind': r.kind,
+                'symbol': r.symbol,
+                'trade_currency': r.trade_currency,
+                'quantity': r.quantity,
+                'price': r.price,
+                'occurred_at_utc': r.occurred_at_utc,
+                'raw_occurred_at': r.raw_occurred_at,
+            },
+            existing_by_ref=live_by_ref,
+            existing_suspected_index=live_suspected,
+        )
+        if dup_st == 'conflict':
+            raise CommitConflictError(f'提交前复核发现重复冲突（第 {r.row_index} 行）：{dup_reason}')
+        if dup_st == 'exact':
+            skipped_exact_count += 1
+            continue
+        rows_to_write.append(r)
+
+    if not rows_to_write:
+        raise CommitConflictError('所有交易行均已存在于目标账户（重复提交已拦截，未创建空批次）。')
+
+    req_fp = _request_fingerprint(
+        source_id=source_id,
+        version_no=version_no,
+        preview_digest=digest_clean,
+        mode=mode,
+        account_id=account_id,
+        create_account=create_account,
+    )
+
+    # Create compatible legacy Batch linked to the bound Account (NEVER created during draft/cancel!)
+    legacy_batch = Batch(
+        owner_id=owner,
+        account_id=target_acct.id,
+        filename=src.filename,
+        sha256=src.sha256,
+        storage_key=src.storage_key,
+        status='committed',
+        version=2,
+        payload={
+            'commit_mode': eff_mode,
+            'ingestion_source_id': src.id,
+            'ingestion_parse_version': pv.version_no,
+            'platform_display': src.platform_display,
+            'rows': [
+                {
+                    'source_id': r.external_ref or f'ing_{src.id[:8]}_{r.row_index}',
+                    'occurred_at': r.occurred_at_utc.astimezone(timezone.utc).isoformat(),
+                    'kind': r.kind,
+                    'symbol': r.symbol,
+                    'currency': r.trade_currency,
+                    'quantity': _fmt_dec(r.quantity) or '0',
+                    'price': _fmt_dec(r.price) or '0',
+                    'fee': _fmt_dec(r.fee) or '',
+                    'fee_currency': r.fee_currency or r.trade_currency,
+                    'fee_missing': bool(r.fee_missing),
+                    'raw_occurred_at': r.raw_occurred_at,
+                    'has_explicit_tz': bool(r.has_explicit_tz),
+                }
+                for r in rows_to_write
+            ],
+            'notes': list(pv.notes or []),
+        },
+    )
+    session.add(legacy_batch)
+    session.flush()
+
+    grp = ImportCommitGroup(
+        owner_id=owner,
+        source_id=src.id,
+        parse_version_id=pv.id,
+        account_id=target_acct.id,
+        batch_id=legacy_batch.id,
+        write_mode=eff_mode,
+        status='committed',
+        idempotency_key=idem,
+        preview_digest=pv.preview_digest,
+        created_account=created_account,
+    )
+    session.add(grp)
+    session.flush()
+
+    committed_count = 0
+    commit_items: list[ImportCommitItem] = []
+
+    if eff_mode == 'record_only':
+        actions = load_position_actions(session, owner)
+        for r in rows_to_write:
+            atype, eff_mkt, akey = _canonical_asset_key(r.symbol, r.trade_currency, target_acct.platform)
+            qty_d = Decimal(str(r.quantity or 0))
+            px_d = Decimal(str(r.price or 0))
+            fee_str = _fmt_dec(r.fee) if (r.fee is not None and not r.fee_missing) else None
+            act_id = uid()
+            actions.append({
+                'id': act_id,
+                'action_type': 'buy_external' if r.kind == 'BUY' else 'sell_withdraw',
+                'record_only': True,
+                'source': 'ingestion_record_only',
+                'source_batch_id': legacy_batch.id,
+                'import_batch_id': legacy_batch.id,
+                'commit_group_id': grp.id,
+                'ingestion_source_id': src.id,
+                'source_filename': src.filename,
+                'external_ref': r.external_ref or '',
+                'platform': target_acct.platform,
+                'platform_display': src.platform_display,
+                'account_id': target_acct.id,
+                'symbol': r.symbol,
+                'currency': r.trade_currency,
+                'market': eff_mkt,
+                'asset_type': atype,
+                'asset_key': akey,
+                'quantity': _fmt_dec(qty_d) or '0',
+                'price': _fmt_dec(px_d) or '0',
+                'amount': _fmt_dec(qty_d * px_d) or '0',
+                'fee': fee_str,
+                'fee_missing': bool(r.fee_missing),
+                'fee_currency': r.fee_currency or r.trade_currency,
+                'occurred_at': r.occurred_at_utc.astimezone(timezone.utc).isoformat(),
+                'raw_occurred_at': r.raw_occurred_at,
+                'has_explicit_tz': bool(r.has_explicit_tz),
+                'settlement_status': 'settled',
+                'reverted': False,
+                'note': f'来自来源 {src.filename}（仅记录交易明细）',
+                'created_at': now().isoformat(),
+            })
+            commit_items.append(ImportCommitItem(
+                owner_id=owner,
+                commit_group_id=grp.id,
+                source_row_id=r.id,
+                external_ref=r.external_ref or '',
+                target_kind='record_only',
+                target_id=act_id,
+                status='active',
+            ))
+            committed_count += 1
+        if committed_count > 0:
+            save_position_actions(session, owner, actions)
+
+    elif eff_mode == 'position_action':
+        # Reuse the REAL position_events service (mutates ManualSnapshot qty/cost/value + fee + v3 baseline!)
+        for r in rows_to_write:
+            atype, eff_mkt, akey = _canonical_asset_key(r.symbol, r.trade_currency, target_acct.platform)
+            qty_d = Decimal(str(r.quantity or 0))
+            px_d = Decimal(str(r.price or 0))
+            fee_d = Decimal(str(r.fee))
+            action_input = PositionActionInput(
+                account_id=target_acct.id,
+                asset_key=akey,
+                currency=r.trade_currency,
+                symbol=r.symbol,
+                asset_type=atype,
+                market=eff_mkt,
+                market_symbol=r.symbol,
+                action_type='buy_external' if r.kind == 'BUY' else 'sell_withdraw',
+                occurred_at=r.occurred_at_utc.astimezone(timezone.utc),
+                quantity=qty_d,
+                price=px_d,
+                amount=None,
+                fee=fee_d,
+                note=f'来自来源 {src.filename}（持仓操作）'[:300],
+            )
+            doc = record_position_action(
+                session,
+                owner,
+                action_input,
+                extra_meta={
+                    'source': 'ingestion_position_action',
+                    'source_batch_id': legacy_batch.id,
+                    'import_batch_id': legacy_batch.id,
+                    'commit_group_id': grp.id,
+                    'ingestion_source_id': src.id,
+                    'source_filename': src.filename,
+                    'external_ref': r.external_ref or '',
+                    'platform': target_acct.platform,
+                    'platform_display': src.platform_display,
+                    'raw_occurred_at': r.raw_occurred_at,
+                    'has_explicit_tz': bool(r.has_explicit_tz),
+                    'fee_missing': False,
+                    'fee_currency': r.fee_currency or r.trade_currency,
+                    'record_only': False,
+                },
+            )
+            commit_items.append(ImportCommitItem(
+                owner_id=owner,
+                commit_group_id=grp.id,
+                source_row_id=r.id,
+                external_ref=r.external_ref or '',
+                target_kind='pos_action',
+                target_id=doc['id'],
+                status='active',
+            ))
+            committed_count += 1
+        if committed_count > 0:
+            ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+
+    else:
+        # Strict ledger mode: verify exact balance continuity + opening balance match with existing account events!
+        existing_evs = [
+            {
+                'source_id': e.source_id,
+                'occurred_at': e.occurred_at.astimezone(timezone.utc).isoformat(),
+                'kind': e.kind,
+                'symbol': e.symbol,
+                'currency': e.currency,
+                'quantity': str(e.quantity),
+                'price': str(e.price),
+                'fee': str(e.fee),
+                'fee_currency': e.fee_currency,
+            }
+            for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.account_id == target_acct.id, Event.active == 1))
+        ]
+        acct_cur_u = target_acct.currency.upper()
+        cur_tol = _currency_tolerance(acct_cur_u)
+        prev_cash = Decimal(str(compute(existing_evs, {}, target_acct.currency)['cash'])) if existing_evs else Decimal(0)
+        pv_meta = pv.metadata_summary or {}
+        op_map = pv_meta.get('opening_balances') or {}
+        cl_map = pv_meta.get('closing_balances') or {}
+        if acct_cur_u not in op_map or acct_cur_u not in cl_map:
+            raise ValueError(f'严格账本阻断：缺少账户币种 {acct_cur_u} 的完整期初与期末余额证据。')
+        op_v = Decimal(str(op_map[acct_cur_u]))
+        cl_v = Decimal(str(cl_map[acct_cur_u]))
+        if abs(op_v - prev_cash) > cur_tol:
+            raise ValueError(f'严格账本阻断：期初余额 {op_v} 与账户当前账本现金 {prev_cash} {acct_cur_u} 不衔接。')
+        new_event_dicts: list[dict[str, Any]] = []
+        new_rows_obj: list[ImportSourceRow] = []
+        for r in rows_to_write:
+            sid = r.external_ref or f'ing_{src.id[:8]}_{r.row_index}'
+            eff_qty = r.quantity if r.quantity is not None else Decimal(0)
+            eff_px = r.price if r.price is not None else Decimal(1)
+            is_cash_event = r.kind in {'DEPOSIT', 'WITHDRAWAL', 'DIVIDEND', 'FEE'} or (r.kind == 'OPENING' and (not r.symbol or r.symbol == acct_cur_u))
+            if is_cash_event:
+                if r.price is not None and r.price != Decimal(1):
+                    raise ValueError(f'第 {r.row_index} 行（{r.kind}）单价须为 1 或留空（domain.compute 按 quantity 记账）。')
+                if r.quantity is not None and r.gross_amount is not None and abs(abs(eff_qty) - abs(r.gross_amount)) > cur_tol:
+                    raise ValueError(f'第 {r.row_index} 行（{r.kind}）数量与原文金额不一致，禁止入账。')
+            new_event_dicts.append({
+                'source_id': sid,
+                'occurred_at': r.occurred_at_utc.astimezone(timezone.utc).isoformat(),
+                'kind': r.kind,
+                'symbol': r.symbol,
+                'currency': r.trade_currency,
+                'quantity': str(eff_qty),
+                'price': str(eff_px),
+                'fee': str(r.fee),
+                'fee_currency': r.fee_currency or r.trade_currency,
+            })
+            new_rows_obj.append(r)
+
+        if new_event_dicts:
+            post_state = compute(existing_evs + new_event_dicts, {}, target_acct.currency)
+            post_cash = Decimal(str(post_state['cash']))
+            if abs(post_cash - cl_v) > cur_tol:
+                raise ValueError(
+                    f'严格账本阻断：compute 计算后的实际现金 {post_cash} 与期末余额 {cl_v} {acct_cur_u} 不一致（容差 {cur_tol}）。'
+                )
+
+        for r, ev_d in zip(new_rows_obj, new_event_dicts):
+            ev_row = Event(
+                owner_id=owner,
+                account_id=target_acct.id,
+                batch_id=legacy_batch.id,
+                source_id=ev_d['source_id'],
+                occurred_at=datetime.fromisoformat(ev_d['occurred_at']),
+                kind=ev_d['kind'],
+                symbol=ev_d['symbol'],
+                currency=ev_d['currency'],
+                quantity=Decimal(ev_d['quantity']),
+                price=Decimal(ev_d['price']),
+                fee=Decimal(ev_d['fee']),
+                fee_currency=ev_d['fee_currency'],
+                active=1,
+                evidence={
+                    'ingestion_source_id': src.id,
+                    'parse_version': pv.version_no,
+                    'source_row_id': r.id,
+                    'original_source_id': ev_d['source_id'],
+                    'raw_occurred_at': r.raw_occurred_at,
+                    'has_explicit_tz': bool(r.has_explicit_tz),
+                    'locator': r.locator or {},
+                },
+            )
+            session.add(ev_row)
+            session.flush()
+            _v3r.sync_ledger_event_v3(session, ev_row)
+            commit_items.append(ImportCommitItem(
+                owner_id=owner,
+                commit_group_id=grp.id,
+                source_row_id=r.id,
+                external_ref=ev_d['source_id'],
+                target_kind='event',
+                target_id=ev_row.id,
+                status='active',
+            ))
+            committed_count += 1
+        if committed_count > 0:
+            ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+
+    for ci in commit_items:
+        session.add(ci)
+
+    summary = {
+        'committed_count': committed_count,
+        'skipped_exact_count': skipped_exact_count,
+        'account_id': target_acct.id,
+        'account_name': target_acct.name,
+        'created_account': created_account,
+        'batch_id': legacy_batch.id,
+        'write_mode': eff_mode,
+        'request_fingerprint': req_fp,
+        'new_account_spec': preview_new_spec,
+    }
+    grp.summary = summary
+    src.status = 'committed'
+    src.active_commit_group_id = grp.id
+    session.add(Audit(owner_id=owner, action='ingestion_commit', target=src.id, details=summary))
+    session.flush()
+    _store_voucher(src, private_dir, rollback_files)
+    return {'ok': True, 'already_committed': False, 'commit_group_id': grp.id, **{k: v for k, v in summary.items() if k not in {'request_fingerprint', 'new_account_spec'}}}
+
+
+def retract_commit_group(session, group_id: str) -> dict[str, Any]:
+    """Atomically retract a commit group and all linked targets (unified across new & legacy endpoints)."""
+    owner = request_owner.get() or 'legacy'
+    ledger_state = _ledger_version_lock(session)
+    grp = session.scalar(
+        select(ImportCommitGroup)
+        .where(ImportCommitGroup.id == group_id, ImportCommitGroup.owner_id == owner)
+        .with_for_update()
+    )
+    if grp is None:
+        raise KeyError('未找到该提交组。')
+    if grp.status == 'retracted':
+        return {'ok': True, 'already_retracted': True, 'commit_group_id': grp.id}
+
+    src = session.get(ImportSource, grp.source_id)
+    batch = session.get(Batch, grp.batch_id) if grp.batch_id else None
+    items = list(session.scalars(select(ImportCommitItem).where(ImportCommitItem.commit_group_id == grp.id)))
+    stamp = now().isoformat()
+
+    if grp.write_mode == 'ledger':
+        # Guard against downstream dependent sells/events!
+        acct = session.get(Account, grp.account_id)
+        if acct is not None and grp.batch_id:
+            remaining = [
+                {
+                    'source_id': e.source_id,
+                    'occurred_at': e.occurred_at.astimezone(timezone.utc).isoformat(),
+                    'kind': e.kind,
+                    'symbol': e.symbol,
+                    'currency': e.currency,
+                    'quantity': str(e.quantity),
+                    'price': str(e.price),
+                    'fee': str(e.fee),
+                    'fee_currency': e.fee_currency,
+                }
+                for e in session.scalars(
+                    select(Event).where(Event.owner_id == owner, Event.account_id == acct.id, Event.active == 1, Event.batch_id != grp.batch_id)
+                )
+            ]
+            compute(remaining, {}, acct.currency)
+            for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.batch_id == grp.batch_id)):
+                ev_meta = dict(e.evidence) if isinstance(e.evidence, dict) else {}
+                orig_sid = str(ev_meta.get('original_source_id') or e.source_id)
+                ev_meta['original_source_id'] = orig_sid
+                ev_meta['retracted_at'] = stamp
+                e.evidence = ev_meta
+                e.source_id = f'{orig_sid[:160]}__ret_{e.id[:8]}'
+                e.active = 0
+                _v3r.sync_ledger_event_v3(session, e)
+            ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+
+    elif grp.write_mode == 'position_action':
+        # Dependency guard: refuse retracting if later active actions or unchained manual snapshots exist!
+        # Recognizes trusted restore chains (e.g. retracting Group 2 created revert_snapshot_id, then retracting Group 1!).
+        actions = load_position_actions(session, owner)
+        target_ids = {i.target_id for i in items if i.target_kind == 'pos_action'}
+        group_indices = [idx for idx, a in enumerate(actions) if a.get('id') in target_ids or a.get('commit_group_id') == grp.id]
+        group_acts = [actions[idx] for idx in group_indices if not actions[idx].get('reverted')]
+        group_keys = {(a.get('account_id'), a.get('symbol')) for a in group_acts}
+        trusted_snaps_by_key: dict[tuple[str, str], set[str]] = {}
+        for a in group_acts:
+            ak = (a.get('account_id'), a.get('symbol'))
+            if a.get('snapshot_id'):
+                trusted_snaps_by_key.setdefault(ak, set()).add(str(a['snapshot_id']))
+        earliest_idx = min(group_indices) if group_indices else len(actions)
+
+        for idx, a in enumerate(actions):
+            if idx <= earliest_idx or a.get('record_only'):
+                continue
+            if a.get('id') in target_ids or a.get('commit_group_id') == grp.id:
+                continue
+            ak = (a.get('account_id'), a.get('symbol'))
+            if ak not in group_keys:
+                continue
+            if not a.get('reverted'):
+                raise CommitConflictError(
+                    f'持仓 {a.get("symbol")} 在该批次后存在新的有效持仓操作（{a.get("id", "")[:8]}），禁止直接撤销以防数据错乱。'
+                )
+            # Reverted later action: trust its revert_snapshot_id ONLY if it chains cleanly onto our trusted set!
+            rev_sid = a.get('revert_snapshot_id')
+            prev_sid = a.get('prev_snapshot_id')
+            act_sid = a.get('snapshot_id')
+            tset = trusted_snaps_by_key.setdefault(ak, set())
+            if rev_sid and prev_sid and str(prev_sid) in tset:
+                if act_sid:
+                    tset.add(str(act_sid))
+                tset.add(str(rev_sid))
+
+        snaps = latest_snapshots(session)
+        for ak in group_keys:
+            cur_snap = snaps.get(ak)
+            tset = trusted_snaps_by_key.get(ak, set())
+            if cur_snap is not None and str(cur_snap.id) not in tset:
+                raise CommitConflictError(
+                    f'持仓 {ak[1]} 在该批次后已有更新的持仓快照，禁止直接撤销覆盖。'
+                )
+
+        # Revert in reverse order using the REAL position_events service!
+        for act in reversed(group_acts):
+            try:
+                revert_position_action(session, owner, act['id'])
+            except HTTPException as exc:
+                raise CommitConflictError(str(exc.detail)) from exc
+        if group_acts:
+            ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+
+    else:
+        actions = load_position_actions(session, owner)
+        target_ids = {i.target_id for i in items if i.target_kind == 'record_only'}
+        changed = False
+        for act in actions:
+            if (act.get('id') in target_ids or act.get('commit_group_id') == grp.id) and not act.get('reverted'):
+                act['reverted'] = True
+                act['reverted_at'] = stamp
+                act['revert_reason'] = 'commit_group_retracted'
+                changed = True
+        if changed:
+            save_position_actions(session, owner, actions)
+
+    for ci in items:
+        ci.status = 'reverted'
+    grp.status = 'retracted'
+    grp.retracted_at = now()
+    if batch is not None:
+        batch.status = 'retracted'
+        batch.version += 1
+    if src is not None:
+        src.status = 'retracted'
+    session.add(Audit(owner_id=owner, action='ingestion_retract', target=grp.id, details={'source_id': grp.source_id, 'batch_id': grp.batch_id, 'write_mode': grp.write_mode}))
+    return {'ok': True, 'commit_group_id': grp.id, 'source_id': grp.source_id, 'batch_id': grp.batch_id, 'status': 'retracted'}

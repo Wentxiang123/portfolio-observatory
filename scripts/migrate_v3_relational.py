@@ -23,18 +23,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--verify-only', action='store_true', help='仅只读核对新旧一致性，不写入。')
     ns = p.parse_args(argv)
 
-    from app.db import Session
+    from app.config import PRIVATE
+    from app.db import Session, engine
+    from app.v3_parity import run_readonly_v3_parity
     from app.v3_relational import backfill_all_v3_tables, verify_v3_parity
 
+    backups_dir = PRIVATE / 'backups'
     if ns.apply:
         with Session.begin() as s:
-            backfilled = backfill_all_v3_tables(s)
-            parity = verify_v3_parity(s)
+            backfilled = backfill_all_v3_tables(s, include_backups_dir=backups_dir)
+            parity = verify_v3_parity(s, backups_dir=backups_dir)
         print(json.dumps({'ok': parity['ok'], 'backfilled': backfilled, 'parity': parity}, ensure_ascii=False, indent=2))
         return 0 if parity['ok'] else 2
 
-    with Session() as s:
-        parity = verify_v3_parity(s)
+    parity = run_readonly_v3_parity(engine, backups_dir=backups_dir)
     print(json.dumps({'ok': parity['ok'], 'parity': parity}, ensure_ascii=False, indent=2))
     return 0 if parity['ok'] else 2
 

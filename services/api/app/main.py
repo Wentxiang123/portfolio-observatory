@@ -20,6 +20,7 @@ from .trade_import import router as trade_import_router
 from .fx import router as fx_router, get_fx_rates
 from .pnl_calendar import router as calendar_router
 from .portfolio_live import router as portfolio_live_router
+from .ingestion.routes import router as ingestion_router
 from .calendar_scheduler import calendar_lifespan
 from .manual_holdings import (
     CashBalanceInput, save_cash_balance,
@@ -549,15 +550,18 @@ def _apply_batch_timezone_payload(
     return new_payload, issues, dst_issues
 
 
-async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool = True) -> dict:
+async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool = True, pre_read_blob: bytes | None = None) -> dict:
     from pathlib import Path
-    suffix = Path(file.filename or '').suffix.lower()
+    from .ingestion.security import L0Error, validate_and_inspect_upload
+    blob = pre_read_blob if pre_read_blob is not None else await file.read(20 * 1024 * 1024 + 1)
+    try:
+        insp = validate_and_inspect_upload(file.filename or '', blob)
+    except L0Error as exc:
+        raise HTTPException(422, str(exc)) from exc
+    suffix = insp['suffix']
     if suffix not in {'.csv', '.xlsx', '.pdf', '.png', '.jpg', '.jpeg', '.webp'}:
         raise HTTPException(422, '请选择CSV/XLSX/PDF/PNG/JPG/WebP文件；ZIP请先解压。')
-    blob = await file.read(20 * 1024 * 1024 + 1)
-    if not blob or len(blob) > 20 * 1024 * 1024:
-        raise HTTPException(422, '文件须为1字节至20MB。')
-    digest = hashlib.sha256(blob).hexdigest()
+    digest = insp['sha256']
     with Session.begin() as s:
         account(s, aid)
         ledger(s, True)
@@ -573,7 +577,7 @@ async def _store_upload_batch(aid: str, file: UploadFile, *, signal_worker: bool
         folder = PRIVATE / 'uploads'
         folder.mkdir(exist_ok=True)
         (folder / key).write_bytes(blob)
-        b = Batch(account_id=aid, filename=Path(file.filename).name[:255], sha256=digest, storage_key=key)
+        b = Batch(account_id=aid, filename=insp['filename'][:255], sha256=digest, storage_key=key)
         s.add(b)
         s.flush()
         s.add(Job(batch_id=b.id))
@@ -589,6 +593,7 @@ async def upload_source(
     file: UploadFile = File(...),
     platform: str = Form(...),
     currency: str = Form(...),
+    account_id: str | None = Form(default=None),
     sync_parse: bool = Form(default=False),
     auto_commit: bool = Form(default=False),
     commit_mode: str = Form(default='auto'),
@@ -597,8 +602,11 @@ async def upload_source(
     timezone_offset: str | None = Form(default=None),
     timezone_confirmed: bool = Form(default=False),
 ):
-    # UI asks only which platform a statement came from, never asks to create accounts.
-    if platform not in {'OKX', 'moomoo', 'Alipay', 'Other'} or not re.fullmatch('[A-Z]{2,10}', currency):
+    from .ingestion.security import L0Error, validate_and_inspect_upload
+    clean_plat = (platform or '').strip()
+    if not clean_plat or len(clean_plat) > 30:
+        raise HTTPException(422, '平台标识须为 1–30 字符（更长自定义名称请使用导入草稿核对台）。')
+    if not re.fullmatch('[A-Z]{2,10}', currency):
         raise ValueError('请选择有效的平台来源与计价币。')
     eff_commit_mode_pref = (commit_mode or 'auto').strip().lower()
     if eff_commit_mode_pref not in {'auto', 'ledger', 'record_only'}:
@@ -611,18 +619,47 @@ async def upload_source(
     tz_spec = _resolve_tz_spec(raw_tz_spec) if raw_tz_spec else None
     want_sync = bool(sync_parse or auto_commit)
 
+    # M1a: Run deterministic L0 file validation BEFORE looking up or creating ANY financial Account!
+    blob = await file.read(20 * 1024 * 1024 + 1)
+    try:
+        insp = validate_and_inspect_upload(file.filename or '', blob)
+    except L0Error as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if insp['suffix'] not in {'.csv', '.xlsx', '.pdf', '.png', '.jpg', '.jpeg', '.webp'}:
+        raise HTTPException(422, '请选择CSV/XLSX/PDF/PNG/JPG/WebP文件；ZIP请先解压。')
+
+    owner = require_active_owner()
     with Session.begin() as s:
         ledger(s, True)
-        matches = list(s.scalars(select(Account).where(Account.platform == platform, Account.currency == currency).order_by(Account.id)))
-        canonical = {'OKX': 'okx', 'moomoo': 'moomoo', 'Alipay': 'alipay'}.get(platform)
-        a = next((a for a in matches if a.id == canonical), matches[0] if matches else None)
-        if a is None:
-            a = Account(name=f'{platform} · {currency}', platform=platform, currency=currency)
-            s.add(a)
-            s.flush()
-        aid = a.id
+        if account_id and account_id.strip():
+            a = account(s, account_id.strip())
+            if a.owner_id != owner:
+                raise HTTPException(404, '账户不存在。')
+            if a.currency != currency:
+                raise HTTPException(409, f'所选账户币种为 {a.currency}，与上传计价币 {currency} 冲突，请核对后重试。')
+            aid = a.id
+        else:
+            matches = list(
+                s.scalars(
+                    select(Account)
+                    .where(Account.owner_id == owner, Account.platform == clean_plat, Account.currency == currency)
+                    .order_by(Account.id)
+                )
+            )
+            canonical = {'OKX': 'okx', 'moomoo': 'moomoo', 'Alipay': 'alipay'}.get(clean_plat)
+            if len(matches) > 1:
+                raise HTTPException(
+                    409,
+                    f'同平台同币种（{clean_plat} · {currency}）存在 {len(matches)} 个账户，禁止自动猜测。请明确指定 account_id 或使用导入草稿核对台绑定账户。',
+                )
+            a = next((x for x in matches if x.id == canonical), matches[0] if matches else None)
+            if a is None:
+                a = Account(owner_id=owner, name=f'{clean_plat} · {currency}', platform=clean_plat, currency=currency)
+                s.add(a)
+                s.flush()
+            aid = a.id
 
-    res = await _store_upload_batch(aid, file, signal_worker=not want_sync)
+    res = await _store_upload_batch(aid, file, signal_worker=not want_sync, pre_read_blob=blob)
     if not want_sync:
         return res
 
@@ -1141,6 +1178,21 @@ def retract(bid:str,body:Version):
     with Session.begin() as s:
         ledger_state=ledger(s,True);b=get_batch(s,bid,True)
         if b.status!='committed' or b.version!=body.version:raise HTTPException(409,'请刷新批次后重试。')
+        # M1a-R: Unify retract across new & legacy entry points when linked to an ImportCommitGroup!
+        from .ingestion.models import ImportCommitGroup
+        from .ingestion.committer import CommitConflictError, retract_commit_group
+        owner = request_owner.get() or 'legacy'
+        linked_grp = s.scalar(
+            select(ImportCommitGroup).where(ImportCommitGroup.batch_id == bid, ImportCommitGroup.owner_id == owner)
+        )
+        if linked_grp is not None:
+            try:
+                res = retract_commit_group(s, linked_grp.id)
+                return {**res, 'commit_mode': linked_grp.write_mode}
+            except CommitConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         commit_mode = b.payload.get('commit_mode', 'ledger')
         reverted_actions = 0
         if commit_mode == 'record_only':
@@ -1252,6 +1304,7 @@ def api_unified_trades(
     currency: str = 'all',
     action: str = 'all',
     status: str = 'all',
+    batch_id: str = '',
     date_from: str = '',
     date_to: str = '',
     page: int = 1,
@@ -1268,6 +1321,7 @@ def api_unified_trades(
             currency=currency,
             action=action,
             status=status,
+            batch_id=batch_id,
             date_from=date_from,
             date_to=date_to,
             page=page,
@@ -1282,6 +1336,7 @@ def api_unified_trades_csv(
     currency: str = 'all',
     action: str = 'all',
     status: str = 'all',
+    batch_id: str = '',
     date_from: str = '',
     date_to: str = '',
 ):
@@ -1296,6 +1351,7 @@ def api_unified_trades_csv(
             currency=currency,
             action=action,
             status=status,
+            batch_id=batch_id,
             date_from=date_from,
             date_to=date_to,
             include_all=True,
@@ -1334,22 +1390,57 @@ def api_system_status():
 
 
 @workspace_router.get('/api/system/v3-parity')
-def api_system_v3_parity():
-    from .v3_relational import verify_v3_parity
+def api_system_v3_parity(
+    scope: str = Query(default='full'),
+    date: str | None = Query(default=None),
+):
+    from .db import engine as db_engine
+    from .v3_parity import parse_strict_iso_date, run_readonly_v3_parity
+    from .v3_parity_tracker import get_parity_monitor_status, record_parity_result
     owner = require_active_owner()
-    with Session() as s:
-        return verify_v3_parity(s, owner_filter=owner)
+    eff_scope = (scope or 'full').strip().lower()
+    if eff_scope not in {'full', 'incremental', 'close_day'}:
+        raise ValueError(f'非法对账范围：{scope}（仅支持 full、incremental、close_day）。')
+    target_dates = None
+    if eff_scope in {'incremental', 'close_day'}:
+        if not date or not date.strip():
+            raise ValueError(f'{eff_scope} 对账必须指定有效日期 date=YYYY-MM-DD。')
+        ds = date.strip()
+        try:
+            parse_strict_iso_date(ds)
+        except ValueError as exc:
+            raise ValueError(f'非法对账日期：{date}（格式须为 YYYY-MM-DD）。') from exc
+        target_dates = {ds}
+    elif date is not None:
+        ds = date.strip()
+        try:
+            parse_strict_iso_date(ds)
+        except ValueError as exc:
+            raise ValueError(f'非法对账日期：{date}（格式须为 YYYY-MM-DD）。') from exc
+        target_dates = {ds}
+    bind_engine = Session.kw.get('bind') or db_engine
+    res = run_readonly_v3_parity(
+        bind_engine,
+        owner_filter=owner,
+        target_dates=target_dates,
+        scope=eff_scope,
+        backups_dir=PRIVATE / 'backups',
+    )
+    record_parity_result(owner, res, is_close_check=(eff_scope == 'close_day'), close_date=(ds if eff_scope == 'close_day' else None))
+    return {**res, 'monitor': get_parity_monitor_status(owner)}
 
 
 @workspace_router.post('/api/system/v3-sync')
 def api_system_v3_sync():
     from .v3_relational import backfill_all_v3_tables, verify_v3_parity
+    from .v3_parity_tracker import get_parity_monitor_status, record_parity_result
     owner = require_active_owner()
     with Session.begin() as s:
         synced = backfill_all_v3_tables(s, owner_filter=owner, include_backups_dir=PRIVATE / 'backups')
-        parity = verify_v3_parity(s, owner_filter=owner)
-        s.add(Audit(action='v3_sync', target=owner, details={'ok': parity.get('ok'), 'diffs': len(parity.get('diffs') or [])}))
-    return {'ok': bool(parity.get('ok')), 'synced': synced, 'parity': parity}
+        parity = verify_v3_parity(s, owner_filter=owner, backups_dir=PRIVATE / 'backups')
+        s.add(Audit(action='v3_sync', target=owner, details={'ok': parity.get('ok'), 'status': parity.get('status'), 'diffs': parity.get('total_diff_count', len(parity.get('diffs') or []))}))
+    record_parity_result(owner, parity)
+    return {'ok': bool(parity.get('ok')), 'synced': synced, 'parity': {**parity, 'monitor': get_parity_monitor_status(owner)}}
 
 
 import threading as _threading  # noqa: E402
@@ -1545,3 +1636,4 @@ app.include_router(trade_import_router,dependencies=local_access)
 app.include_router(fx_router,dependencies=local_access)
 app.include_router(calendar_router,dependencies=local_access)
 app.include_router(portfolio_live_router,dependencies=local_access)
+app.include_router(ingestion_router,dependencies=local_access)

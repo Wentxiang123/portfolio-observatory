@@ -217,7 +217,8 @@ def test_frontend_tanstack_query_and_no_global_15s_poll():
     main_tsx = (ROOT / 'apps' / 'web' / 'src' / 'main.tsx').read_text(encoding='utf-8')
     assert 'QueryClientProvider' in main_tsx
     app_tsx = (ROOT / 'apps' / 'web' / 'src' / 'App.tsx').read_text(encoding='utf-8')
+    trades_center_tsx = (ROOT / 'apps' / 'web' / 'src' / 'features' / 'trades' / 'TradesCenter.tsx').read_text(encoding='utf-8')
     assert '15000' not in app_tsx
-    assert 'TradesPage' in app_tsx
+    assert 'TradesCenter' in app_tsx and 'TradesPage' in trades_center_tsx
     assert 'SystemStatusPage' in app_tsx
     assert 'invalidatePortfolioQueries' in app_tsx

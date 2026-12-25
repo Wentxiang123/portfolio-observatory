@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../api'
 import { Card, Empty, Icon } from '../app/shared'
 import {
@@ -68,6 +68,9 @@ type ImportCenterProps = {
   error: string
   importPlatform: string
   importCurrency: string
+  focusBatchId?: string | null
+  onClearFocusBatch?: () => void
+  onInspectBatchTrades?: (batchId: string) => void
   onChangePlatform: (platform: string) => void
   onChangeCurrency: (currency: string) => void
   onUpload: (file?: File, opts?: ImportUploadOptions) => Promise<ImportUploadResult | null>
@@ -86,6 +89,9 @@ export function ImportCenter({
   error,
   importPlatform,
   importCurrency,
+  focusBatchId = null,
+  onClearFocusBatch,
+  onInspectBatchTrades,
   onChangePlatform,
   onChangeCurrency,
   onUpload,
@@ -116,10 +122,28 @@ export function ImportCenter({
   const [uploadCommitMode, setUploadCommitMode] = useState<'auto' | 'record_only' | 'ledger'>('auto')
   const [autoCommitOnUpload, setAutoCommitOnUpload] = useState(false)
   const [showAdvancedUpload, setShowAdvancedUpload] = useState(false)
+  const selectedIdRef = useRef<string | null>(null)
+  const focusBatchIdRef = useRef<string | null>(focusBatchId)
+  const focusReqIdRef = useRef(0)
+  const detailReqIdRef = useRef(0)
+  const openedByFocusRef = useRef<string | null>(null)
+  const prevFocusPropRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    selectedIdRef.current = selected?.id ?? null
+  }, [selected])
+
+  useEffect(() => {
+    focusBatchIdRef.current = focusBatchId
+  }, [focusBatchId])
 
   const reviewUnit = selected?.currency ?? importCurrency
 
-  function openBatch(b: Batch, skipReason = '') {
+  const openBatch = useCallback((b: Batch, skipReason = '', fromFocus = false) => {
+    const reqId = ++detailReqIdRef.current
+    const targetId = b.id
+    selectedIdRef.current = targetId
+    openedByFocusRef.current = fromFocus ? targetId : null
     setSelected(b)
     setRows((b.payload.rows ?? []).map((r) => ({ ...r })))
     setTimestampRows(b.timestamp_rows ?? [])
@@ -140,13 +164,84 @@ export function ImportCenter({
       b.payload.statement_summary?.parser === 'moomoo_english_pdf' ? 'record_only' : 'ledger',
     )
     if (!b.timestamp_rows) {
-      void api<Batch>(`/batches/${b.id}`)
+      void api<Batch>(`/batches/${encodeURIComponent(targetId)}`)
         .then((detail) => {
+          // Guard against stale response overwriting a different batch or reopening after close!
+          if (detailReqIdRef.current !== reqId || selectedIdRef.current !== targetId) return
           setTimestampRows(detail.timestamp_rows ?? [])
         })
         .catch(() => {})
     }
-  }
+  }, [uploadTzIana])
+
+  const closeBatchModal = useCallback((clearUrl = true) => {
+    detailReqIdRef.current += 1
+    focusReqIdRef.current += 1
+    selectedIdRef.current = null
+    openedByFocusRef.current = null
+    setSelected(null)
+    if (clearUrl && focusBatchIdRef.current) {
+      onClearFocusBatch?.()
+    }
+  }, [onClearFocusBatch])
+
+  // Auto-open/close batch modal strictly synchronized with `#trades?tab=imports&batch_id=<id>` & browser Back/Forward!
+  useEffect(() => {
+    let cancelled = false
+    const prevFocus = prevFocusPropRef.current
+    prevFocusPropRef.current = focusBatchId
+
+    if (!focusBatchId) {
+      focusReqIdRef.current += 1
+      // Browser navigated back/forward to clear `batch_id`: close modal if opened by that deep link!
+      if (prevFocus && openedByFocusRef.current === prevFocus) {
+        detailReqIdRef.current += 1
+        selectedIdRef.current = null
+        openedByFocusRef.current = null
+        void Promise.resolve().then(() => {
+          if (!cancelled) setSelected(null)
+        })
+      }
+      return () => {
+        cancelled = true
+      }
+    }
+
+    if (selectedIdRef.current === focusBatchId && openedByFocusRef.current === focusBatchId) return
+    const reqId = ++focusReqIdRef.current
+    const targetId = focusBatchId
+    const hit = batches.find((b) => b.id === targetId)
+    if (hit) {
+      void Promise.resolve().then(() => {
+        if (cancelled || focusReqIdRef.current !== reqId || focusBatchIdRef.current !== targetId) return
+        openBatch(hit, '', true)
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+    void api<Batch>(`/batches/${encodeURIComponent(targetId)}`)
+      .then((detail) => {
+        if (cancelled || focusReqIdRef.current !== reqId || focusBatchIdRef.current !== targetId) return
+        if (detail?.id === targetId) openBatch(detail, '', true)
+      })
+      .catch(() => {
+        if (cancelled || focusReqIdRef.current !== reqId || focusBatchIdRef.current !== targetId) return
+        onClearFocusBatch?.()
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [focusBatchId, batches, openBatch, onClearFocusBatch])
+
+  useEffect(() => {
+    if (!selected) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) closeBatchModal()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selected, busy, closeBatchModal])
 
   async function handleFileSelect(file?: File) {
     if (!file) return
@@ -216,11 +311,11 @@ export function ImportCenter({
       setReviewSkipNote(updated.preview_error || '保存后仍存在待核对问题，请先处理后再确认入账。')
       return
     }
-    await api(`/batches/${selected.id}/commit`, {
+    await api(`/batches/${encodeURIComponent(selected.id)}/commit`, {
       version: updated.version,
       mode: reviewCommitMode,
     })
-    setSelected(null)
+    closeBatchModal(false)
     setRows([])
     setTimestampRows([])
     setPreview(null)
@@ -435,6 +530,15 @@ export function ImportCenter({
                     重试
                   </button>
                 )}
+                {onInspectBatchTrades && ['committed', 'retracted'].includes(b.status) && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => onInspectBatchTrades(b.id)}
+                  >
+                    查看交易记录
+                  </button>
+                )}
                 <button
                   className="secondary"
                   disabled={['queued', 'parsing'].includes(b.status)}
@@ -489,7 +593,7 @@ export function ImportCenter({
                 <span className="eyebrow">REVIEW BEFORE POSTING</span>
                 <h2>{selected.filename}</h2>
               </div>
-              <button className="close" onClick={() => setSelected(null)} aria-label="关闭核对">
+              <button className="close" onClick={() => closeBatchModal(true)} aria-label="关闭核对">
                 ×
               </button>
             </div>
@@ -519,6 +623,19 @@ export function ImportCenter({
                 >
                   打开原始凭证 ↗
                 </a>
+                {onInspectBatchTrades && ['committed', 'retracted'].includes(selected.status) && (
+                  <button
+                    type="button"
+                    className="text-button"
+                      onClick={() => {
+                        const bid = selected.id
+                        closeBatchModal(false)
+                        onInspectBatchTrades(bid)
+                      }}
+                  >
+                    查看关联交易 ↗
+                  </button>
+                )}
               </div>
               {selected.payload.notes?.map((n) => (
                 <p className="info-note" key={n}>
@@ -927,8 +1044,9 @@ export function ImportCenter({
                   onClick={() =>
                     confirmRetract
                       ? void act(async () => {
-                          await api(`/batches/${selected.id}/retract`, { version: selected.version })
-                          setSelected(null)
+                          await api(`/batches/${encodeURIComponent(selected.id)}/retract`, { version: selected.version })
+                          // Clear URL `batch_id` before reload so the retracted modal never re-opens!
+                          closeBatchModal(true)
                           setRows([])
                           setPreview(null)
                           onRetractResetAudit()
@@ -945,7 +1063,7 @@ export function ImportCenter({
                 <span className="muted">核对 → 预览 → 入账</span>
               )}
               <div>
-                <button className="secondary" onClick={() => setSelected(null)}>
+                <button className="secondary" onClick={() => closeBatchModal(true)}>
                   关闭
                 </button>
                 {['review', 'failed'].includes(selected.status) && (
@@ -988,11 +1106,11 @@ export function ImportCenter({
                         }
                         onClick={() =>
                           void act(async () => {
-                            await api(`/batches/${selected.id}/commit`, {
+                            await api(`/batches/${encodeURIComponent(selected.id)}/commit`, {
                               version: selected.version,
                               mode: reviewCommitMode,
                             })
-                            setSelected(null)
+                            closeBatchModal(false)
                             setRows([])
                             setPreview(null)
                             setReviewSkipNote('')

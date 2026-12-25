@@ -87,6 +87,7 @@ function todayIso(): string {
 export function DcaPlanDrawer({
   assets,
   initialTab = 'pending',
+  inline = false,
   onClose,
   onChanged,
   onNotice,
@@ -94,6 +95,7 @@ export function DcaPlanDrawer({
 }: {
   assets: PortfolioAsset[]
   initialTab?: 'pending' | 'in_transit' | 'plans'
+  inline?: boolean
   onClose: () => void
   onChanged: () => Promise<void>
   onNotice: (msg: string) => void
@@ -115,6 +117,7 @@ export function DcaPlanDrawer({
 
   // Create form state
   const [targetKey, setTargetKey] = useState(() => assets[0]?.key || '')
+  const effectiveTargetKey = targetKey || assets[0]?.key || ''
   const [amount, setAmount] = useState('500')
   const [frequency, setFrequency] = useState<'daily' | 'weekly' | 'biweekly' | 'monthly'>('weekly')
   const [dayOfWeek, setDayOfWeek] = useState(0)
@@ -154,8 +157,8 @@ export function DcaPlanDrawer({
   )
 
   const selectedAsset = useMemo(
-    () => assets.find((a) => a.key === targetKey) ?? assets[0] ?? null,
-    [assets, targetKey],
+    () => assets.find((a) => a.key === effectiveTargetKey) ?? assets[0] ?? null,
+    [assets, effectiveTargetKey],
   )
 
   async function handleScan() {
@@ -330,23 +333,27 @@ export function DcaPlanDrawer({
     }
   }
 
-  return (
-    <div className="market-drawer-backdrop" onClick={() => !busy && onClose()}>
-      <aside
-        className="market-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-label="定投计划管理"
-        onClick={(e) => e.stopPropagation()}
-      >
+  useEffect(() => {
+    if (inline) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [inline, busy, onClose])
+
+  const content = (
+    <>
         <div className="market-drawer-header">
           <div>
             <span className="eyebrow">DCA PLANS · AUTO SCHEDULE &amp; CONFIRM</span>
             <h2>定投计划与待确认队列</h2>
           </div>
-          <button type="button" className="close" aria-label="关闭定投抽屉" disabled={busy} onClick={onClose}>
-            ×
-          </button>
+          {!inline && (
+            <button type="button" className="close" aria-label="关闭定投抽屉" disabled={busy} onClick={onClose}>
+              ×
+            </button>
+          )}
         </div>
 
         <div className="market-drawer-controls">
@@ -536,7 +543,7 @@ export function DcaPlanDrawer({
               <div className="mapping-grid">
                 <label>
                   目标标的
-                  <select value={targetKey} onChange={(e) => setTargetKey(e.target.value)}>
+                  <select value={effectiveTargetKey} onChange={(e) => setTargetKey(e.target.value)}>
                     {assets.map((a) => (
                       <option key={a.key} value={a.key}>
                         {a.symbol} ({a.currency} · {a.market || a.asset_type})
@@ -648,6 +655,27 @@ export function DcaPlanDrawer({
             )}
           </div>
         )}
+    </>
+  )
+
+  if (inline) {
+    return (
+      <section className="panel-card dca-inline-panel" aria-label="定投计划管理">
+        {content}
+      </section>
+    )
+  }
+
+  return (
+    <div className="market-drawer-backdrop" onClick={() => !busy && onClose()}>
+      <aside
+        className="market-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="定投计划管理"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {content}
       </aside>
     </div>
   )

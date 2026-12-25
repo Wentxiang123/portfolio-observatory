@@ -961,7 +961,8 @@ def _normalize_preview_rows(
         raw_price = _parse_decimal(rec.get('price'))
         raw_amount = _parse_decimal(rec.get('amount'))
         raw_fee = _parse_decimal(rec.get('fee'))
-        fee = abs(raw_fee) if raw_fee is not None else Decimal(0)
+        fee_missing = raw_fee is None
+        fee = abs(raw_fee) if raw_fee is not None else None
 
         action_type, skip_reason = _parse_action_type(
             rec.get('action'),
@@ -987,7 +988,8 @@ def _normalize_preview_rows(
                 'quantity': decimal_text(abs(raw_qty)) if raw_qty is not None else None,
                 'price': decimal_text(abs(raw_price)) if raw_price is not None else None,
                 'amount': decimal_text(abs(raw_amount)) if raw_amount is not None else None,
-                'fee': decimal_text(fee),
+                'fee': decimal_text(fee) if fee is not None else None,
+                'fee_missing': fee_missing,
                 'note': str(rec.get('note') or '').strip(),
                 'external_ref': str(rec.get('external_ref') or '').strip(),
                 'matched_holding': None,
@@ -1003,14 +1005,25 @@ def _normalize_preview_rows(
         if action_type is None:
             issues.append(f'无法识别买卖方向（原值：{rec.get("action") or "空"}）')
 
-        occurred_dt = _parse_occurred_at(
+        # M1a shared canonical time parsing: NEVER fabricate 15:00 on date-only, NEVER rewrite explicit Z/±HH:MM!
+        from .ingestion.time_fee import parse_canonical_timestamp as _parse_canon_ts
+        ts_meta = _parse_canon_ts(
             rec.get('occurred_at'),
-            rec.get('trade_date'),
-            rec.get('trade_clock'),
-            default_tz,
+            raw_date=rec.get('trade_date'),
+            raw_clock=rec.get('trade_clock'),
+            tz_spec=getattr(default_tz, 'key', None) or str(default_tz),
         )
-        if occurred_dt is None:
+        occurred_dt: datetime | None = None
+        if ts_meta['dst_issue']:
+            issues.append(f'时间异常（{ts_meta["dst_issue"]}：{ts_meta["raw_occurred_at"]}）')
+        elif ts_meta['time_precision'] == 'date':
+            issues.append(f'仅有日期（{ts_meta["raw_occurred_at"]}），系统不编造 15:00；请补充具体时刻与时区后再入账')
+        elif ts_meta['occurred_at_utc'] is not None:
+            occurred_dt = ts_meta['occurred_at_utc'].astimezone(BJ_TZ)
+        else:
             issues.append('无法识别交易时间')
+        if fee_missing:
+            warnings.append('费用缺失（未视作 0，请核对是否明确为零或补填）')
 
         qty_abs = abs(raw_qty) if raw_qty is not None and raw_qty != 0 else None
         price_abs = abs(raw_price) if raw_price is not None and raw_price > 0 else None
@@ -1085,21 +1098,28 @@ def _normalize_preview_rows(
         if not note and rec.get('name'):
             note = str(rec.get('name')).strip()[:120]
 
-        # Duplicate check
+        # M1a canonical duplicate check:
+        # - With reliable `external_ref`: exact match strictly on ref+symbol+currency+action (different refs in same minute BOTH kept!).
+        # - Without `external_ref`: suspected hint ONLY (NEVER auto-skip / auto-merge on minute + equal amount!).
         fp: str | None = None
         is_duplicate = False
+        suspected_duplicate = False
         if not issues and occurred_dt and action_type and resolved_qty is not None and resolved_price is not None and resolved_amount is not None:
             fp = _build_fingerprint(sym, cur, action_type, occurred_dt, resolved_qty, resolved_price, resolved_amount, ext_ref)
-            fp_content = _build_fingerprint(sym, cur, action_type, occurred_dt, resolved_qty, resolved_price, resolved_amount, '')
-            if fp in existing_fps or fp_content in existing_fps:
-                is_duplicate = True
-                warnings.append('检测到与已有仓位变动流水重复（默认不勾选，可手动勾选强制导入）')
-            elif fp in seen_in_file or fp_content in seen_in_file:
-                is_duplicate = True
-                warnings.append('与本文件内上方记录重复（默认不勾选）')
+            if ext_ref.strip():
+                if fp in existing_fps:
+                    is_duplicate = True
+                    warnings.append('外部编号与已有仓位变动流水重复（默认不勾选，可手动核对）')
+                elif fp in seen_in_file:
+                    is_duplicate = True
+                    warnings.append('与本文件内上方记录外部编号重复（默认不勾选）')
+                else:
+                    seen_in_file.add(fp)
             else:
+                if fp in existing_fps or fp in seen_in_file:
+                    suspected_duplicate = True
+                    warnings.append('缺少可靠成交号，检测到同分钟同金额疑似重复（仅提示，未自动合并或跳过）')
                 seen_in_file.add(fp)
-                seen_in_file.add(fp_content)
 
         if eff_mkt == 'FUND_CN' and occurred_dt is not None:
             nav_d = compute_fund_cn_nav_date(occurred_dt)
@@ -1131,10 +1151,15 @@ def _normalize_preview_rows(
             'asset_key': asset_key,
             'action_type': action_type or default_buy_action,
             'occurred_at': occurred_dt.astimezone(BJ_TZ).isoformat() if occurred_dt else None,
+            'raw_occurred_at': ts_meta['raw_occurred_at'],
+            'has_explicit_tz': ts_meta['has_explicit_tz'],
+            'time_precision': ts_meta['time_precision'],
             'quantity': decimal_text(resolved_qty) if resolved_qty is not None else None,
             'price': decimal_text(resolved_price) if resolved_price is not None else None,
             'amount': decimal_text(resolved_amount) if resolved_amount is not None else None,
-            'fee': decimal_text(fee),
+            'fee': decimal_text(fee) if fee is not None else None,
+            'fee_missing': fee_missing,
+            'suspected_duplicate': suspected_duplicate,
             'note': note[:300],
             'external_ref': ext_ref[:120],
             'matched_holding': matched_label,
@@ -1250,7 +1275,8 @@ class ImportCommitRow(BaseModel):
     quantity: Nonnegative | None = None
     price: Positive | None = None
     amount: Nonnegative | None = None
-    fee: Nonnegative = Decimal('0')
+    fee: Nonnegative | None = None
+    fee_missing: bool = False
     note: str = Field(default='', max_length=300)
     external_ref: str = Field(default='', max_length=120)
 
@@ -1283,6 +1309,11 @@ def commit_imported_actions(session, owner: str, body: ImportCommitRequest) -> d
             note_text = f'导入自 {body.file_name[:80]}'
 
         if body.apply_to_holdings:
+            if row.fee is None or row.fee_missing:
+                raise HTTPException(
+                    422,
+                    f'第 {row.row_no} 行（{row.symbol}）：费用缺失（未视作 0），请先补填费用或明确填 0。',
+                )
             action_input = PositionActionInput(
                 account_id=row.account_id,
                 asset_key=row.asset_key,
@@ -1323,7 +1354,8 @@ def commit_imported_actions(session, owner: str, body: ImportCommitRequest) -> d
             sym = row.symbol.upper()
             mkt = (row.market or '').strip().upper()
             msym = (row.market_symbol or '').strip().upper()
-            fee = row.fee or Decimal(0)
+            fee_missing = bool(row.fee is None or row.fee_missing)
+            fee = None if fee_missing else row.fee
             target_account_id = row.account_id
             if not target_account_id:
                 snaps = latest_snapshots(session)
@@ -1337,11 +1369,14 @@ def commit_imported_actions(session, owner: str, body: ImportCommitRequest) -> d
                     disc = source_free_discriminator(row.asset_type, mkt, msym, sym, cur)
                     target_account_id = unassigned_account_id(cur, disc)
 
-            ext_flow = Decimal(0)
-            if row.action_type == 'buy_external':
-                ext_flow = amount + fee
-            elif row.action_type == 'sell_withdraw':
-                ext_flow = -max(Decimal(0), amount - fee)
+            if fee_missing:
+                ext_flow: Decimal | None = None
+            else:
+                ext_flow = Decimal(0)
+                if row.action_type == 'buy_external':
+                    ext_flow = amount + fee
+                elif row.action_type == 'sell_withdraw':
+                    ext_flow = -max(Decimal(0), amount - fee)
 
             nav_date_str = compute_fund_cn_nav_date(row.occurred_at).isoformat() if mkt == 'FUND_CN' else None
             doc = {
@@ -1359,9 +1394,11 @@ def commit_imported_actions(session, owner: str, body: ImportCommitRequest) -> d
                 'quantity': decimal_text(qty),
                 'price': decimal_text(price),
                 'amount': decimal_text(amount),
-                'fee': decimal_text(fee),
+                'fee': decimal_text(fee) if fee is not None else None,
+                'fee_missing': fee_missing,
                 'cash_delta': '0',
-                'external_flow': decimal_text(ext_flow),
+                'external_flow': decimal_text(ext_flow) if ext_flow is not None else None,
+                'external_flow_incomplete': fee_missing,
                 'realized_pnl': None,
                 'prev_snapshot_id': None,
                 'snapshot_id': None,

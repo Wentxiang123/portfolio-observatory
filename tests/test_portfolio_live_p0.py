@@ -2,12 +2,75 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
+import threading
+import time
 from uuid import uuid4
 
-from test_api import client, isolated_uploads
-from app import fx as fx_mod, pnl_calendar, portfolio_live, position_events
+import pytest
+
+from test_api import client as _base_client, isolated_uploads
+from app import fx as fx_mod, live_quote_engine, pnl_calendar, portfolio_live, position_events
 from app.db import Session, Setting
 from app.pnl_calendar import BJ_TZ
+
+_BG_THREAD_PREFIXES = ('live-sample-', 'live-integrity-', 'live-wake-retry-', 'feeder-review-', 'live-yf', 'live-ot')
+
+
+def _clear_all_live_caches() -> None:
+    """Clear ALL in-memory live/calendar/quote caches so tests never leak stale quotes across runs."""
+    with portfolio_live._QUOTE_CACHE_LOCK:
+        portfolio_live._QUOTE_CACHE.clear()
+        portfolio_live._LAST_TRUSTED_QUOTES.clear()
+    with portfolio_live._WAKE_LOCK:
+        portfolio_live._WAKE_RETRY_STEP.clear()
+        portfolio_live._LAST_QUOTE_OUTAGE.clear()
+    with portfolio_live._INTEGRITY_LOCK:
+        portfolio_live._LAST_INTEGRITY_DAY.clear()
+    pnl_calendar._YAHOO_EVENTS_CACHE.clear()
+    pnl_calendar._PINGZHONG_CACHE.clear()
+    pnl_calendar._YAHOO_DAILY_CLOSE_CACHE.clear()
+    live_quote_engine.LIVE_QUOTE_HUB.clear()
+
+
+def _drain_live_background_threads(timeout_s: float = 20.0) -> None:
+    """Wait for all background live/integrity/feeder threads to exit before schema drop_all."""
+    live_quote_engine.stop_live_engine(timeout=5.0)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        alive = [
+            t for t in threading.enumerate()
+            if t is not threading.current_thread()
+            and t.is_alive()
+            and t.name.startswith(_BG_THREAD_PREFIXES)
+        ]
+        if not alive:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f'Background live threads did not exit before schema teardown: {[t.name for t in alive]}'
+            )
+        for t in alive:
+            t.join(timeout=min(remaining, 1.0))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_state():
+    _drain_live_background_threads()
+    _clear_all_live_caches()
+    try:
+        yield
+    finally:
+        _clear_all_live_caches()
+
+
+@pytest.fixture
+def client(_base_client):
+    try:
+        yield _base_client
+    finally:
+        # Strictly drain background DB threads BEFORE `_base_client` calls `Base.metadata.drop_all(isolated)`!
+        _drain_live_background_threads()
 
 
 def _seed_fx(day_open: date, day_close: date, cny_open: str, cny_close: str, myr_open: str = '4.40', myr_close: str = '4.45'):

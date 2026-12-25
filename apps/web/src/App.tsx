@@ -7,16 +7,21 @@ import { GridComponent, TooltipComponent, GraphicComponent } from 'echarts/compo
 import { CanvasRenderer } from 'echarts/renderers'
 import './App.css'
 import { CurrencyPanels } from './CurrencyPanels'
-import { HoldingLinkControl } from './HoldingLinkControl'
-import { TotalAssetsCard } from './TotalAssetsCard'
 import { invalidatePortfolioQueries, qk, queryClient } from './queries'
 import { api } from './api'
+import { apiGet } from './api/typed'
+import type { SystemStatusResp } from './SystemStatusPage'
 import {
   buildHashUrl,
   NAV_ITEMS,
-  parseHashRoute,
+  parseHashState,
+  resolveNavRoute,
   resolveRouteTitle,
+  resolveSettingsTab,
+  resolveTradesTab,
   type RouteId,
+  type SettingsTab,
+  type TradesTab,
 } from './app/router'
 import { Card, Empty, Icon } from './features/app/shared'
 import {
@@ -30,15 +35,12 @@ import {
   type Row,
 } from './features/app/constants'
 import {
-  ASSET_TYPE_LABELS,
   COMMON_CURRENCIES,
-  PROFIT_KIND_LABELS,
   convertCurrencyAmount,
   divideExactDecimalStrings,
   formatDateTime,
   formatFlexibleNumber,
   formatPct,
-  sourceDisplayLabel,
   sumExactDecimalStrings,
   type Account,
   type FxRates,
@@ -50,6 +52,8 @@ import {
   resolveAssetDisplay,
   type ResearchProfile,
 } from './researchProfiles'
+import { OverviewPage } from './features/overview/OverviewPage'
+import { TradesCenter } from './features/trades/TradesCenter'
 
 echarts.use([BarChart, PieChart, GridComponent, TooltipComponent, GraphicComponent, CanvasRenderer])
 function ReactECharts(props: Omit<React.ComponentProps<typeof ReactEChartsCore>, 'echarts'>) {
@@ -58,9 +62,6 @@ function ReactECharts(props: Omit<React.ComponentProps<typeof ReactEChartsCore>,
 
 import type { ImportUploadOptions, ImportUploadResult } from './features/imports/ImportCenter'
 
-const ImportCenter = lazy(() =>
-  import('./features/imports/ImportCenter').then((m) => ({ default: m.ImportCenter })),
-)
 const ManualHoldingsManager = lazy(() =>
   import('./ManualHoldingsManager').then((m) => ({ default: m.ManualHoldingsManager })),
 )
@@ -69,7 +70,6 @@ const PnlCalendar = lazy(() => import('./PnlCalendar').then((m) => ({ default: m
 const PortfolioInsights = lazy(() =>
   import('./PortfolioInsights').then((m) => ({ default: m.PortfolioInsights })),
 )
-const TradesPage = lazy(() => import('./TradesPage').then((m) => ({ default: m.TradesPage })))
 const SystemStatusPage = lazy(() =>
   import('./SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })),
 )
@@ -126,15 +126,33 @@ function App() {
   const [today] = useState(() =>
     new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }),
   )
-  const [page, setPage] = useState<RouteId>(() => parseHashRoute(window.location.hash))
+  const [greeting] = useState(() => {
+    const h = new Date().getHours()
+    if (h < 6) return '夜深了，早点休息'
+    if (h < 12) return '早上好'
+    if (h < 18) return '下午好'
+    return '晚上好'
+  })
+  const [hashState, setHashState] = useState(() => parseHashState(window.location.hash))
+  const page = hashState.route
+  const navRoute = resolveNavRoute(page)
+  const tradesTab = resolveTradesTab(page, hashState.query)
+  const settingsTab = resolveSettingsTab(hashState.query)
+  const tradeFilterStatus = hashState.query.get('status') || undefined
+  const focusBatchId = hashState.query.get('batch_id') || null
+  const focusSourceId = hashState.query.get('source_id') || null
   useEffect(() => {
-    const onHash = () => setPage(parseHashRoute(window.location.hash))
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
+    const sync = () => setHashState(parseHashState(window.location.hash))
+    window.addEventListener('hashchange', sync)
+    window.addEventListener('popstate', sync)
+    return () => {
+      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', sync)
+    }
   }, [])
   useEffect(() => {
-    document.title = resolveRouteTitle(page)
-  }, [page])
+    document.title = resolveRouteTitle(page, hashState.query)
+  }, [page, hashState.query])
 
   const [analyticsTab, setAnalyticsTab] = useState<'insights' | 'ledger'>('insights')
   const [insightsCurrency, setInsightsCurrency] = useState('')
@@ -162,6 +180,7 @@ function App() {
     typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '2.0.0',
   )
   const [ownerKey, setOwnerKey] = useState<string>('local')
+  const [ownerReady, setOwnerReady] = useState<boolean>(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
@@ -177,50 +196,99 @@ function App() {
   const [priceCurrency, setPriceCurrency] = useState('USD')
   const [priceAccount, setPriceAccount] = useState('')
 
-  const navigate = useCallback((next: RouteId) => {
-    setPage(next)
-    const targetHash = buildHashUrl(next)
+  const navigate = useCallback((next: RouteId, params?: Record<string, string | null | undefined>) => {
+    const targetHash = buildHashUrl(next, params)
     if (window.location.hash !== targetHash) {
-      window.history.replaceState(null, '', targetHash)
+      window.history.pushState(null, '', targetHash)
     }
+    setHashState(parseHashState(targetHash))
     setError('')
   }, [])
 
   useEffect(() => {
+    if (!showManualQuoteModal) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) setShowManualQuoteModal(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [showManualQuoteModal, busy])
+
+  useEffect(() => {
+    let active = true
     void api<{ version?: string; owner_fingerprint?: string }>('/health')
       .then((h) => {
+        if (!active) return
         if (h?.version) setAppVersion(h.version)
         if (h?.owner_fingerprint) setOwnerKey(h.owner_fingerprint)
       })
       .catch(() => {
-        /* keep compile-time __APP_VERSION__ fallback */
+        /* keep compile-time __APP_VERSION__ & 'local' fallback so UI never white-screens */
       })
+      .finally(() => {
+        if (active) setOwnerReady(true)
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
-  const needCoreData = page !== 'settings' && page !== 'trades'
+  const isTradesView = navRoute === 'trades'
+  const isImportsView = isTradesView && tradesTab === 'imports'
+  const needDashboard =
+    ownerReady &&
+    (navRoute === 'overview' ||
+      navRoute === 'positions' ||
+      navRoute === 'analytics' ||
+      navRoute === 'news' ||
+      (navRoute === 'settings' && (settingsTab === 'general' || showManualQuoteModal)))
+  const needAccounts =
+    ownerReady && (navRoute === 'overview' || navRoute === 'positions' || navRoute === 'settings')
+  const needBatches = ownerReady && (navRoute === 'overview' || isTradesView)
+  const needProfiles =
+    ownerReady &&
+    (navRoute === 'overview' ||
+      navRoute === 'positions' ||
+      navRoute === 'analytics' ||
+      navRoute === 'calendar' ||
+      navRoute === 'news')
+
   const accountsQuery = useQuery({
     queryKey: qk.accounts(ownerKey),
     queryFn: () => api<Account[]>('/accounts'),
-    enabled: page !== 'trades',
+    enabled: needAccounts,
   })
   const dashboardQuery = useQuery({
     queryKey: qk.dashboard(ownerKey),
     queryFn: () => api<Dashboard>(`/dashboard/${aid}`),
-    enabled: needCoreData,
+    enabled: needDashboard,
   })
   const batchesQuery = useQuery({
     queryKey: qk.batches(ownerKey),
     queryFn: () => api<Batch[]>(`/batches?aid=${aid}`),
-    enabled: needCoreData,
+    enabled: needBatches,
     refetchInterval: (query) =>
-      page === 'upload' && (query.state.data ?? []).some((b) => ['queued', 'parsing'].includes(b.status))
+      isImportsView && (query.state.data ?? []).some((b) => ['queued', 'parsing'].includes(b.status))
         ? 2000
         : false,
   })
   const profilesQuery = useQuery({
     queryKey: qk.profiles(ownerKey),
     queryFn: () => fetchProfilesSnapshot().catch(() => null),
-    enabled: needCoreData,
+    enabled: needProfiles,
+    staleTime: 60_000,
+  })
+  const overviewInTransitQuery = useQuery({
+    queryKey: qk.trades(ownerKey, { status: 'in_transit', page_size: 1 }),
+    queryFn: () => api<{ total?: number }>('/trades/unified?status=in_transit&page_size=1'),
+    enabled: ownerReady && navRoute === 'overview',
+    staleTime: 30_000,
+  })
+  // Share FULL `/system/status` payload under `qk.systemStatus(ownerKey)` so Overview -> Settings reuses cache with ZERO extra request!
+  const overviewStatusHintQuery = useQuery({
+    queryKey: qk.systemStatus(ownerKey),
+    queryFn: () => apiGet<'/api/system/status', SystemStatusResp>('/api/system/status'),
+    enabled: ownerReady && navRoute === 'overview',
     staleTime: 60_000,
   })
 
@@ -230,18 +298,12 @@ function App() {
   const profilesByKey: Record<string, ResearchProfile> = profilesQuery.data?.profiles_by_key ?? {}
   const activeError =
     error ||
-    (needCoreData && dashboardQuery.error instanceof Error ? dashboardQuery.error.message : '')
+    (needDashboard && dashboardQuery.error instanceof Error ? dashboardQuery.error.message : '')
 
   const load = useCallback(async () => {
-    await Promise.all([
-      invalidatePortfolioQueries(ownerKey),
-      accountsQuery.refetch(),
-      dashboardQuery.refetch(),
-      batchesQuery.refetch(),
-      profilesQuery.refetch(),
-    ])
+    await invalidatePortfolioQueries(ownerKey)
     setError('')
-  }, [ownerKey, accountsQuery, dashboardQuery, batchesQuery, profilesQuery])
+  }, [ownerKey])
 
   const act = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true)
@@ -350,6 +412,42 @@ function App() {
   const d = dashboard
   const unit = d?.currency ?? 'USDT'
   const pending = batches.filter((b) => ['review', 'failed'].includes(b.status)).length
+  const inTransitCount = overviewInTransitQuery.data?.total ?? 0
+  const statusHint = overviewStatusHintQuery.data
+  const overviewDiagnosticAlert: { title: string; detail: string } | null = (() => {
+    if (!statusHint) return null
+    if (statusHint.engine?.live_engine_running === false) {
+      return { title: '行情引擎未运行', detail: '实时行情更新已暂停，可在系统诊断中查看详情' }
+    }
+    const mon = statusHint.v3_parity_monitor
+    if (mon?.last_full_status === 'diff') {
+      return {
+        title: `全量核验发现 ${mon.last_full_diff_count ?? 0} 项差异`,
+        detail: '建议前往系统诊断查看定位详情',
+      }
+    }
+    if (mon?.last_close_status === 'diff') {
+      return {
+        title: `收盘核对发现 ${mon.last_close_diff_count ?? 0} 项差异`,
+        detail: '建议前往系统诊断查看定位详情',
+      }
+    }
+    if (mon?.last_incremental_status === 'diff') {
+      return {
+        title: `增量核验发现 ${mon.last_incremental_diff_count ?? 0} 项差异`,
+        detail: '建议前往系统诊断查看定位详情',
+      }
+    }
+    const calAlerts = statusHint.calendar?.alerts ?? []
+    if (calAlerts.length > 0) {
+      const first = calAlerts[0]
+      return {
+        title: first.title || `${first.calendar || first.market || ''} 交易日历提示`,
+        detail: first.message || '请留意官方休市日历覆盖范围',
+      }
+    }
+    return null
+  })()
   const pnlClass = (value: string | null) =>
     value == null ? '' : Number(value) >= 0 ? 'positive' : 'negative'
   const quoteTimes = [
@@ -442,128 +540,6 @@ function App() {
     )
   }
 
-  function holdingOverviewTable(hv: HoldingView) {
-    return (
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>资产 / 来源</th>
-              <th>来源</th>
-              <th>当前市值 / 估值时间</th>
-              <th>收益 / 收益率</th>
-              <th>成本 / 数量</th>
-              <th>行情链接</th>
-            </tr>
-          </thead>
-          <tbody>
-            {hv.positions.map((p) => {
-              const disp = resolveAssetDisplay(p.symbol, p.instrument_key, profilesByKey)
-              return (
-                <tr key={`${p.account_id}:${p.symbol}:${p.source}`} className={p.needs_choice ? 'row-conflict' : ''}>
-                  <td>
-                    <div className="asset-ident">
-                      <span className="asset-symbol">{p.symbol.slice(0, 1)}</span>
-                      <div className="asset-ident-body">
-                        <div className="asset-title-line">
-                          <b>{disp.symbol}</b>
-                          {disp.officialName && disp.officialName !== disp.symbol && (
-                            <span className="official-name">{disp.officialName}</span>
-                          )}
-                        </div>
-                        <small>{sourceDisplayLabel(p)} · {p.currency}</small>
-                        <small>{ASSET_TYPE_LABELS[p.asset_type] ?? p.asset_type}{p.market ? ` · ${p.market}` : ''}</small>
-                      </div>
-                    </div>
-                  </td>
-                  <td>
-                    <span className={`pill ${p.needs_choice ? 'warn' : p.source === 'manual' ? 'green' : ''}`}>
-                      {p.needs_choice ? '待确认' : p.source === 'manual' ? '手填' : '账单'}
-                    </span>
-                  </td>
-                  <td>
-                    <b>{p.value != null ? `${formatFlexibleNumber(p.value, 4)} ${p.currency}` : '—'}</b>
-                    <small>{formatDateTime(p.as_of)}</small>
-                  </td>
-                  <td className={pnlClass(p.profit)}>
-                    {p.profit != null ? signed(p.profit, 2) : '—'}
-                    {p.return != null && <small>{pct(p.return)}</small>}
-                    <small>{PROFIT_KIND_LABELS[p.profit_kind] ?? p.profit_kind}</small>
-                  </td>
-                  <td>
-                    <div>
-                      总成本：{formatFlexibleNumber(p.cost, 4)}
-                      {p.cost != null && p.cost_is_estimated && <span className="est-tag">推算</span>}
-                      {p.cost_conflict && <span className="pill warn compact-pill">冲突</span>}
-                    </div>
-                    {p.avg_cost != null && (
-                      <small>均价：{formatFlexibleNumber(p.avg_cost, 4)}{p.avg_cost_is_estimated ? '（估算）' : ''}</small>
-                    )}
-                    <small>
-                      数量：{p.quantity != null ? `${p.quantity_is_estimated ? '约 ' : ''}${formatFlexibleNumber(p.quantity, 8)}` : '—'}
-                      {p.quantity != null && p.quantity_is_estimated && <span className="est-tag">行情估算</span>}
-                    </small>
-                  </td>
-                  <td>
-                    <HoldingLinkControl
-                      accountId={p.account_id}
-                      symbol={p.symbol}
-                      meta={{
-                        symbol: p.symbol,
-                        asset_type: p.asset_type,
-                        market: p.market,
-                        market_symbol: p.market_symbol,
-                        market_url: p.market_url,
-                        platform: p.platform,
-                        currency: p.currency,
-                      }}
-                      onUpdated={load}
-                      compact
-                    />
-                  </td>
-                </tr>
-              )
-            })}
-            {hv.groups
-              .filter((g) => Number(g.cash) > 0)
-              .map((g) => (
-                <tr key={`cash:${g.currency}`} className="row-cash-position">
-                  <td>
-                    <div className="asset-ident">
-                      <span className="asset-symbol cash-symbol">¥</span>
-                      <div className="asset-ident-body">
-                        <div className="asset-title-line">
-                          <b>{g.currency} 现金</b>
-                          <span className="pill">现金仓位</span>
-                        </div>
-                        <small>{g.manual_cash != null ? '手填现金' : '账本现金'} · {g.currency}</small>
-                        <small>现金 · 计入总仓位与占比</small>
-                      </div>
-                    </div>
-                  </td>
-                  <td>
-                    <span className={`pill ${g.manual_cash != null ? 'green' : ''}`}>
-                      {g.manual_cash != null ? '手填现金' : '账本现金'}
-                    </span>
-                  </td>
-                  <td>
-                    <b>{formatFlexibleNumber(g.cash, 4)} {g.currency}</b>
-                    <small>现金余额</small>
-                  </td>
-                  <td className="muted">—<small>现金无价格波动</small></td>
-                  <td>
-                    <div>可用余额：{formatFlexibleNumber(g.cash, 4)}</div>
-                    <small>账本现金：{formatFlexibleNumber(g.ledger_cash ?? '0', 4)}</small>
-                  </td>
-                  <td className="muted">—</td>
-                </tr>
-              ))}
-          </tbody>
-        </table>
-      </div>
-    )
-  }
-
   function positionsTable() {
     return (
       <div className="table-scroll">
@@ -612,7 +588,7 @@ function App() {
 
   function renderAllocationCard() {
     if (!d) return null
-    const palette = ['#0f4c81', '#0284c7', '#06b6d4', '#0d9488', '#4f46e5', '#6366f1', '#d97706', '#475569']
+    const palette = ['#0d9488', '#f97316', '#eab308', '#0ea5e9', '#f43f5e', '#22c55e', '#8b5cf6', '#64748b']
     const curList = (d.portfolio_insights?.currencies ?? []).filter(
       (c) => c.total_asset_count > 0 || Number(c.cash) > 0,
     )
@@ -690,7 +666,7 @@ function App() {
             </div>
             {chartData.length > 0 ? (
               <div className="allocation">
-                <ReactECharts style={{ height: 220, width: '54%' }} option={{ animation: false, tooltip: { trigger: 'item', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 }, valueFormatter: (v: number) => `${formatFlexibleNumber(v, 2)} ${displayCurrency}` }, series: [{ type: 'pie', radius: ['64%', '84%'], label: { show: false }, itemStyle: { borderColor: '#ffffff', borderWidth: 2.5, borderRadius: 3 }, data: chartData }], graphic: [{ type: 'text', left: 'center', top: '39%', style: { text: `${positionCount}`, font: '700 28px Consolas, "Segoe UI", monospace', fill: '#0f172a' } }, { type: 'text', left: 'center', top: '58%', style: { text: '含现金仓位', fill: '#64748b', font: '600 11px "Segoe UI", sans-serif' } }] }} />
+                <ReactECharts style={{ height: 224, width: '54%' }} option={{ animation: true, animationDuration: 420, animationEasing: 'cubicOut', tooltip: { trigger: 'item', backgroundColor: '#18181b', borderColor: '#27272a', borderWidth: 1, padding: [8, 12], textStyle: { color: '#fafaf9', fontSize: 12, fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif' }, valueFormatter: (v: number) => `${formatFlexibleNumber(v, 2)} ${displayCurrency}` }, series: [{ type: 'pie', radius: ['65%', '86%'], label: { show: false }, emphasis: { scale: true, scaleSize: 6 }, itemStyle: { borderColor: '#ffffff', borderWidth: 3, borderRadius: 5 }, data: chartData }], graphic: [{ type: 'text', left: 'center', top: '38%', style: { text: `${positionCount}`, font: '700 30px "Segoe UI Variable Display", "Noto Sans SC", sans-serif', fill: '#18181b' } }, { type: 'text', left: 'center', top: '59%', style: { text: '含现金仓位', fill: '#6c695f', font: '500 11.5px "Segoe UI Variable Text", "Noto Sans SC", sans-serif' } }] }} />
                 <div className="allocation-legend allocation-legend-scroll">
                   {convertedItems.map((item, idx) => {
                     const weightStr = divideExactDecimalStrings(item.valueStr, grandTotalStr)
@@ -740,7 +716,7 @@ function App() {
           )}
           {chartData.length > 0 ? (
             <div className="allocation">
-              <ReactECharts style={{ height: 220, width: '54%' }} option={{ animation: false, tooltip: { trigger: 'item', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 }, valueFormatter: (v: number) => `${formatFlexibleNumber(v, 4)} ${active.currency}` }, series: [{ type: 'pie', radius: ['64%', '84%'], label: { show: false }, itemStyle: { borderColor: '#ffffff', borderWidth: 2.5, borderRadius: 3 }, data: chartData }], graphic: [{ type: 'text', left: 'center', top: '39%', style: { text: `${positionCount}`, font: '700 28px Consolas, "Segoe UI", monospace', fill: '#0f172a' } }, { type: 'text', left: 'center', top: '58%', style: { text: `${active.currency} 仓位`, fill: '#64748b', font: '600 11px "Segoe UI", sans-serif' } }] }} />
+              <ReactECharts style={{ height: 224, width: '54%' }} option={{ animation: true, animationDuration: 420, animationEasing: 'cubicOut', tooltip: { trigger: 'item', backgroundColor: '#18181b', borderColor: '#27272a', borderWidth: 1, padding: [8, 12], textStyle: { color: '#fafaf9', fontSize: 12, fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif' }, valueFormatter: (v: number) => `${formatFlexibleNumber(v, 4)} ${active.currency}` }, series: [{ type: 'pie', radius: ['65%', '86%'], label: { show: false }, emphasis: { scale: true, scaleSize: 6 }, itemStyle: { borderColor: '#ffffff', borderWidth: 3, borderRadius: 5 }, data: chartData }], graphic: [{ type: 'text', left: 'center', top: '38%', style: { text: `${positionCount}`, font: '700 30px "Segoe UI Variable Display", "Noto Sans SC", sans-serif', fill: '#18181b' } }, { type: 'text', left: 'center', top: '59%', style: { text: `${active.currency} 仓位`, fill: '#6c695f', font: '500 11.5px "Segoe UI Variable Text", "Noto Sans SC", sans-serif' } }] }} />
               <div className="allocation-legend allocation-legend-scroll">
                 {active.assets.map((a) => {
                   const disp = resolveAssetDisplay(a.symbol, a.key, profilesByKey)
@@ -766,7 +742,7 @@ function App() {
         <div className="section-heading"><div><h2>资产分布</h2></div><span className="pill">账本口径 · {unit}</span></div>
         {d.positions.length ? (
           <div className="allocation">
-            <ReactECharts style={{ height: 220, width: '56%' }} option={{ animation: false, tooltip: { trigger: 'item', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 }, valueFormatter: (v: number) => fmt(v, 4) }, series: [{ type: 'pie', radius: ['64%', '84%'], label: { show: false }, itemStyle: { borderColor: '#ffffff', borderWidth: 2.5, borderRadius: 3 }, data: [...d.positions.filter((p) => p.value).map((p, i) => ({ name: `${p.symbol} · ${platformName(p.platform)}`, value: Number(p.value), itemStyle: { color: palette[i % palette.length] } })), { name: '现金', value: Number(d.cash), itemStyle: { color: '#cbd5e1' } }] }], graphic: [{ type: 'text', left: 'center', top: '40%', style: { text: `${d.positions.length}`, font: '700 28px Consolas, "Segoe UI", monospace', fill: '#0f172a' } }, { type: 'text', left: 'center', top: '59%', style: { text: '账本持仓', fill: '#64748b', font: '600 11px "Segoe UI", sans-serif' } }] }} />
+            <ReactECharts style={{ height: 224, width: '56%' }} option={{ animation: true, animationDuration: 420, animationEasing: 'cubicOut', tooltip: { trigger: 'item', backgroundColor: '#18181b', borderColor: '#27272a', borderWidth: 1, padding: [8, 12], textStyle: { color: '#fafaf9', fontSize: 12, fontFamily: '"Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif' }, valueFormatter: (v: number) => fmt(v, 4) }, series: [{ type: 'pie', radius: ['65%', '86%'], label: { show: false }, emphasis: { scale: true, scaleSize: 6 }, itemStyle: { borderColor: '#ffffff', borderWidth: 3, borderRadius: 5 }, data: [...d.positions.filter((p) => p.value).map((p, i) => ({ name: `${p.symbol} · ${platformName(p.platform)}`, value: Number(p.value), itemStyle: { color: palette[i % palette.length] } })), { name: '现金', value: Number(d.cash), itemStyle: { color: '#cbd5e1' } }] }], graphic: [{ type: 'text', left: 'center', top: '39%', style: { text: `${d.positions.length}`, font: '700 30px "Segoe UI Variable Display", "Noto Sans SC", sans-serif', fill: '#18181b' } }, { type: 'text', left: 'center', top: '59%', style: { text: '账本持仓', fill: '#6c695f', font: '500 11.5px "Segoe UI Variable Text", "Noto Sans SC", sans-serif' } }] }} />
             <div className="allocation-legend">{d.positions.map((p, i) => <div key={`${p.source_account_id}:${p.symbol}`}><span><i className="dot" style={{ background: palette[i % palette.length] }} /><span>{p.symbol} · {platformName(p.platform)}</span></span><b>{fmt(p.value)}</b></div>)}<div><span><i className="dot pale" /><span>现金</span></span><b>{fmt(d.cash, 4)}</b></div></div>
           </div>
         ) : (
@@ -861,12 +837,16 @@ function App() {
     <Suspense fallback={<RouteFallback />}>
       <SystemStatusPage
         ownerKey={ownerKey}
+        initialTab={settingsTab}
+        onChangeTab={(next: SettingsTab) =>
+          navigate('settings', next === 'general' ? undefined : { tab: next })
+        }
         onNotice={setNotice}
         onError={setError}
         onOpenManualQuote={() => setShowManualQuoteModal(true)}
         onExportReport={() => void exportReport()}
         canExportReport={Boolean(d?.event_count) && !busy}
-        onOpenImport={() => navigate('upload')}
+        onOpenImport={() => navigate('trades', { tab: 'imports' })}
         onOpenTrades={() => navigate('trades')}
         diagnosticsSlot={
           <div className="panel-card">
@@ -991,14 +971,24 @@ function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><span className="logo-mark">P<span>.</span></span><div>持仓观测站<small>PORTFOLIO</small></div></div>
-        <nav>
+        <div className="brand">
+          <span className="logo-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 64 64" fill="none">
+              <circle cx="47" cy="18" r="6" fill="#34d399" />
+              <path d="M14 43C21 43 24 27 32 27C39 27 40 34 49 21" stroke="#ffffff" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M14 50H49" stroke="#34d399" strokeOpacity="0.55" strokeWidth="4" strokeLinecap="round" />
+            </svg>
+          </span>
+          <div>持仓观测站<small>个人投资笔记</small></div>
+        </div>
+        <nav aria-label="主导航">
           {NAV_ITEMS.map((n) => (
             <button
               key={n.id}
               aria-label={n.title}
+              aria-current={navRoute === n.id ? 'page' : undefined}
               title={n.title}
-              className={page === n.id ? 'nav-active' : ''}
+              className={navRoute === n.id ? 'nav-active' : ''}
               onClick={() => {
                 setFocusAssetKey(null)
                 navigate(n.id)
@@ -1006,29 +996,69 @@ function App() {
             >
               <Icon name={n.id} />
               <span>{n.title}</span>
-              {n.id === 'upload' && pending > 0 && <em>{pending}</em>}
+              {n.id === 'trades' && pending > 0 && <em>{pending}</em>}
             </button>
           ))}
         </nav>
+        <div className="sidebar-note">
+          <span><i className="dot" />本地私密运行</span>
+          <p>数据留在你的电脑里，安心慢慢看。</p>
+        </div>
       </aside>
       <main>
-        <header className="topbar"><span>{NAV_ITEMS.find((n) => n.id === page)?.title}</span><div><span>{today}</span></div></header>
-        <div className="content">
+        <header className="topbar">
+          <span>{NAV_ITEMS.find((n) => n.id === navRoute)?.title}</span>
+          <div>
+            <span className="greeting-pill">{greeting}</span>
+            <span>{today}</span>
+          </div>
+        </header>
+        <div className="content" key={`${navRoute}:${tradesTab}:${settingsTab}`}>
           <div className="page-title">
-            <div><h1>{NAV_ITEMS.find((n) => n.id === page)?.title}</h1></div>
+            <div><h1>{NAV_ITEMS.find((n) => n.id === navRoute)?.title}</h1></div>
           </div>
           {activeError && <div className="toast error" role="alert">{activeError}<button aria-label="关闭错误" onClick={() => setError('')}>×</button></div>}
           {notice && <div className="toast success" role="status">{notice}<button aria-label="关闭提示" onClick={() => setNotice('')}>×</button></div>}
-          {page === 'trades' ? (
+          {!ownerReady ? (
+            <RouteFallback />
+          ) : isTradesView ? (
+            <TradesCenter
+              ownerKey={ownerKey}
+              activeTab={tradesTab}
+              initialStatus={tradeFilterStatus}
+              focusBatchId={focusBatchId}
+              focusSourceId={focusSourceId}
+              pendingBatches={pending}
+              batches={batches}
+              busy={busy}
+              error={error}
+              importPlatform={importPlatform}
+              importCurrency={importCurrency}
+              onSelectTab={(tab: TradesTab, params?: { status?: string; batch_id?: string; source_id?: string }) => {
+                navigate('trades', {
+                  tab: tab === 'records' ? undefined : tab,
+                  status: params?.status,
+                  batch_id: params?.batch_id,
+                  source_id: params?.source_id,
+                })
+              }}
+              onChangePlatform={setImportPlatform}
+              onChangeCurrency={setImportCurrency}
+              onUpload={upload}
+              onOpenQuickImport={() => setShowTradeImportModal(true)}
+              onReload={load}
+              onNotice={setNotice}
+              onError={setError}
+              onOpenPositions={(sym) => openPositions(sym)}
+              onNavigateOverview={() => navigate('overview')}
+              act={act}
+              onRetractResetAudit={() => setAudit([])}
+            />
+          ) : navRoute === 'calendar' ? (
             <Suspense fallback={<RouteFallback />}>
-              <TradesPage
-                ownerKey={ownerKey}
-                onOpenImport={() => navigate('upload')}
-                onOpenPositions={(sym) => openPositions(sym)}
-                onMutated={() => { void invalidatePortfolioQueries(ownerKey) }}
-              />
+              <PnlCalendar profilesByKey={profilesByKey} displayCurrency={displayCurrency} onChangeDisplayCurrency={handleChangeDisplayCurrency} onNotice={setNotice} onError={setError} />
             </Suspense>
-          ) : page === 'settings' ? (
+          ) : navRoute === 'settings' ? (
             renderSettingsContent()
           ) : !d ? (
             <div className="loading">
@@ -1043,10 +1073,10 @@ function App() {
             </div>
           ) : (
             <>
-              {page !== 'upload' && page !== 'news' && page !== 'calendar' && (
+              {navRoute !== 'news' && (
                 <div className="data-strip">
                   <span><i className="dot" />{useHoldingStrip ? <>{positionsStatusText}<b> {hvUnit}</b></> : <>{quoteTimes.length ? `价格时间 ${quoteTimes.join(' / ')} · 已存估值` : '尚未形成完整估值'}<b> {unit}</b></>}</span>
-                  {page === 'analytics' && analyticsTab === 'insights' && !d.positions.length ? (
+                  {navRoute === 'analytics' && analyticsTab === 'insights' && !d.positions.length ? (
                     <button disabled={busy} onClick={() => void act(async () => { await load(); setNotice('已刷新组合透视数据。') })}><Icon name="refresh" size={15} />刷新组合数据</button>
                   ) : (
                     <button disabled={busy || !d.positions.length} onClick={() => void act(async () => { await api('/quotes/refresh', {}); await load(); setNotice('已请求后台行情更新，请留意最新行情时间。') })}><Icon name="refresh" size={15} />更新持仓行情</button>
@@ -1054,74 +1084,29 @@ function App() {
                 </div>
               )}
 
-              {page === 'overview' && d.multi_currency && (
-                <CurrencyPanels data={d} profilesByKey={profilesByKey} displayCurrency={displayCurrency} onChangeDisplayCurrency={handleChangeDisplayCurrency} onRefreshFx={handleRefreshFx} refreshingFx={refreshingFx} onReload={load} onOpenPositions={() => navigate('positions')} />
+              {navRoute === 'overview' && (
+                <OverviewPage
+                  data={d}
+                  accountCount={accounts.length}
+                  pendingBatches={pending}
+                  inTransitCount={inTransitCount}
+                  diagnosticAlert={overviewDiagnosticAlert}
+                  profilesByKey={profilesByKey}
+                  displayCurrency={displayCurrency}
+                  fxRates={d.fx_rates}
+                  refreshingFx={refreshingFx}
+                  allocationCard={renderAllocationCard()}
+                  onChangeDisplayCurrency={handleChangeDisplayCurrency}
+                  onRefreshFx={handleRefreshFx}
+                  onOpenPositions={() => navigate('positions')}
+                  onOpenImports={() => navigate('trades', { tab: 'imports' })}
+                  onOpenInTransit={() => navigate('trades', { status: 'in_transit' })}
+                  onOpenCalendar={() => navigate('calendar')}
+                  onOpenDiagnostics={() => navigate('settings', { tab: 'diagnostics' })}
+                />
               )}
 
-              {page === 'overview' && !d.multi_currency && (
-                <>
-                  {!d.event_count && !d.holding_view?.groups.some((g) => Number(g.cash) > 0) && !d.holding_view?.positions.length && (
-                    <div className="onboarding"><div><span className="eyebrow">START WITH YOUR HOLDINGS</span><h2>{pending ? '你的账单已就绪，核对后即可查看持仓。' : '导入账单或手动录入，建立你的当前持仓视图。'}</h2><p>支持直接录入/粘贴当前市值，也可导入历史账单核对入账。</p></div><div className="action-group"><button className="secondary" onClick={() => navigate('positions')}>手动录入持仓</button><button className="primary" onClick={() => navigate('upload')}>前往导入中心<Icon name="arrow" /></button></div></div>
-                  )}
-                  {d.holding_view ? (
-                    <>
-                      {d.holding_view.positions.some((p) => p.needs_choice) && (
-                        <div className="conflict-banner" role="alert"><div><strong>有 {d.holding_view.positions.filter((p) => p.needs_choice).length} 项持仓同时存在账单与手填记录，待确认来源</strong><p>请前往「我的组合」显式选择采用手填或账单口径。</p></div><button className="secondary" onClick={() => navigate('positions')}>去确认来源 →</button></div>
-                      )}
-                      {d.holding_view.groups.length > 0 && <TotalAssetsCard groups={d.holding_view.groups} fxRates={d.fx_rates} displayCurrency={displayCurrency} onChangeCurrency={handleChangeDisplayCurrency} onRefreshFx={handleRefreshFx} refreshingFx={refreshingFx} />}
-                      {d.holding_view.groups.length > 1 ? (
-                        <>
-                          <div className="currency-grid">{d.holding_view.groups.map((g) => <Card className="currency-card" key={g.currency}><div className="section-heading"><div><h2>{g.currency} 合并总值</h2></div><span className="pill green">{g.count} 项持仓</span></div><strong className="currency-value">{formatFlexibleNumber(g.total_value, 4)} <small>{g.currency}</small></strong><p className="muted">{g.complete ? '估值完整' : '含缺价或待确认项'}</p><dl><div><dt>已选持仓市值</dt><dd>{formatFlexibleNumber(g.market_value, 4)}</dd></div><div><dt>现金</dt><dd>{formatFlexibleNumber(g.cash, 4)}</dd></div></dl></Card>)}</div>
-                          <div className="kpi-grid kpi-grid-3">
-                            <Card className="kpi"><span>账本浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对账本成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
-                            <Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出 ${d.sell_count} 笔` : '暂无卖出'}</small></Card>
-                            <Card className="kpi"><span>账户范围</span><strong>{d.holding_view.groups.length} 种币种</strong><small>按参考汇率汇总</small></Card>
-                          </div>
-                        </>
-                      ) : (
-                        <div className="kpi-grid kpi-grid-3">
-                          <Card className="kpi"><span>账本浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对账本成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card>
-                          <Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出 ${d.sell_count} 笔` : '暂无卖出'}</small></Card>
-                          <Card className="kpi"><span>账户范围</span><strong>{accounts.length || (d.sources?.filter((s) => s.event_count > 0).length ?? 0)} 个账户 · {d.holding_view.groups[0]?.currency ?? unit}</strong><small>已选来源合并</small></Card>
-                        </div>
-                      )}
-                      <Card><div className="section-heading"><div><h2>当前持仓</h2></div><button className="text-button" onClick={() => navigate('positions')}>管理持仓<Icon name="arrow" size={16} /></button></div>{d.holding_view.positions.length ? holdingOverviewTable(d.holding_view) : <Empty title="还没有已选持仓">可在「我的组合」新增或粘贴持仓，或导入账单。</Empty>}</Card>
-                    </>
-                  ) : (
-                    <div className="kpi-grid"><Card className="hero-kpi"><span>账户资产 {d.complete_valuation ? '' : '· 已定价部分'}</span><strong>{fmt(d.known_value)}<small>{unit}</small></strong><div><span>持仓 {d.positions.length} 项</span><span>现金 {fmt(d.cash, 4)}</span></div><div className="decorative-rings" aria-hidden="true" /></Card><Card className="kpi"><span>持仓浮动盈亏</span><strong className={pnlClass(d.unrealized)}>{signed(d.unrealized)}</strong><small>相对当前持仓成本 <b className={pnlClass(d.cost_return)}>{pct(d.cost_return)}</b></small></Card><Card className="kpi"><span>已实现盈亏</span><strong className={pnlClass(d.realized)}>{signed(d.realized)}</strong><small>{d.sell_count ? `卖出记录 ${d.sell_count} 笔 · 移动加权成本` : '尚无卖出 · 不计算交易胜率'}</small></Card><Card className="kpi"><span>账户范围</span><strong>{d.sources?.filter((s) => s.event_count > 0).length ?? 0} 个平台来源</strong><small>统一管理 · 按原始计价币展示</small></Card></div>
-                  )}
-                  <div className="dashboard-grid">
-                    {renderAllocationCard()}
-                    <Card><div className="section-heading"><div><h2>买入贡献</h2></div><div className="action-group"><button className="text-button" onClick={() => navigate('analytics')}>查看分析<Icon name="arrow" size={16} /></button></div></div>{d.contributions.length ? <ReactECharts style={{ height: 230 }} option={{ animation: false, grid: { left: 74, right: 62, top: 14, bottom: 26 }, tooltip: { trigger: 'axis', backgroundColor: '#0b1628', borderColor: '#1e3a5f', borderWidth: 1, textStyle: { color: '#f8fafc', fontSize: 12 } }, xAxis: { type: 'value', axisLabel: { color: '#64748b', fontFamily: 'Consolas, monospace', fontSize: 11 }, splitLine: { lineStyle: { color: '#e2e8f0', type: 'dashed' } } }, yAxis: { type: 'category', data: d.contributions.map((r) => new Date(r.occurred_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })), axisTick: { show: false }, axisLine: { lineStyle: { color: '#cbd5e1' } }, axisLabel: { color: '#475569', fontFamily: 'Consolas, monospace', fontSize: 10.5 } }, series: [{ type: 'bar', data: d.contributions.map((r) => ({ value: Number(r.pnl), itemStyle: { color: Number(r.pnl) >= 0 ? '#059669' : '#e11d48', borderRadius: Number(r.pnl) >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4] } })), barMaxWidth: 18, label: { show: true, position: 'right', formatter: (p: { value: number }) => signed(p.value, 3), color: '#0f172a', fontFamily: 'Consolas, monospace', fontWeight: 600, fontSize: 11 } }] }} /> : <Empty title="暂无可归因买入记录" />}</Card>
-                  </div>
-                  {attribution()}
-                  {!d.holding_view && <Card><div className="section-heading"><h2>我的持仓</h2><button className="text-button" onClick={() => navigate('positions')}>全部持仓<Icon name="arrow" size={16} /></button></div>{d.positions.length ? positionsTable() : <Empty title="还没有已入账持仓" />}</Card>}
-                </>
-              )}
-
-              {page === 'upload' && (
-                <Suspense fallback={<RouteFallback />}>
-                  <ImportCenter
-                    batches={batches}
-                    busy={busy}
-                    error={error}
-                    importPlatform={importPlatform}
-                    importCurrency={importCurrency}
-                    onChangePlatform={setImportPlatform}
-                    onChangeCurrency={setImportCurrency}
-                    onUpload={upload}
-                    onOpenQuickImport={() => setShowTradeImportModal(true)}
-                    onReload={load}
-                    onNotice={setNotice}
-                    onNavigateTrades={() => navigate('trades')}
-                    onNavigateOverview={() => navigate('overview')}
-                    act={act}
-                    onRetractResetAudit={() => setAudit([])}
-                  />
-                </Suspense>
-              )}
-
-              {page === 'positions' && (
+              {navRoute === 'positions' && (
                 <Suspense fallback={<RouteFallback />}>
                   {d.holding_view ? (
                     <ManualHoldingsManager accounts={accounts} holdingView={d.holding_view} ledgerPositions={d.positions} profilesByKey={profilesByKey} portfolioInsights={d.portfolio_insights} fxRates={d.fx_rates} displayCurrency={displayCurrency} onChangeDisplayCurrency={handleChangeDisplayCurrency} onRefreshFx={handleRefreshFx} refreshingFx={refreshingFx} focusAssetKey={focusAssetKey} onClearFocus={() => setFocusAssetKey(null)} onReload={load} onNotice={setNotice} onError={setError} onOpenInsights={openInsights} />
@@ -1138,27 +1123,21 @@ function App() {
                 </Suspense>
               )}
 
-              {page === 'analytics' && (
+              {navRoute === 'analytics' && (
                 <Suspense fallback={<RouteFallback />}>
                   <div className="analytics-subtabs" role="tablist" aria-label="收益与风险分析模式">
                     <button type="button" role="tab" aria-selected={analyticsTab === 'insights'} className={analyticsTab === 'insights' ? 'active' : ''} onClick={() => setAnalyticsTab('insights')}><b>组合透视</b><small>手填与账本统一 · 持仓结构、集中度、盈亏与情景</small></button>
                     <button type="button" role="tab" aria-selected={analyticsTab === 'ledger'} className={analyticsTab === 'ledger' ? 'active' : ''} onClick={() => setAnalyticsTab('ledger')}><b>账本复盘</b><small>原已入账交易账本口径 · 买入归因与交易复盘</small></button>
                   </div>
-                  {analyticsTab === 'insights' && <PortfolioInsights insights={d.portfolio_insights} profilesByKey={profilesByKey} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onOpenPositions={() => openPositions()} onOpenUpload={() => navigate('upload')} />}
+                  {analyticsTab === 'insights' && <PortfolioInsights insights={d.portfolio_insights} profilesByKey={profilesByKey} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onOpenPositions={() => openPositions()} onOpenUpload={() => navigate('trades', { tab: 'imports' })} />}
                   {analyticsTab === 'ledger' && d.multi_currency && <CurrencyPanels data={d} analytics />}
                   {analyticsTab === 'ledger' && !d.multi_currency && <>{attribution()}<div className="two-columns"><Card><div className="section-heading"><div><h2>情景模拟</h2></div><span className="pill">假设，非预测</span></div><p className="muted">持仓同步涨跌，现金不变。</p><div className="scenario-grid">{d.scenarios.map((s) => <div key={s.shock}><span>价格 {signed(s.shock, 0)}%</span><strong className={pnlClass(s.change)}>{signed(s.change)}</strong><small>资产 {fmt(s.nav)} {unit}</small></div>)}</div></Card><Card><div className="section-heading"><div><h2>指标概览</h2></div></div><dl><div><dt>持仓收益率</dt><dd>{pct(d.cost_return)}</dd></div><div><dt>已实现收益</dt><dd>{signed(d.realized, 4)} {unit}</dd></div><div><dt>TWR / 年化收益</dt><dd className="muted">待积累时间序列</dd></div><div><dt>夏普 / 最大回撤</dt><dd className="muted">待积累日度净值</dd></div></dl></Card></div><Card><div className="section-heading"><h2>交易复盘</h2></div><p>买入 <b>{d.buy_count}</b> 笔，卖出 <b>{d.sell_count}</b> 笔，费用合计 <b>{fmt(d.fees, 8)} {unit}</b>（已计入盈亏）。</p></Card>{d.warnings.length > 0 && <Card><div className="section-heading"><h2>数据提示</h2></div><ul className="quality-list">{d.warnings.map((n) => <li key={n}>{n}</li>)}</ul></Card>}</>}
                 </Suspense>
               )}
 
-              {page === 'calendar' && (
+              {navRoute === 'news' && (
                 <Suspense fallback={<RouteFallback />}>
-                  <PnlCalendar profilesByKey={profilesByKey} displayCurrency={displayCurrency} onChangeDisplayCurrency={handleChangeDisplayCurrency} onNotice={setNotice} onError={setError} />
-                </Suspense>
-              )}
-
-              {page === 'news' && (
-                <Suspense fallback={<RouteFallback />}>
-                  <NewsDesk holdingView={d.holding_view} insights={d.portfolio_insights} profilesByKey={profilesByKey} ledgerVersion={d.ledger_version} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onReloadDashboard={load} onOpenPositions={openPositions} onOpenInsights={openInsights} onOpenUpload={() => navigate('upload')} />
+                  <NewsDesk holdingView={d.holding_view} insights={d.portfolio_insights} profilesByKey={profilesByKey} ledgerVersion={d.ledger_version} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onReloadDashboard={load} onOpenPositions={openPositions} onOpenInsights={openInsights} onOpenUpload={() => navigate('trades', { tab: 'imports' })} />
                 </Suspense>
               )}
             </>

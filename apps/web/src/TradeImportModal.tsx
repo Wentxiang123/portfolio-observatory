@@ -26,7 +26,9 @@ type PreviewRow = {
   quantity: string | null
   price: string | null
   amount: string | null
-  fee: string
+  fee: string | null
+  fee_missing?: boolean
+  suspected_duplicate?: boolean
   note: string
   external_ref: string
   matched_holding: string | null
@@ -224,6 +226,7 @@ export function TradeImportModal({
         setError(`第 ${r.row_no} 行（${r.symbol}）缺少变动类型。`)
         return
       }
+      const feeTrimmed = (r.fee ?? '').trim()
       items.push({
         row_no: r.row_no,
         account_id: r.account_id,
@@ -238,7 +241,8 @@ export function TradeImportModal({
         quantity: r.quantity && r.quantity.trim() ? r.quantity.trim() : null,
         price: r.price && r.price.trim() ? r.price.trim() : null,
         amount: r.amount && r.amount.trim() ? r.amount.trim() : null,
-        fee: r.fee && r.fee.trim() ? r.fee.trim() : '0',
+        fee: feeTrimmed ? feeTrimmed : null,
+        fee_missing: !feeTrimmed,
         note: r.note.trim(),
         external_ref: r.external_ref.trim(),
       })
@@ -577,8 +581,9 @@ export function TradeImportModal({
                             <input
                               type="text"
                               disabled={disabled}
-                              value={r.fee}
-                              onChange={(e) => updateRow(idx, { fee: e.target.value })}
+                              placeholder={r.fee_missing ? '缺失' : '0'}
+                              value={r.fee ?? ''}
+                              onChange={(e) => updateRow(idx, { fee: e.target.value, fee_missing: !e.target.value.trim() })}
                             />
                           </td>
                           <td>

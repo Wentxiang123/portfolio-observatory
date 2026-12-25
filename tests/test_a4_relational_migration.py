@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import sys
 
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / 'services' / 'api'
@@ -19,9 +20,27 @@ from app import v3_models  # noqa: E402, F401
 from app import v3_relational as v3r  # noqa: E402
 
 
-def test_a4_relational_schema_backfill_idempotent_and_parity():
+def test_a4_relational_schema_backfill_idempotent_and_parity(tmp_path: Path):
+    import hashlib
+    import json
     assert os.environ.get('TEST_DB_ISOLATED_RUNNER') == '1'
-    eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    bdir = tmp_path / 'backups'
+    b_sub = bdir / 'backup_a4_synthetic'
+    b_sub.mkdir(parents=True, exist_ok=True)
+    m_bytes = json.dumps({
+        'app_version': '2.0.0',
+        'created_at_utc': '2026-12-18T10:00:00+00:00',
+        'database': {'alembic_revision': '0005'},
+        'metrics': {'total_bytes': 2048, 'file_count': 2},
+    }).encode('utf-8')
+    (b_sub / 'manifest.json').write_bytes(m_bytes)
+    m_sha = hashlib.sha256(m_bytes).hexdigest()
+    (b_sub / 'manifest.sha256').write_text(f'{m_sha}  manifest.json\n', encoding='ascii')
+    admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    schema = 'test_a4_' + uuid.uuid4().hex[:10]
+    with admin_eng.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     TestSession = sessionmaker(eng, expire_on_commit=False)
     app_db.Base.metadata.create_all(eng)
     try:
@@ -79,10 +98,10 @@ def test_a4_relational_schema_backfill_idempotent_and_parity():
                 }),
             ])
 
-        # First backfill run
+        # First backfill run (strictly isolated synthetic backups dir — never reads host var/private/backups!)
         with TestSession.begin() as s:
-            c1 = v3r.backfill_all_v3_tables(s, owner_filter=owner)
-            p1 = v3r.verify_v3_parity(s, owner_filter=owner)
+            c1 = v3r.backfill_all_v3_tables(s, owner_filter=owner, include_backups_dir=bdir)
+            p1 = v3r.verify_v3_parity(s, owner_filter=owner, backups_dir=bdir)
         assert p1['ok'] is True, p1
         assert c1['transactions'] == 2
         assert c1['transaction_legs'] == 4  # asset + fee for ev_a4, asset + fee for act1!
@@ -92,11 +111,12 @@ def test_a4_relational_schema_backfill_idempotent_and_parity():
         assert c1['asset_curve_points'] == 2
         assert c1['daily_pnl'] == 1
         assert c1['daily_pnl_assets'] == 1
+        assert c1['backup_records'] == 1
 
         # Second backfill run -> MUST be 100% idempotent with ZERO duplicate rows!
         with TestSession.begin() as s:
-            v3r.backfill_all_v3_tables(s, owner_filter=owner)
-            p2 = v3r.verify_v3_parity(s, owner_filter=owner)
+            v3r.backfill_all_v3_tables(s, owner_filter=owner, include_backups_dir=bdir)
+            p2 = v3r.verify_v3_parity(s, owner_filter=owner, backups_dir=bdir)
         assert p2['ok'] is True
         assert p2['counts'] == p1['counts']
 
@@ -108,9 +128,12 @@ def test_a4_relational_schema_backfill_idempotent_and_parity():
                 'assets': [{'asset_key': 'stock:AAPL', 'symbol': 'AAPL', 'pnl': '50', 'close_val': '1050'}],
             }
         with TestSession.begin() as s:
-            v3r.backfill_all_v3_tables(s, owner_filter=owner)
-            p3 = v3r.verify_v3_parity(s, owner_filter=owner)
+            v3r.backfill_all_v3_tables(s, owner_filter=owner, include_backups_dir=bdir)
+            p3 = v3r.verify_v3_parity(s, owner_filter=owner, backups_dir=bdir)
         assert p3['ok'] is True, p3
         assert p3['daily_pnl_sum_by_currency']['USD'] == '50'
     finally:
         eng.dispose()
+        with admin_eng.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
+        admin_eng.dispose()

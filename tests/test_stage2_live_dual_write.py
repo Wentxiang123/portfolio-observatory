@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import sys
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / 'services' / 'api'
@@ -48,7 +49,11 @@ def _make_sub(day: str, cver: int, asset_pts: list[dict]) -> dict:
 
 def test_sync_live_day_v3_incremental_tail_fx_dedup_and_gap_repair():
     assert os.environ.get('TEST_DB_ISOLATED_RUNNER') == '1'
-    eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    schema = 'test_s2l_' + uuid.uuid4().hex[:10]
+    with admin_eng.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     TestSession = sessionmaker(eng, expire_on_commit=False)
     app_db.Base.metadata.create_all(eng)
     owner = 'owner_s2_live'
@@ -160,3 +165,6 @@ def test_sync_live_day_v3_incremental_tail_fx_dedup_and_gap_repair():
         assert p4['counts']['asset_curve_points'] == 4
     finally:
         eng.dispose()
+        with admin_eng.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
+        admin_eng.dispose()

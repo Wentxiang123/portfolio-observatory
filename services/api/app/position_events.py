@@ -736,6 +736,7 @@ def revert_position_action(session, owner: str, action_id: str) -> dict[str, Any
             )
             session.add(snap_row)
             session.flush()
+            target['revert_snapshot_id'] = snap_row.id
             from . import v3_relational as _v3r
             _v3r.sync_position_baseline_v3(session, snap_row, currency=target.get('currency'))
 
@@ -754,6 +755,18 @@ def api_revert_position_action_batch(batch_id: str):
     owner = require_active_owner()
     reverted_count = 0
     with Session.begin() as s:
+        from .ingestion.models import ImportCommitGroup
+        from .ingestion.committer import CommitConflictError, retract_commit_group
+        linked_grp = s.scalar(
+            select(ImportCommitGroup).where(ImportCommitGroup.batch_id == batch_id, ImportCommitGroup.owner_id == owner)
+        )
+        if linked_grp is not None:
+            try:
+                return retract_commit_group(s, linked_grp.id)
+            except CommitConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         actions = load_position_actions(s, owner)
         batch_ids = [
             a['id'] for a in reversed(actions)
@@ -1221,6 +1234,18 @@ def api_settle_position_action(action_id: str, body: PositionActionSettleInput |
 def api_revert_position_action(action_id: str):
     owner = require_active_owner()
     with Session.begin() as s:
+        actions = load_position_actions(s, owner)
+        target = next((a for a in actions if a.get('id') == action_id), None)
+        if target is not None and target.get('commit_group_id'):
+            from .ingestion.models import ImportCommitGroup
+            grp = s.scalar(
+                select(ImportCommitGroup).where(
+                    ImportCommitGroup.id == str(target['commit_group_id']),
+                    ImportCommitGroup.owner_id == owner,
+                )
+            )
+            if grp is not None and grp.status == 'committed':
+                raise HTTPException(409, '该持仓操作属于已提交的导入组，请使用撤销提交组整组撤销以保持一致性。')
         doc = revert_position_action(s, owner, action_id)
     return {'ok': True, 'action': doc}
 

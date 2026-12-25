@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import sys
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 API_DIR = ROOT / 'services' / 'api'
@@ -19,9 +20,15 @@ from app import v3_models  # noqa: E402, F401
 from app import v3_relational as v3r  # noqa: E402
 
 
-def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains():
+def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains(tmp_path: Path):
+    import hashlib
+    import json
     assert os.environ.get('TEST_DB_ISOLATED_RUNNER') == '1'
-    eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
+    schema = 'test_s2f_' + uuid.uuid4().hex[:10]
+    with admin_eng.begin() as c:
+        c.execute(text(f'CREATE SCHEMA {schema}'))
+    eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     TestSession = sessionmaker(eng, expire_on_commit=False)
     app_db.Base.metadata.create_all(eng)
     owner = 'owner_s2_full'
@@ -82,8 +89,8 @@ def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains():
             assert v3r.sync_daily_pnl_v3(s, owner, 'USDT', day, pnl_doc) is True
 
         with TestSession() as s:
-            p1 = v3r.verify_v3_parity(s, owner_filter=owner)
-        assert p1['ok'] is True, p1
+            p1 = v3r.verify_v3_parity(s, owner_filter=owner, backups_dir=tmp_path / 'backups')
+        assert p1['ok'] is True, f"p1 diffs={p1['diffs']} domains={p1['domains']}"
 
         # 2. Mutate & delete across domains -> parity MUST STAY ok=True with zero diffs!
         with TestSession.begin() as s:
@@ -118,12 +125,24 @@ def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains():
             s.get(app_db.Setting, f'pnlcal:{owner}:USDT:{day.isoformat()}').value = pnl_doc2
             v3r.sync_daily_pnl_v3(s, owner, 'USDT', day, pnl_doc2)
 
-            # Blind spots: backup_records, job_runs, fx_snapshots
+            # Blind spots: backup_records (with real manifest on disk), job_runs, fx_snapshots
+            bdir = tmp_path / 'backups'
+            b_sub = bdir / 'backup_s2_test'
+            b_sub.mkdir(parents=True, exist_ok=True)
+            manifest_bytes = json.dumps({
+                'app_version': '2.0.0',
+                'created_at_bj': '2026-12-20T22:00:00+08:00',
+                'database': {'alembic_revision': '0005'},
+                'metrics': {'total_bytes': 4096, 'file_count': 2},
+            }).encode('utf-8')
+            (b_sub / 'manifest.json').write_bytes(manifest_bytes)
+            m_sha = hashlib.sha256(manifest_bytes).hexdigest()
+            (b_sub / 'manifest.sha256').write_text(f'{m_sha}  manifest.json\n', encoding='ascii')
             assert v3r.sync_backup_record_v3(s, {
                 'id': 'backup_s2_test',
                 'app_version': '2.0.0',
                 'alembic_revision': '0005',
-                'manifest_sha256': 'b' * 64,
+                'manifest_sha256': m_sha,
                 'total_bytes': 4096,
                 'file_count': 2,
                 'created_at_bj': '2026-12-20T22:00:00+08:00',
@@ -137,7 +156,7 @@ def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains():
             assert v3r.sync_fx_snapshot_v3(s, {'rates': {'USD': '1', 'CNY': '7.21'}, 'as_of_date': '2026-12-20'}) is True
 
         with TestSession() as s:
-            p2 = v3r.verify_v3_parity(s, owner_filter=owner)
+            p2 = v3r.verify_v3_parity(s, owner_filter=owner, backups_dir=tmp_path / 'backups')
         assert p2['ok'] is True, p2
         assert p2['counts']['position_baselines'] == 0
         assert p2['counts']['cash_balances'] == 1
@@ -149,3 +168,6 @@ def test_stage2_full_dual_write_keeps_parity_ok_across_all_domains():
         assert p2['daily_pnl_sum_by_currency']['USDT'] == '45.5'
     finally:
         eng.dispose()
+        with admin_eng.begin() as c:
+            c.execute(text(f'DROP SCHEMA IF EXISTS {schema} CASCADE'))
+        admin_eng.dispose()

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
 import { invalidatePortfolioQueries, qk } from './queries'
@@ -10,6 +10,7 @@ type UnifiedTrade = {
   id: string
   action_id?: string | null
   asset_key?: string | null
+  batch_id?: string | null
   source_kind: 'ledger' | 'pos_action' | 'dca' | 'record_only'
   source_label: string
   occurred_at: string
@@ -68,11 +69,21 @@ const ACTION_LABEL: Record<string, string> = {
 
 export function TradesPage({
   ownerKey,
+  initialStatus,
+  initialBatchId,
+  onClearBatchFilter,
+  onSyncStatusFilter,
+  onOpenBatch,
   onOpenImport,
   onOpenPositions,
   onMutated,
 }: {
   ownerKey: string
+  initialStatus?: string
+  initialBatchId?: string
+  onClearBatchFilter?: () => void
+  onSyncStatusFilter?: (nextStatus: string) => void
+  onOpenBatch?: (batchId: string) => void
   onOpenImport: () => void
   onOpenPositions: (symbol?: string) => void
   onMutated?: () => void
@@ -81,10 +92,11 @@ export function TradesPage({
   const [sourceKind, setSourceKind] = useState('all')
   const [currency, setCurrency] = useState('all')
   const [action, setAction] = useState('all')
-  const [status, setStatus] = useState('all')
+  const [status, setStatus] = useState(initialStatus || 'all')
+  const [batchId, setBatchId] = useState(initialBatchId || '')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
-  const [showMoreFilters, setShowMoreFilters] = useState(false)
+  const [showMoreFilters, setShowMoreFilters] = useState(Boolean(initialStatus && initialStatus !== 'all'))
   const [page, setPage] = useState(1)
   const [confirmRevertId, setConfirmRevertId] = useState<string | null>(null)
   const [confirmSettleId, setConfirmSettleId] = useState<string | null>(null)
@@ -96,8 +108,17 @@ export function TradesPage({
   const [actionMsg, setActionMsg] = useState('')
   const pageSize = 50
 
+  useEffect(() => {
+    if (!showPickerModal) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowPickerModal(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [showPickerModal])
+
   const profilesQuery = useQuery({
-    queryKey: ['profiles', ownerKey] as const,
+    queryKey: qk.profiles(ownerKey),
     queryFn: () => fetchProfilesSnapshot(),
     staleTime: 60_000,
   })
@@ -135,8 +156,8 @@ export function TradesPage({
   }
 
   const params = useMemo(
-    () => ({ q, source_kind: sourceKind, currency, action, status, date_from: dateFrom, date_to: dateTo, page, page_size: pageSize }),
-    [q, sourceKind, currency, action, status, dateFrom, dateTo, page],
+    () => ({ q, source_kind: sourceKind, currency, action, status, batch_id: batchId, date_from: dateFrom, date_to: dateTo, page, page_size: pageSize }),
+    [q, sourceKind, currency, action, status, batchId, dateFrom, dateTo, page],
   )
 
   const queryString = useMemo(() => {
@@ -146,12 +167,13 @@ export function TradesPage({
     if (currency !== 'all') sp.set('currency', currency)
     if (action !== 'all') sp.set('action', action)
     if (status !== 'all') sp.set('status', status)
+    if (batchId) sp.set('batch_id', batchId)
     if (dateFrom) sp.set('date_from', dateFrom)
     if (dateTo) sp.set('date_to', dateTo)
     sp.set('page', String(page))
     sp.set('page_size', String(pageSize))
     return sp.toString()
-  }, [q, sourceKind, currency, action, status, dateFrom, dateTo, page])
+  }, [q, sourceKind, currency, action, status, batchId, dateFrom, dateTo, page])
 
   const exportQueryString = useMemo(() => {
     const sp = new URLSearchParams()
@@ -160,10 +182,11 @@ export function TradesPage({
     if (currency !== 'all') sp.set('currency', currency)
     if (action !== 'all') sp.set('action', action)
     if (status !== 'all') sp.set('status', status)
+    if (batchId) sp.set('batch_id', batchId)
     if (dateFrom) sp.set('date_from', dateFrom)
     if (dateTo) sp.set('date_to', dateTo)
     return sp.toString()
-  }, [q, sourceKind, currency, action, status, dateFrom, dateTo])
+  }, [q, sourceKind, currency, action, status, batchId, dateFrom, dateTo])
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: qk.trades(ownerKey, params),
@@ -218,13 +241,46 @@ export function TradesPage({
         </button>
       </div>
 
+      {batchId && (
+        <div className="info-note" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+          <span>正在按导入批次筛选：<code className="mono">{batchId}</code></span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {onOpenBatch && (
+              <button type="button" className="text-button" onClick={() => onOpenBatch(batchId)}>
+                查看原批次凭证 ↗
+              </button>
+            )}
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setBatchId('')
+                setPage(1)
+                onClearBatchFilter?.()
+              }}
+            >
+              清除批次筛选
+            </button>
+          </div>
+        </div>
+      )}
+
       {showMoreFilters && (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
           <select aria-label="方向筛选" value={action} onChange={e => { setAction(e.target.value); setPage(1) }}>
             <option value="all">全部类型</option>
             {Object.entries(ACTION_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
-          <select aria-label="状态筛选" value={status} onChange={e => { setStatus(e.target.value); setPage(1) }}>
+          <select
+            aria-label="状态筛选"
+            value={status}
+            onChange={e => {
+              const next = e.target.value
+              setStatus(next)
+              setPage(1)
+              onSyncStatusFilter?.(next)
+            }}
+          >
             <option value="all">全部状态</option>
             <option value="active">有效</option>
             <option value="in_transit">在途</option>
@@ -340,6 +396,11 @@ export function TradesPage({
                           ) : (
                             <button type="button" className="text-button" onClick={() => setConfirmSettleId(r.action_id!)}>确认到账</button>
                           )
+                        )}
+                        {r.batch_id && onOpenBatch && (
+                          <button type="button" className="text-button" onClick={() => onOpenBatch(r.batch_id!)}>
+                            原批次 ↗
+                          </button>
                         )}
                         {!r.is_reverted && !r.is_record_only && (r.asset_key || r.symbol) && (
                           <button type="button" className="text-button" onClick={() => onOpenPositions(r.asset_key || r.symbol)}>
