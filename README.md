@@ -43,6 +43,8 @@
 
 ## 快速启动（Windows / VS Code）
 
+首次安装或确认需要升级时，先核对备份和目标库，单独运行任务 **平台：初始化或升级数据库**。日常启动只启动并检查现有项目数据库。入口说明见 [本机环境](ENVIRONMENT.md) 和 [工作流索引](docs/工作流索引.md)。
+
 ### 方式一：VS Code 一键任务（推荐）
 1. 在 VS Code 中打开根目录 `个性化持仓量化分析平台.code-workspace`。
 2. 菜单「终端 → 运行任务」选择 **平台：启动全部**。
@@ -50,8 +52,8 @@
 
 ### 方式二：手动命令启动（项目根目录 PowerShell）
 ```powershell
-# 1. 首次或电脑重启后启动本地 PostgreSQL 17（端口 55432，数据保留在 var/private/postgres）
-.\scripts\setup.ps1
+# 1. 启动并核对已有项目数据库。首次安装和升级命令见 ENVIRONMENT.md
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -StartOnly
 
 # 2. 终端 1：启动 FastAPI 后端（端口 8000）
 $env:PYTHONPATH = "$PWD\services\api"
