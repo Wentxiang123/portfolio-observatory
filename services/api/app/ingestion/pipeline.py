@@ -718,6 +718,19 @@ def _extract_source_rows(
     }
 
 
+def _opening_conflict(session, owner: str, account_id: str) -> bool:
+    from ..manual_holdings import latest_snapshots
+    from ..position_events import load_position_actions, load_dca_execs, load_dca_plans
+    if any(not snap.archived for snap in latest_snapshots(session, {account_id}).values()):
+        return True
+    if any(a.get('account_id') == account_id and not a.get('reverted') and not a.get('record_only')
+           for a in load_position_actions(session, owner)):
+        return True
+    plans = {p['id'] for p in load_dca_plans(session, owner) if p.get('account_id') == account_id and p.get('id')}
+    return any((e.get('account_id') == account_id or e.get('plan_id') in plans)
+               and e.get('status') in {'pending', 'awaiting_nav'} for e in load_dca_execs(session, owner))
+
+
 def _persist_parse_version(
     session,
     src: ImportSource,
@@ -738,6 +751,7 @@ def _persist_parse_version(
     by_ref, suspected = _build_existing_lookup(session, owner, src.selected_account_id)
     sel_acct_cur: str | None = None
     existing_cash: Any = None
+    has_existing_evs = False
     if src.selected_account_id:
         from decimal import Decimal as _Dec
         from datetime import timezone as _tz
@@ -759,6 +773,7 @@ def _persist_parse_version(
                 }
                 for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.account_id == sel_acct.id, Event.active == 1))
             ]
+            has_existing_evs = bool(active_evs)
             try:
                 existing_cash = _Dec(str(_compute(active_evs, {}, sel_acct.currency)['cash'])) if active_evs else _Dec(0)
             except Exception:
@@ -788,9 +803,22 @@ def _persist_parse_version(
         has_manual_edits=bool(manual_edits),
         selected_account_currency=sel_acct_cur,
         existing_account_cash=existing_cash,
+        has_existing_ledger_events=has_existing_evs,
         ambiguous_columns=(extracted.get('metadata_summary') or {}).get('ambiguous_columns'),
         extractor_hard_blocks=(extracted.get('metadata_summary') or {}).get('extractor_hard_blocks'),
     )
+
+    if src.selected_mode == 'ledger' and sel_acct_cur and not has_existing_evs:
+        preview = verdict_info['impact_preview']
+        conflict = bool(src.selected_account_id and _opening_conflict(session, owner, src.selected_account_id))
+        if conflict and preview['opening_seed_by_currency']:
+            verdict_info['hard_blocks'].append({'code': 'opening_conflict', 'message': '账户已有手填持仓、持仓操作或在途定投，不能建立期初现金。'})
+            verdict_info['verdict'] = 'blocked'
+            verdict_info['auto_commit_eligible'] = False
+        opening = parse_decimal_opt((extracted.get('opening_balances') or {}).get(sel_acct_cur))
+        if (not conflict and not preview['opening_seed_by_currency'] and opening is not None and opening > 0
+                and any(b['code'] == 'strict_opening_mismatch' for b in verdict_info['hard_blocks'])):
+            preview['seed_currency'] = sel_acct_cur
 
     pv = ImportParseVersion(
         owner_id=owner,
@@ -1219,6 +1247,7 @@ def update_source_review(
     timezone_confirmed: bool | None = None,
     confirm_date_only_cashflows: bool = False,
     exclude_non_trade_cashflows: bool = False,
+    seed_opening_cash: bool = False,
     row_edits: list[dict[str, Any]] | None = None,
     edit_reason: str = '',
 ) -> dict[str, Any]:
@@ -1235,6 +1264,7 @@ def update_source_review(
         src.platform_id = pinfo['platform_id']
         src.platform_display = pinfo['display_name']
 
+    previous_target = (src.selected_account_id, src.new_account_spec)
     if clear_account:
         src.selected_account_id = None
         src.new_account_spec = None
@@ -1434,6 +1464,18 @@ def update_source_review(
                     d['field_sources']['occurred_at'] = 'manual'
                     d['field_sources']['manual_explicit_tz'] = bool(ts_m['has_explicit_tz'])
                     after_vals['occurred_at_utc'] = d['occurred_at_utc'].isoformat() if d['occurred_at_utc'] else None
+            for meta_fld in ('related_symbol', 'intent_tag'):
+                if meta_fld in patch and patch[meta_fld] is not None:
+                    before_vals[meta_fld] = d['raw_data'].get(meta_fld)
+                    clean_mv = (
+                        preserve_raw_symbol(patch[meta_fld])[:40]
+                        if meta_fld == 'related_symbol'
+                        else re.sub(r'[\x00-\x1f]+', '', str(patch[meta_fld]).strip())[:32]
+                    )
+                    d['raw_data'].setdefault('_original_' + meta_fld, before_vals[meta_fld])
+                    d['field_sources'][meta_fld] = 'manual'
+                    d['raw_data'][meta_fld] = clean_mv
+                    after_vals[meta_fld] = clean_mv
             if before_vals:
                 rec_edit = {
                     'row_index': row.row_index,
@@ -1460,6 +1502,158 @@ def update_source_review(
             'reason': str(edit_reason or '用户显式确认纯日期现金流按结算日 00:00 归属入账')[:200],
         })
     prev_meta = dict(prev_pv.metadata_summary or {})
+    # Confirmation belongs to one account only. A different target must opt in again.
+    if previous_target != (src.selected_account_id, src.new_account_spec):
+        cloned_rows = [r for r in cloned_rows if not r['raw_data'].get('_opening_cash_seeded')]
+        for r in cloned_rows:
+            if r['field_sources'].pop('opening_cash_seeded', False):
+                r.update(role='verification', included=False, kind='OPENING_BALANCE',
+                         role_reason='已更换账户，需重新确认期初现金。')
+    if seed_opening_cash:
+        if src.selected_mode != 'ledger':
+            raise ValueError('仅严格账本模式支持建立期初现金。')
+        if src.selected_account_id and _opening_conflict(session, owner, src.selected_account_id):
+            raise ValueError('账户已有手填持仓、持仓操作或在途定投，不能建立期初现金。')
+        from datetime import timedelta as _td
+        from decimal import Decimal as _Dec
+        target_cur: str | None = None
+        if src.selected_account_id:
+            sel_acct_chk = session.scalar(select(Account).where(Account.id == src.selected_account_id, Account.owner_id == owner))
+            if sel_acct_chk is None:
+                raise ValueError('绑定账户不存在或不属于当前用户。')
+            target_cur = sel_acct_chk.currency.strip().upper()
+            has_evs_chk = session.scalar(
+                select(Event.id).where(Event.owner_id == owner, Event.account_id == sel_acct_chk.id, Event.active == 1).limit(1)
+            )
+            if has_evs_chk is not None:
+                raise ValueError('目标账户已有历史账本流水，不能重复注入期初现金（OPENING）基线。')
+        elif src.new_account_spec and src.new_account_spec.get('currency'):
+            target_cur = str(src.new_account_spec['currency']).strip().upper()
+        if not target_cur:
+            raise ValueError('建立期初现金基线前，请先选择目标空账户或确认新建账户币种。')
+
+        op_map_raw = prev_meta.get('opening_balances') or {}
+        op_amt = parse_decimal_opt(op_map_raw.get(target_cur))
+        if op_amt is None:
+            raise ValueError(f'账单缺少币种 {target_cur} 的期初现金证据，无法自动建立期初现金基线。')
+        if op_amt < 0:
+            raise ValueError(f'账单币种 {target_cur} 期初现金为负数（{op_amt}），暂不支持按现货期初现金自动建基线。')
+        already_seeded = any(
+            r['role'] == 'trade'
+            and r['included']
+            and r['kind'] == 'OPENING'
+            and str(r.get('symbol') or '').upper() == target_cur
+            for r in cloned_rows
+        )
+        if op_amt > 0 and not already_seeded:
+            trade_utcs = [
+                r['occurred_at_utc'].astimezone(timezone.utc)
+                for r in cloned_rows
+                if r['role'] == 'trade' and r['included'] and r.get('occurred_at_utc') is not None
+            ]
+            if not trade_utcs:
+                raise ValueError('建立期初现金基线前，请先确认账单时区及纯日期流水的结算归属时刻，以确保期初基线排在首笔流水之前。')
+            opening_utc = min(trade_utcs) - _td(seconds=1)
+            op_ref = f'opening_cash_{src.id[:12]}_{target_cur}'
+            target_op_row = next(
+                (
+                    r for r in cloned_rows
+                    if r['role'] == 'verification'
+                    and str(r.get('kind') or '').upper() in {'OPENING_BALANCE', 'OPENING'}
+                    and str((r.get('raw_data') or {}).get('currency') or r.get('trade_currency') or '').strip().upper() == target_cur
+                ),
+                None,
+            )
+            if target_op_row is not None:
+                prev_role = target_op_row['role']
+                target_op_row.update({
+                    'role': 'trade',
+                    'role_reason': f'已确认将账单期初现金（{target_cur} {op_amt}）作为空账户期初基线（OPENING）入账。',
+                    'included': True,
+                    'external_ref': target_op_row.get('external_ref') or op_ref,
+                    'kind': 'OPENING',
+                    'symbol': target_cur,
+                    'trade_currency': target_cur,
+                    'settle_currency': target_cur,
+                    'quantity': op_amt,
+                    'price': _Dec(1),
+                    'gross_amount': op_amt,
+                    'net_amount': op_amt,
+                    'fee': _Dec(0),
+                    'fee_currency': target_cur,
+                    'fee_missing': False,
+                    'fee_source': 'raw',
+                    'raw_occurred_at': target_op_row.get('raw_occurred_at') or opening_utc.isoformat(),
+                    'has_explicit_tz': True,
+                    'time_precision': 'datetime',
+                    'occurred_at_utc': opening_utc,
+                    'dst_issue': None,
+                    'field_sources': {
+                        **dict(target_op_row.get('field_sources') or {}),
+                        'occurred_at': 'opening_baseline_confirmed',
+                        'fee': 'raw',
+                        'opening_cash_seeded': True,
+                    },
+                    'manual_override': {
+                        'row_index': target_op_row['row_index'],
+                        'before': {'role': prev_role, 'included': False},
+                        'after': {'role': 'trade', 'included': True, 'kind': 'OPENING', 'quantity': str(op_amt)},
+                        'reason': str(edit_reason or '用户确认按账单期初余额建立空账户期初现金基线')[:200],
+                    },
+                })
+                seeded_idx = target_op_row['row_index']
+            else:
+                seeded_idx = max((int(r['row_index']) for r in cloned_rows), default=0) + 1
+                cloned_rows.append({
+                    'row_index': seeded_idx,
+                    'section_name': 'Cash Report',
+                    'locator': {'section': 'Cash Report', 'discriminator': 'opening_cash_seed'},
+                    'raw_text': f'OPENING,{target_cur},{op_amt}',
+                    'raw_data': {'currency': target_cur, 'amount': str(op_amt), '_opening_cash_seeded': True},
+                    'role': 'trade',
+                    'role_reason': f'已确认将账单期初现金（{target_cur} {op_amt}）作为空账户期初基线（OPENING）入账。',
+                    'included': True,
+                    'external_ref': op_ref,
+                    'kind': 'OPENING',
+                    'symbol': target_cur,
+                    'trade_currency': target_cur,
+                    'settle_currency': target_cur,
+                    'report_currency': target_cur,
+                    'quantity': op_amt,
+                    'price': _Dec(1),
+                    'gross_amount': op_amt,
+                    'net_amount': op_amt,
+                    'fee': _Dec(0),
+                    'fee_currency': target_cur,
+                    'fee_missing': False,
+                    'fee_source': 'raw',
+                    'raw_occurred_at': opening_utc.isoformat(),
+                    'has_explicit_tz': True,
+                    'raw_local_dt': '',
+                    'time_precision': 'datetime',
+                    'occurred_at_utc': opening_utc,
+                    'dst_issue': None,
+                    'field_sources': {'occurred_at': 'opening_baseline_confirmed', 'fee': 'raw', 'opening_cash_seeded': True},
+                    'duplicate_status': 'none',
+                    'issues': [],
+                    'warnings': [],
+                    'fx_pair_id': None,
+                    'manual_override': {
+                        'row_index': seeded_idx,
+                        'before': None,
+                        'after': {'role': 'trade', 'included': True, 'kind': 'OPENING', 'quantity': str(op_amt)},
+                        'reason': str(edit_reason or '用户确认按账单期初余额建立空账户期初现金基线')[:200],
+                    },
+                })
+            new_edits.append({
+                'type': 'seed_opening_cash',
+                'currency': target_cur,
+                'amount': str(op_amt),
+                'row_index': seeded_idx,
+                'occurred_at_utc': opening_utc.isoformat(),
+                'reason': str(edit_reason or '用户确认按账单期初余额建立空账户期初现金基线')[:200],
+            })
+
     extracted = {
         'extractor_layer': prev_pv.extractor_layer,
         'extractor_name': prev_pv.extractor_name,

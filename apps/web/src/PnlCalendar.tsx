@@ -7,6 +7,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import { api } from './api'
 import { ASSET_TYPE_LABELS, formatDateTime, formatFlexibleNumber } from './holdings'
 import { CalendarAlertBanner, PortfolioLiveChartCard } from './PortfolioLiveChartCard'
+import { AnalyticsMonthReviewCard } from './AnalyticsMonthReviewCard'
 import { resolveAssetDisplay, type ResearchProfile } from './researchProfiles'
 import type { CalendarCoverageAlert } from './PortfolioLiveChartCard'
 
@@ -44,6 +45,20 @@ type CalendarDaySummary = {
   updated_at: string | null
 }
 
+type CalendarContemporaneousEvent = {
+  event_id: string
+  date_bj: string
+  title: string
+  status: string
+  status_label: string
+  subject_name: string
+  observation_window_label: string
+  matched_paths: string[]
+  known_exposure_ratio: string | null
+  holdings_basis_label: string
+  note: string
+}
+
 type CalendarMonthResponse = {
   scope?: 'portfolio' | 'currency'
   month: string
@@ -66,6 +81,10 @@ type CalendarMonthResponse = {
   negative_days: number
   flat_days?: number
   days: CalendarDaySummary[]
+  contemporaneous_events_by_date?: Record<string, CalendarContemporaneousEvent[]>
+  contemporaneous_events_total?: number
+  contemporaneous_events_has_more?: boolean
+  contemporaneous_events_disclaimer?: string
   last_job_run: { last_run_at?: string; dates?: string[]; updated_records?: number } | null
   calendar_alerts?: CalendarCoverageAlert[]
   calendar_degraded?: boolean
@@ -178,6 +197,10 @@ type CalendarDayDetail = {
   timeline: { t: string; pnl: string; asset_change?: string }[]
   assets: CalendarAssetEntry[]
   notes: string[]
+  contemporaneous_events?: CalendarContemporaneousEvent[]
+  contemporaneous_events_total?: number
+  contemporaneous_events_has_more?: boolean
+  contemporaneous_events_disclaimer?: string
   updated_at: string | null
 }
 
@@ -696,6 +719,12 @@ export function PnlCalendar({
           {monthData?.last_job_run?.last_run_at ? ` · 更新于 ${formatDateTime(monthData.last_job_run.last_run_at)}` : ''}
           {' '}· <span style={{ cursor: 'help', textDecoration: 'underline dotted' }}>说明 ?</span>
         </p>
+        {monthData?.contemporaneous_events_has_more && (
+          <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>
+            本月共匹配 {monthData.contemporaneous_events_total ?? 0} 条持仓相关同期事件，月历标记已按上限展示前{' '}
+            {Object.values(monthData.contemporaneous_events_by_date ?? {}).reduce((sum, arr) => sum + arr.length, 0)} 条（尚有更多，可点击具体日期查看）。
+          </p>
+        )}
         {monthData?.calendar_alerts && monthData.calendar_alerts.length > 0 && (
           <CalendarAlertBanner
             alerts={monthData.calendar_alerts}
@@ -727,6 +756,8 @@ export function PnlCalendar({
               ? (summary?.asset_change ?? summary?.pnl)
               : (summary?.net_pnl ?? summary?.pnl)
 
+            const dayEvents = monthData?.contemporaneous_events_by_date?.[dateStr] ?? []
+
             return (
               <button
                 key={dateStr}
@@ -745,6 +776,11 @@ export function PnlCalendar({
                   <span className="pnl-cal-day-num">{dayNum}</span>
                   {isToday && <span className="pnl-cal-today-tag">今</span>}
                   {!isFuture && badge && <span className={`pnl-cal-badge ${summary?.status || ''}`}>{badge}</span>}
+                  {dayEvents.length > 0 && (
+                    <span className="pnl-cal-event-dot" title="同期事件标记（共现不代表因果）">
+                      事 {dayEvents.length}
+                    </span>
+                  )}
                 </div>
                 <div className="pnl-cal-cell-body">
                   {isFuture ? null : summary?.status === 'closed' && cellVal === '0' ? (
@@ -762,6 +798,13 @@ export function PnlCalendar({
           })}
         </div>
       </section>
+
+      <AnalyticsMonthReviewCard
+        month={month}
+        availableCurrencies={monthData?.available_currencies ?? []}
+        fallbackCurrency={activeCurrency}
+        onError={onError}
+      />
 
       {selectedDate && (
         <section className="card pnl-cal-detail-card">
@@ -837,6 +880,39 @@ export function PnlCalendar({
           {dayDetail?.notes?.length ? (
             <p className="muted pnl-cal-meta-line">{dayDetail.notes.join(' ')}</p>
           ) : null}
+
+          {dayDetail?.contemporaneous_events && dayDetail.contemporaneous_events.length > 0 && (
+            <div className="contemp-events-box" role="region" aria-label="当日同期事件标记">
+              <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                <strong>当日同期事件标记（共现不代表因果）</strong>
+                <span className={`pill ${dayDetail.contemporaneous_events_has_more ? 'warn' : ''}`}>
+                  {dayDetail.contemporaneous_events_has_more
+                    ? `共 ${dayDetail.contemporaneous_events_total ?? dayDetail.contemporaneous_events.length} 条（当前展示前 ${dayDetail.contemporaneous_events.length} 条，尚有更多）`
+                    : `共 ${dayDetail.contemporaneous_events_total ?? dayDetail.contemporaneous_events.length} 条`}
+                </span>
+              </div>
+              <small className="muted" style={{ display: 'block', marginTop: 4 }}>
+                {dayDetail.contemporaneous_events_disclaimer ||
+                  '仅做同期事件共现标记，不构成当日涨跌因果解释。'}
+              </small>
+              <ul className="contemp-events-list">
+                {dayDetail.contemporaneous_events.map((ce) => (
+                  <li key={`${ce.event_id}:${ce.date_bj}`}>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <b>{ce.title}</b>
+                      <span className="pill">{ce.status_label}</span>
+                      {ce.matched_paths.map((pl) => (
+                        <span key={pl} className="pill green">{pl}</span>
+                      ))}
+                    </div>
+                    <small className="muted">
+                      {ce.observation_window_label} · {ce.holdings_basis_label} · {ce.note}
+                    </small>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div className="pnl-cal-chart-box">
             <div className="pnl-cal-chart-header">

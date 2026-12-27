@@ -239,7 +239,8 @@ def test_m1a_draft_lifecycle_bad_files_zero_accounts_and_dual_account_block(tmp_
             )
             assert r_leg_409.status_code == 409
     finally:
-        app_db.request_owner.reset(tok)
+        if tok is not None:
+            app_db.request_owner.reset(tok)
         _drop_schema(admin_eng, eng, schema)
 
 
@@ -247,11 +248,12 @@ def test_m1a_combined_rules_commit_idempotency_trace_retract_and_isolation(tmp_p
     admin_eng, eng, schema, TestSession, priv = _make_isolated_env(tmp_path)
     owner_a = 'm1a_owner_a'
     owner_b = 'm1a_owner_b'
-    tok = app_db.request_owner.set(owner_a)
+    tok = None
     try:
         with TestSession.begin() as s:
             s.add(app_db.Account(id='acct_usd', owner_id=owner_a, name='Synthetic USD', platform='IBKR', currency='USD'))
             s.add(app_db.Account(id='acct_b', owner_id=owner_b, name='Other User', platform='IBKR', currency='USD'))
+        tok = app_db.request_owner.set(owner_a)
 
         with (
             patch.object(app_main, 'Session', TestSession),
@@ -435,7 +437,8 @@ def test_m1a_combined_rules_commit_idempotency_trace_retract_and_isolation(tmp_p
             assert r_reup.json()['id'] != sid
             assert r_reup.json()['reused_existing'] is False
     finally:
-        app_db.request_owner.reset(tok)
+        if tok is not None:
+            app_db.request_owner.reset(tok)
         _drop_schema(admin_eng, eng, schema)
 
 
@@ -539,5 +542,6 @@ def test_m1a_legacy_trade_import_date_only_missing_fee_and_dedup(tmp_path: Path)
                 assert acts[0]['external_flow'] is None
                 assert acts[0]['external_flow_incomplete'] is True
     finally:
-        app_db.request_owner.reset(tok)
+        if tok is not None:
+            app_db.request_owner.reset(tok)
         _drop_schema(admin_eng, eng, schema)

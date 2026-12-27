@@ -37,26 +37,19 @@ import uuid
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[3]
-SCRIPTS_DIR = ROOT / 'scripts'
-TESTS_DIR = ROOT / 'tests'
 API_DIR = ROOT / 'services' / 'api'
-for p in (str(SCRIPTS_DIR), str(TESTS_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-from db_guard import (  # noqa: E402
+from .pg_ephemeral import (
     FORBIDDEN_LIBPQ_ENV_VARS,
-    parse_db_url,
-    read_daily_database_url,
-    read_dotenv_values,
-    validate_safe_test_database_url,
-)
-from run_isolated_tests import (  # noqa: E402
     IsolatedPostgresCluster,
     _canonical_path_key,
     find_pg_bin,
+    parse_db_url,
     pick_free_loopback_port,
+    read_daily_database_url,
+    read_dotenv_values,
     resolve_ascii_safe_temp_root,
+    validate_safe_test_database_url,
 )
 
 BJ_TZ = ZoneInfo('Asia/Shanghai')
@@ -443,7 +436,20 @@ def _collect_db_baseline_on_conn(conn) -> tuple[dict[str, Any], list[dict[str, s
         alembic_rev = str(row[0]) if row else None
 
     owners: set[str] = set()
-    owner_tables = ('accounts', 'import_batches', 'events', 'manual_snapshots', 'quotes', 'reports', 'audit_log')
+    owner_tables = (
+        'accounts',
+        'import_batches',
+        'events',
+        'manual_snapshots',
+        'quotes',
+        'reports',
+        'audit_log',
+        'research_jobs',
+        'analytics_recalc_marks',
+        'instrument_constituents',
+        'profile_event_matches',
+        'profile_refresh_states',
+    )
     for tbl in owner_tables:
         if tbl in tables and 'owner_id' in table_cols.get(tbl, set()):
             for (oid,) in conn.execute(

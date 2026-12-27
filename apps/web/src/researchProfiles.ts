@@ -1,6 +1,17 @@
 import catalog from '../../../packages/instrument_catalog.json'
 import { api } from './api'
 import {
+  normalizeCikDraft,
+  type CnFundOverviewResponse,
+  type CnFundRefreshResponse,
+  type CryptoContextResponse,
+  type MacroCalendarResponse,
+  type MacroCalendarSyncResponse,
+  type MacroIndicatorsResponse,
+  type NewsEvidenceBodyResponse,
+  type SecRefreshJobResponse,
+} from './newsEventsModel'
+import {
   normalizeSymbolKey,
   validatePublicHttpsUrl,
   type AssetType,
@@ -34,6 +45,80 @@ export type PendingNameSuggestion = {
   suggested_at: string | null
 }
 
+export type SecEntityKind = 'issuer' | 'security' | 'etf'
+
+export type SecBindingInfo = {
+  cik: string
+  entity_kind: SecEntityKind | string
+  entity_kind_label: string
+  entity_name: string
+  entity_type: string
+  tickers: string[]
+  exchanges: string[]
+  sic_description: string
+  confirmed: boolean
+  confirmed_at: string | null
+  source: string
+  manual_edgar_url: string
+}
+
+export type SecBindingPreview = {
+  mode: 'preview'
+  can_confirm: boolean
+  preview_token: string
+  version: number
+  used_network: boolean
+  network_error: string | null
+  source: 'sec_edgar' | 'manual_cik'
+  cik: string
+  entity_kind: SecEntityKind
+  entity_kind_label: string
+  inferred_entity_kind: string | null
+  entity_name: string
+  entity_type: string
+  tickers: string[]
+  exchanges: string[]
+  sic_description: string
+  recent_forms: string[]
+  warnings: string[]
+  manual_edgar_url: string
+  manual_search_url: string
+  no_ticker_guessing_notice: string
+}
+
+export type SecBindingConfirmed = {
+  mode: 'confirmed'
+  version: number
+  profile: ResearchProfile
+}
+
+export const STANDARD_EXPOSURE_OPTIONS: { code: string; label: string }[] = [
+  { code: 'us_rates', label: '美国利率 / 久期' },
+  { code: 'us_inflation', label: '美国通胀（CPI / PCE）' },
+  { code: 'usd_fx', label: '美元汇率' },
+  { code: 'us_liquidity', label: '美元流动性' },
+  { code: 'us_equity_broad', label: '美股宽基' },
+  { code: 'us_tech_ai', label: '美股科技 / AI' },
+  { code: 'us_treasury_short', label: '美债短久期' },
+  { code: 'us_treasury_long', label: '美债长久期' },
+  { code: 'cn_equity', label: '中国权益' },
+  { code: 'cn_rates', label: '中国利率' },
+  { code: 'hk_equity', label: '港股权益' },
+  { code: 'crypto_spot', label: '加密现货' },
+  { code: 'commodities_energy', label: '能源 / 大宗商品' },
+  { code: 'gold_precious', label: '黄金 / 贵金属' },
+]
+
+export const MAX_STANDARD_EXPOSURES = 10
+
+export const SEC_ENTITY_KIND_OPTIONS: { value: SecEntityKind; label: string }[] = [
+  { value: 'issuer', label: '发行人（上市公司）' },
+  { value: 'security', label: '特定证券 / 存托凭证' },
+  { value: 'etf', label: 'ETF / 基金信托' },
+]
+
+export { normalizeCikDraft }
+
 export type ResearchProfile = {
   id: string
   display_name: string
@@ -57,6 +142,8 @@ export type ResearchProfile = {
   binding_status: 'matched' | 'unmatched' | 'unbound'
   binding_status_label: string
   tags: string[]
+  standard_exposures?: string[]
+  sec_binding?: SecBindingInfo | null
   bookmarks: ProfileBookmark[]
   binding_history?: ProfileBindingRecord[]
 }
@@ -355,6 +442,7 @@ export function updateProfilePreferencesApi(
     version: number
     tags: string[]
     bookmarks: { id?: string; title: string; url: string; note: string }[]
+    standard_exposures?: string[]
   },
 ): Promise<{ profile: ResearchProfile }> {
   return api<{ profile: ResearchProfile }>(
@@ -362,6 +450,119 @@ export function updateProfilePreferencesApi(
     body,
     'PUT',
   )
+}
+
+export function previewSecBindingApi(
+  profileId: string,
+  body: {
+    version: number
+    cik: string
+    entity_kind: SecEntityKind
+    manual_entity_name?: string
+    allow_network: boolean
+  },
+): Promise<SecBindingPreview> {
+  return api<SecBindingPreview>(
+    `/news/profiles/${encodeURIComponent(profileId)}/sec-binding/preview`,
+    body,
+  )
+}
+
+export function confirmSecBindingApi(
+  profileId: string,
+  body: {
+    version: number
+    cik: string
+    entity_kind: SecEntityKind
+    entity_name: string
+    preview_token: string
+    source: 'sec_edgar' | 'manual_cik'
+    tickers?: string[]
+    exchanges?: string[]
+    entity_type?: string
+    sic_description?: string
+  },
+): Promise<SecBindingConfirmed> {
+  return api<SecBindingConfirmed>(
+    `/news/profiles/${encodeURIComponent(profileId)}/sec-binding/confirm`,
+    body,
+  )
+}
+
+export function clearSecBindingApi(
+  profileId: string,
+  body: { version: number },
+): Promise<{ mode: 'cleared'; version: number; profile: ResearchProfile }> {
+  return api<{ mode: 'cleared'; version: number; profile: ResearchProfile }>(
+    `/news/profiles/${encodeURIComponent(profileId)}/sec-binding/clear`,
+    body,
+  )
+}
+
+export function triggerProfileSecRefreshApi(
+  profileId: string,
+  body?: { lookback_days?: number; overlap_days?: number; force?: boolean },
+): Promise<SecRefreshJobResponse> {
+  return api<SecRefreshJobResponse>(
+    `/news/profiles/${encodeURIComponent(profileId)}/sec-refresh`,
+    body ?? { lookback_days: 90, overlap_days: 7, force: true },
+  )
+}
+
+export function fetchResearchJobApi(jobId: string): Promise<SecRefreshJobResponse> {
+  return api<SecRefreshJobResponse>(`/research/jobs/${encodeURIComponent(jobId)}`)
+}
+
+export function fetchEvidenceBodyApi(
+  itemId: string,
+  force = false,
+): Promise<NewsEvidenceBodyResponse> {
+  const qs = force ? '?force=true' : ''
+  return api<NewsEvidenceBodyResponse>(
+    `/news/evidences/${encodeURIComponent(itemId)}/fetch-body${qs}`,
+    {},
+    'POST',
+  )
+}
+
+export function fetchMacroIndicatorsApi(): Promise<MacroIndicatorsResponse> {
+  return api<MacroIndicatorsResponse>('/news/macro/indicators')
+}
+
+export function refreshMacroIndicatorsApi(): Promise<{
+  snapshot: MacroIndicatorsResponse
+  warnings: string[]
+}> {
+  return api<{ snapshot: MacroIndicatorsResponse; warnings: string[] }>(
+    '/news/macro/indicators/refresh',
+    {},
+    'POST',
+  )
+}
+
+export function fetchMacroCalendarApi(series?: string): Promise<MacroCalendarResponse> {
+  const qs = series ? `?series=${encodeURIComponent(series)}` : ''
+  return api<MacroCalendarResponse>(`/news/macro/calendar${qs}`)
+}
+
+export function syncMacroCalendarApi(): Promise<MacroCalendarSyncResponse> {
+  return api<MacroCalendarSyncResponse>('/news/macro/calendar/sync', {}, 'POST')
+}
+
+export function fetchCnFundsOverviewApi(): Promise<CnFundOverviewResponse> {
+  return api<CnFundOverviewResponse>('/news/cn-funds/overview')
+}
+
+export function refreshCnFundApi(fundCode: string): Promise<CnFundRefreshResponse> {
+  return api<CnFundRefreshResponse>(
+    `/news/cn-funds/${encodeURIComponent(fundCode)}/refresh`,
+    {},
+    'POST',
+  )
+}
+
+export function fetchCryptoContextApi(): Promise<CryptoContextResponse> {
+  return api<CryptoContextResponse>('/news/crypto/context')
 }
 
 export function validateBookmarkDraft(input: {

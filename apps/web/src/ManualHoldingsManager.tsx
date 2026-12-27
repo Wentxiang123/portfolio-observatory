@@ -451,9 +451,9 @@ export function ManualHoldingsManager({
 
   useEffect(() => {
     if (!focusAssetKey) return
-    setViewMode('asset')
-    setExpandedKeys((prev) => ({ ...prev, [focusAssetKey]: true }))
     const raf = window.requestAnimationFrame(() => {
+      setViewMode('asset')
+      setExpandedKeys((prev) => ({ ...prev, [focusAssetKey]: true }))
       assetRowRefs.current[focusAssetKey]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     })
     return () => window.cancelAnimationFrame(raf)

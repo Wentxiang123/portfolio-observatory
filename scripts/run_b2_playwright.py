@@ -94,11 +94,16 @@ def main() -> int:
         py = str(ROOT / 'services' / 'api' / '.venv' / 'Scripts' / 'python.exe')
         api_boot = (
             'import os, pathlib, uvicorn; '
-            'from app import config, db, main, import_jobs; '
+            'from app import config, db, fx, main, import_jobs; '
             'p = pathlib.Path(os.environ["B2_PRIVATE_DIR"]); '
             'p.mkdir(parents=True, exist_ok=True); '
             'config.PRIVATE = p; main.PRIVATE = p; import_jobs.PRIVATE = p; '
             'db.Base.metadata.create_all(db.engine); '
+            'stamp = db.now().isoformat(); '
+            's_fx = {"base": "USD", "rates": {"USD": "1", "CNY": "7.20", "HKD": "7.80", "USDT": "1", "USDC": "1"}, '
+            '"source": "E2E Synthetic FX", "as_of": stamp, "fetched_at": stamp, "stale": False, "error": None}; '
+            'db.Session.begin().__enter__().merge(db.Setting(key=fx.FX_CACHE_KEY, value=s_fx)) if False else None; '
+            'exec("with db.Session.begin() as _s:\\n _s.merge(db.Setting(key=fx.FX_CACHE_KEY, value=s_fx))"); '
             'uvicorn.run(main.app, host="127.0.0.1", port=int(os.environ["B2_API_PORT"]), log_level="warning")'
         )
         api_proc = subprocess.Popen([py, '-c', api_boot], env=api_env, cwd=ROOT / 'services' / 'api')
@@ -119,6 +124,8 @@ def main() -> int:
         pw_env = os.environ.copy()
         pw_env['B2_WEB_URL'] = web_base
         pw_env['B2_API_URL'] = api_base
+        pw_env['B2_DB_URL'] = db_url
+        pw_env['B2_PY'] = py
         pw_env.setdefault('PLAYWRIGHT_CHANNEL', 'msedge')
         res = subprocess.run(
             [npx, 'playwright', 'test', '--config', 'tests/playwright.b2.config.ts'],

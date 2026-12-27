@@ -42,7 +42,7 @@ from ..position_events import (
 from .dedup import check_cross_file_duplicate
 from .models import ImportCommitGroup, ImportCommitItem, ImportParseVersion, ImportSource, ImportSourceRow
 from .platforms import resolve_platform_hint
-from .pipeline import _build_existing_lookup, _fmt_dec, get_source_detail
+from .pipeline import _build_existing_lookup, _fmt_dec, _opening_conflict, get_source_detail
 from .security import resolve_safe_storage_path
 from .verifier import _currency_tolerance
 
@@ -70,6 +70,8 @@ def _canonical_asset_key(symbol: str, currency: str, platform: str) -> tuple[str
     if plat in {'ALIPAY', '天天基金'} or (cur == 'CNY' and sym.isdigit() and len(sym) == 6):
         return 'fund', 'FUND_CN', f'fund:FUND_CN:{cur}:{sym}'
     mkt = {'USD': 'US', 'HKD': 'HK', 'CNY': 'CN_SH', 'MYR': 'MY', 'JPY': 'JP', 'GBP': 'GB'}.get(cur, 'US')
+    if mkt == 'US':
+        sym = re.sub(r'[\s.]+', '-', sym)
     return 'stock', mkt, f'stock:{mkt}:{cur}:{sym}'
 
 
@@ -427,6 +429,9 @@ def commit_source_draft(
                     'fee_missing': bool(r.fee_missing),
                     'raw_occurred_at': r.raw_occurred_at,
                     'has_explicit_tz': bool(r.has_explicit_tz),
+                    'related_symbol': str((r.raw_data or {}).get('related_symbol') or '').strip().upper()[:40],
+                    'sub_kind': str((r.raw_data or {}).get('sub_kind') or '').strip().lower()[:32],
+                    'description': str((r.raw_data or {}).get('description') or '').strip()[:240],
                 }
                 for r in rows_to_write
             ],
@@ -462,6 +467,8 @@ def commit_source_draft(
             px_d = Decimal(str(r.price or 0))
             fee_str = _fmt_dec(r.fee) if (r.fee is not None and not r.fee_missing) else None
             act_id = uid()
+            rd = r.raw_data if isinstance(r.raw_data, dict) else {}
+            row_intent = str(rd.get('intent_tag') or '').strip()[:32]
             actions.append({
                 'id': act_id,
                 'action_type': 'buy_external' if r.kind == 'BUY' else 'sell_withdraw',
@@ -491,6 +498,7 @@ def commit_source_draft(
                 'raw_occurred_at': r.raw_occurred_at,
                 'has_explicit_tz': bool(r.has_explicit_tz),
                 'settlement_status': 'settled',
+                'intent_tag': row_intent,
                 'reverted': False,
                 'note': f'来自来源 {src.filename}（仅记录交易明细）',
                 'created_at': now().isoformat(),
@@ -515,6 +523,8 @@ def commit_source_draft(
             qty_d = Decimal(str(r.quantity or 0))
             px_d = Decimal(str(r.price or 0))
             fee_d = Decimal(str(r.fee))
+            rd = r.raw_data if isinstance(r.raw_data, dict) else {}
+            row_intent = str(rd.get('intent_tag') or '').strip()[:32]
             action_input = PositionActionInput(
                 account_id=target_acct.id,
                 asset_key=akey,
@@ -529,6 +539,7 @@ def commit_source_draft(
                 price=px_d,
                 amount=None,
                 fee=fee_d,
+                intent_tag=row_intent,
                 note=f'来自来源 {src.filename}（持仓操作）'[:300],
             )
             doc = record_position_action(
@@ -564,6 +575,17 @@ def commit_source_draft(
             committed_count += 1
         if committed_count > 0:
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+            earliest_occ = min((r.occurred_at_utc for r in rows_to_write if r.occurred_at_utc is not None), default=None)
+            if earliest_occ is not None:
+                from ..analytics.backfill import try_record_recalc_invalidation
+
+                try_record_recalc_invalidation(
+                    session,
+                    owner,
+                    target_acct.currency,
+                    earliest_occ,
+                    'ingestion_commit_position_action',
+                )
 
     else:
         # Strict ledger mode: verify exact balance continuity + opening balance match with existing account events!
@@ -591,8 +613,23 @@ def commit_source_draft(
             raise ValueError(f'严格账本阻断：缺少账户币种 {acct_cur_u} 的完整期初与期末余额证据。')
         op_v = Decimal(str(op_map[acct_cur_u]))
         cl_v = Decimal(str(cl_map[acct_cur_u]))
-        if abs(op_v - prev_cash) > cur_tol:
-            raise ValueError(f'严格账本阻断：期初余额 {op_v} 与账户当前账本现金 {prev_cash} {acct_cur_u} 不衔接。')
+        batch_opening_cash = sum(
+            (
+                Decimal(str(r.quantity or 0))
+                for r in rows_to_write
+                if r.kind == 'OPENING' and (not r.symbol or r.symbol.strip().upper() == acct_cur_u)
+            ),
+            Decimal(0),
+        )
+        if sum(1 for r in rows_to_write if r.kind == 'OPENING' and (not r.symbol or r.symbol.strip().upper() == acct_cur_u)) > 1:
+            raise ValueError('同一批次只能有一条期初现金基线。')
+        if batch_opening_cash > 0 and _opening_conflict(session, owner, target_acct.id):
+            raise ValueError('目标账户存在手填持仓、持仓操作或在途定投，请重新核对。')
+        if batch_opening_cash > 0 and existing_evs:
+            raise ValueError('严格账本阻断：目标账户已有历史账本流水，禁止重复写入期初现金（OPENING）基线。')
+        eff_prev_cash = prev_cash + batch_opening_cash
+        if abs(op_v - eff_prev_cash) > cur_tol:
+            raise ValueError(f'严格账本阻断：期初余额 {op_v} 与账户当前账本现金 {eff_prev_cash} {acct_cur_u} 不衔接。')
         new_event_dicts: list[dict[str, Any]] = []
         new_rows_obj: list[ImportSourceRow] = []
         for r in rows_to_write:
@@ -627,6 +664,28 @@ def commit_source_draft(
                 )
 
         for r, ev_d in zip(new_rows_obj, new_event_dicts):
+            rd = r.raw_data if isinstance(r.raw_data, dict) else {}
+            ev_evidence: dict[str, Any] = {
+                'ingestion_source_id': src.id,
+                'parse_version': pv.version_no,
+                'source_row_id': r.id,
+                'original_source_id': ev_d['source_id'],
+                'raw_occurred_at': r.raw_occurred_at,
+                'has_explicit_tz': bool(r.has_explicit_tz),
+                'locator': r.locator or {},
+            }
+            rel_sym = str(rd.get('related_symbol') or '').strip().upper()[:40]
+            sub_kind = str(rd.get('sub_kind') or '').strip().lower()[:32]
+            desc_txt = str(rd.get('description') or '').strip()[:240]
+            intent_tag = str(rd.get('intent_tag') or '').strip()[:32]
+            if rel_sym:
+                ev_evidence['related_symbol'] = rel_sym
+            if sub_kind:
+                ev_evidence['sub_kind'] = sub_kind
+            if desc_txt:
+                ev_evidence['description'] = desc_txt
+            if intent_tag:
+                ev_evidence['intent_tag'] = intent_tag
             ev_row = Event(
                 owner_id=owner,
                 account_id=target_acct.id,
@@ -641,15 +700,7 @@ def commit_source_draft(
                 fee=Decimal(ev_d['fee']),
                 fee_currency=ev_d['fee_currency'],
                 active=1,
-                evidence={
-                    'ingestion_source_id': src.id,
-                    'parse_version': pv.version_no,
-                    'source_row_id': r.id,
-                    'original_source_id': ev_d['source_id'],
-                    'raw_occurred_at': r.raw_occurred_at,
-                    'has_explicit_tz': bool(r.has_explicit_tz),
-                    'locator': r.locator or {},
-                },
+                evidence=ev_evidence,
             )
             session.add(ev_row)
             session.flush()
@@ -666,6 +717,17 @@ def commit_source_draft(
             committed_count += 1
         if committed_count > 0:
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+            earliest_occ = min((r.occurred_at_utc for r in new_rows_obj if r.occurred_at_utc is not None), default=None)
+            if earliest_occ is not None:
+                from ..analytics.backfill import try_record_recalc_invalidation
+
+                try_record_recalc_invalidation(
+                    session,
+                    owner,
+                    target_acct.currency,
+                    earliest_occ,
+                    'ingestion_commit_ledger',
+                )
 
     for ci in commit_items:
         session.add(ci)
@@ -730,7 +792,10 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
                 )
             ]
             compute(remaining, {}, acct.currency)
+            retracted_dts: list[datetime] = []
             for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.batch_id == grp.batch_id)):
+                if e.occurred_at is not None:
+                    retracted_dts.append(e.occurred_at)
                 ev_meta = dict(e.evidence) if isinstance(e.evidence, dict) else {}
                 orig_sid = str(ev_meta.get('original_source_id') or e.source_id)
                 ev_meta['original_source_id'] = orig_sid
@@ -740,6 +805,16 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
                 e.active = 0
                 _v3r.sync_ledger_event_v3(session, e)
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+            if retracted_dts:
+                from ..analytics.backfill import try_record_recalc_invalidation
+
+                try_record_recalc_invalidation(
+                    session,
+                    owner,
+                    acct.currency,
+                    min(retracted_dts),
+                    'ingestion_retract_ledger',
+                )
 
     elif grp.write_mode == 'position_action':
         # Dependency guard: refuse retracting if later active actions or unchained manual snapshots exist!
@@ -795,6 +870,24 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
                 raise CommitConflictError(str(exc.detail)) from exc
         if group_acts:
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
+            from ..analytics.backfill import _parse_iso_bj, try_record_recalc_invalidation
+
+            earliest_by_cur: dict[str, datetime] = {}
+            for act in group_acts:
+                act_cur = str(act.get('currency') or '').strip().upper()
+                dt = _parse_iso_bj(act.get('occurred_at') or act.get('created_at'))
+                if act_cur and dt is not None:
+                    prev_dt = earliest_by_cur.get(act_cur)
+                    if prev_dt is None or dt < prev_dt:
+                        earliest_by_cur[act_cur] = dt
+            for act_cur, min_dt in earliest_by_cur.items():
+                try_record_recalc_invalidation(
+                    session,
+                    owner,
+                    act_cur,
+                    min_dt,
+                    'ingestion_retract_position_action',
+                )
 
     else:
         actions = load_position_actions(session, owner)

@@ -11,6 +11,7 @@ export type RouteId =
 export type NavRouteId = Exclude<RouteId, 'upload'>
 export type TradesTab = 'records' | 'imports' | 'dca'
 export type SettingsTab = 'general' | 'audit' | 'diagnostics'
+export type AnalyticsTab = 'insights' | 'review' | 'ledger'
 
 export type NavItem = {
   id: NavRouteId
@@ -72,6 +73,13 @@ export function resolveSettingsTab(query?: URLSearchParams | null): SettingsTab 
   return 'general'
 }
 
+export function resolveAnalyticsTab(query?: URLSearchParams | null): AnalyticsTab {
+  const raw = (query?.get('tab') || '').trim().toLowerCase()
+  if (raw === 'review' || raw === 'period') return 'review'
+  if (raw === 'ledger') return 'ledger'
+  return 'insights'
+}
+
 export function buildHashUrl(
   route: RouteId,
   params?: Record<string, string | null | undefined>,
@@ -92,6 +100,11 @@ export function resolveRouteTitle(route: RouteId, query?: URLSearchParams | null
     const t = resolveTradesTab(route, query)
     const sub = t === 'imports' ? '导入批次' : t === 'dca' ? '定投' : '交易记录'
     return `${sub} · 交易管理 · 持仓观测站`
+  }
+  if (route === 'analytics') {
+    const t = resolveAnalyticsTab(query)
+    const sub = t === 'review' ? '区间复盘' : t === 'ledger' ? '账本复盘' : '组合透视'
+    return `${sub} · 收益与风险 · 持仓观测站`
   }
   const item = NAV_ITEMS.find((n) => n.id === route)
   return item ? `${item.title} · 持仓观测站` : '持仓观测站'

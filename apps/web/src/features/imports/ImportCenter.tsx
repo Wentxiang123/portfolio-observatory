@@ -339,7 +339,7 @@ export function ImportCenter({
         <div>
           <b>统一导入中心：账单核对 &amp; 交易明细导入</b>
           <small>
-            {commitModeImpactText(uploadCommitMode, importPlatform)}
+            {commitModeImpactText(uploadCommitMode, importPlatform)}（IBKR 活动账单多段 CSV 及通用多表请优先使用上方「导入草稿与核对台」）
           </small>
         </div>
         <label>

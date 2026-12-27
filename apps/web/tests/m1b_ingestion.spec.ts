@@ -146,3 +146,47 @@ test('M1b UI: IBKR experimental review + multi-section manual column mapping rec
   expect(pageErrors).toEqual([])
   expect(consoleErrors).toEqual([])
 })
+
+test('H1: confirm an IBKR opening balance and review dividend attribution without committing', async ({ page }) => {
+  const sample = [
+    'Statement,Header,Field Name,Field Value',
+    'Statement,Data,BrokerName,Interactive Brokers',
+    'Statement,Data,Period,"November 1, 2026 - November 30, 2026 EST"',
+    'Account Information,Header,Field Name,Field Value',
+    'Account Information,Data,Account,U8888001',
+    'Account Information,Data,Base Currency,USD',
+    'Cash Report,Header,Currency Summary,Currency,Total',
+    'Cash Report,Data,Starting Cash,USD,1000',
+    'Cash Report,Data,Ending Cash,USD,502.57',
+    'Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,Proceeds,Comm/Fee,Code,TradeID',
+    'Trades,Data,Order,ETFs,USD,SGOV,"2026-11-03, 09:35:00",5,100,-500,-1.00,O,T-SGOV-1',
+    'Dividends,Header,Currency,Date,Description,Amount',
+    'Dividends,Data,USD,2026-11-15,SGOV(US46436E7186) Cash Dividend USD 0.84 per Share,4.20',
+    'Withholding Tax,Header,Currency,Date,Description,Amount,Code',
+    'Withholding Tax,Data,USD,2026-11-16,SGOV(US46436E7186) Cash Dividend - US Tax,-0.63,',
+  ].join('\n')
+  await page.goto('/#trades?tab=imports')
+  await page.getByLabel('草稿平台提示').fill('IBKR')
+  await page.getByLabel('草稿币种提示').fill('USD')
+  await page.getByLabel('上传账单为草稿').setInputFiles({
+    name: 'sgov_opening.csv', mimeType: 'text/csv', buffer: Buffer.from(sample),
+  })
+  const dialog = page.getByRole('dialog', { name: '导入草稿核对台' })
+  await dialog.getByLabel('选择绑定账户').selectOption('ib_main')
+  await dialog.getByLabel('草稿写入模式').selectOption('ledger')
+  await dialog.getByLabel('草稿时间依据').selectOption('manual_override')
+  await dialog.getByLabel('草稿指定时区').selectOption('America/New_York')
+  await dialog.getByLabel('已核实无时区记录原时区').check()
+  await dialog.getByLabel(/行交易动机/).fill('long_term')
+  await expect(dialog.getByLabel(/行关联代码/).first()).toHaveValue('SGOV')
+  await dialog.getByRole('button', { name: /纯日期现金流按结算日/ }).click()
+  const submit = dialog.getByRole('button', { name: '确认提交' })
+  const seed = dialog.getByRole('button', { name: /确认建立期初现金/ })
+  await expect(seed).toBeEnabled()
+  await expect(submit).toBeDisabled()
+  await seed.click()
+  await expect(submit).toBeEnabled()
+  await expect(seed).toHaveCount(0)
+  await expect(dialog).toContainText('预计期末 502.57')
+  await expect(dialog.getByLabel(/行交易动机/)).toHaveValue('long_term')
+})

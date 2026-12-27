@@ -25,6 +25,12 @@ def normalize_generic(rows):
 def parse_file(path, currency, platform=None):
     suffix=path.suffix.lower(); notes=[]
     if suffix=='.csv':
+        from .ingestion.ibkr_csv import is_ibkr_activity_csv
+        if is_ibkr_activity_csv(path, suffix):
+            raise ValueError(
+                '检测到 IBKR 官方活动账单多段 CSV（含交易、股息、代扣税与现金报告分段）。'
+                '旧版标准单表模板入口不支持多段结构，请改用「交易管理 → 导入批次」页面上方的「导入草稿与核对台（上传为草稿）」完整解析并核平现金余额。'
+            )
         blob=path.read_bytes()
         try: text=blob.decode('utf-8-sig')
         except UnicodeDecodeError: text=blob.decode('gb18030')

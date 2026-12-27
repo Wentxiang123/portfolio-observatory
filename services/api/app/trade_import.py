@@ -617,10 +617,109 @@ def _matrix_to_records(matrix: list[list[Any]]) -> tuple[list[dict[str, Any]], l
     return records, notes
 
 
-def _extract_csv_or_text(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _extract_ibkr_activity_csv(text: str, *, default_timezone: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    """Extract equity/ETF BUY/SELL rows from an IBKR multi-section Activity Statement CSV."""
+    from .ingestion.ibkr_csv import parse_ibkr_activity_csv_text
+
+    probe = parse_ibkr_activity_csv_text(text, tz_spec=None)
+    meta = probe.get('metadata_summary') if isinstance(probe.get('metadata_summary'), dict) else {}
+    hard_blocks = meta.get('extractor_hard_blocks') if isinstance(meta.get('extractor_hard_blocks'), list) else []
+    if hard_blocks:
+        msg = '；'.join(str(b.get('message') or '') for b in hard_blocks if isinstance(b, dict) and b.get('message'))
+        raise HTTPException(422, msg or 'IBKR 账单存在阻断性结构问题，请改用「导入草稿与核对台」核验。')
+
+    tz_hint_iana = meta.get('timezone_hint_iana')
+    eff_tz = str(tz_hint_iana or default_timezone or 'America/New_York').strip()
+    bundle = parse_ibkr_activity_csv_text(text, tz_spec=eff_tz)
+    is_zh = bundle.get('extractor_name') == 'ibkr_activity_csv_zh'
+    try:
+        tz_obj = ZoneInfo(eff_tz)
+    except Exception:
+        tz_obj = BJ_TZ
+
+    records: list[dict[str, Any]] = []
+    skipped_cashflow_count = 0
+    unsupported_count = 0
+    rebate_warning_count = 0
+
+    for row in bundle.get('rows') or []:
+        role = row.get('role')
+        raw_d = row.get('raw_data') if isinstance(row.get('raw_data'), dict) else {}
+        line_no = int((row.get('locator') or {}).get('row') or row.get('row_index') or 0)
+        if role == 'unresolved' and (raw_d.get('_unsupported_product') or raw_d.get('_trade_unresolved')):
+            unsupported_count += 1
+            records.append({
+                '_row_no': line_no,
+                'symbol': str(raw_d.get('symbol') or row.get('symbol') or '').strip(),
+                'currency': str(raw_d.get('currency') or row.get('trade_currency') or '').strip().upper(),
+                'action': str(raw_d.get('asset_category') or 'unsupported'),
+                'occurred_at': str(raw_d.get('occurred_at') or '').strip(),
+                'quantity': str(raw_d.get('quantity') or '').strip(),
+                'price': str(raw_d.get('price') or '').strip(),
+                'amount': str(raw_d.get('proceeds') or '').strip(),
+                'note': str(row.get('role_reason') or '暂不支持的 IBKR 产品类别'),
+            })
+            continue
+        if role != 'trade':
+            continue
+        kind = str(row.get('kind') or '').upper()
+        if kind not in {'BUY', 'SELL'}:
+            skipped_cashflow_count += 1
+            continue
+
+        occ_utc = row.get('occurred_at_utc')
+        if isinstance(occ_utc, datetime):
+            occ_str = occ_utc.astimezone(tz_obj).isoformat()
+        else:
+            occ_str = str(row.get('raw_occurred_at') or '').strip()
+
+        asset_cat = str(raw_d.get('asset_category') or '').strip().lower()
+        inferred_asset_type = 'etf' if ('etf' in asset_cat or '交易所交易基金' in asset_cat) else 'stock'
+        if any('返佣' in str(w) for w in (row.get('warnings') or [])):
+            rebate_warning_count += 1
+
+        records.append({
+            '_row_no': line_no,
+            'symbol': str(row.get('symbol') or '').strip(),
+            'currency': str(row.get('trade_currency') or '').strip().upper(),
+            'asset_type': inferred_asset_type,
+            'action': 'buy' if kind == 'BUY' else 'sell',
+            'occurred_at': occ_str,
+            'quantity': str(row.get('quantity')) if row.get('quantity') is not None else '',
+            'price': str(row.get('price')) if row.get('price') is not None else '',
+            'amount': str(row.get('gross_amount')) if row.get('gross_amount') is not None else '',
+            'fee': str(row.get('fee')) if (row.get('fee') is not None and not row.get('fee_missing')) else '',
+            'external_ref': str(row.get('external_ref') or '').strip(),
+            'note': f'IBKR 活动账单（第 {line_no} 行）',
+        })
+
+    tz_note = (
+        f'已按账单原文时区证据（{eff_tz}）换算成交时间'
+        if tz_hint_iana
+        else f'未检测到显式时区声明，已按所选时区（{eff_tz}）换算成交时间'
+    )
+    notes: list[str] = [
+        f'识别为 IBKR 官方活动账单多段 CSV（{"中文版" if is_zh else "英文版"}），已提取 {len(records) - unsupported_count} 笔股票/ETF 买卖成交；{tz_note}。',
+    ]
+    if skipped_cashflow_count > 0:
+        notes.append(
+            f'检测到 {skipped_cashflow_count} 条非买卖现金流水（存款/取款/股息/代扣税/换汇）；快捷导入仅处理股票/ETF 买卖，如需完整现金账本与余额核平请使用「交易管理 → 导入批次 → 导入草稿与核对台」。'
+        )
+    if unsupported_count > 0:
+        notes.append(f'检测到 {unsupported_count} 条非股票/ETF 产品记录（如期权/期货等），已标红拦截，未套用现货公式。')
+    if rebate_warning_count > 0:
+        notes.append(f'检测到 {rebate_warning_count} 条正数佣金/返佣记录，未静默按费用支出处理，请人工核对。')
+    return records, notes
+
+
+def _extract_csv_or_text(text: str, *, default_timezone: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    from .ingestion.ibkr_csv import is_ibkr_activity_csv_text
+
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if not lines:
         return [], ['文件内容为空。']
+    if is_ibkr_activity_csv_text(text):
+        return _extract_ibkr_activity_csv(text, default_timezone=default_timezone)
     sample = '\n'.join(lines[:30])
     delimiter = ','
     # Prefer explicit tab if present in multiple lines (Excel copy/paste or TSV)
@@ -1208,9 +1307,12 @@ def parse_trade_upload(
     def_cur = (_parse_currency(default_currency) or 'CNY').upper()
 
     if suffix in {'.csv', '.tsv', '.txt'}:
+        from .ingestion.ibkr_csv import is_ibkr_activity_csv_text
+
         text = _decode_text_bytes(blob)
-        raw_records, notes = _extract_csv_or_text(text)
-        fmt = suffix.lstrip('.').upper()
+        is_ibkr_csv = is_ibkr_activity_csv_text(text)
+        raw_records, notes = _extract_csv_or_text(text, default_timezone=default_timezone)
+        fmt = 'IBKR_CSV' if is_ibkr_csv else suffix.lstrip('.').upper()
     elif suffix == '.xlsx':
         raw_records, notes = _extract_xlsx(blob)
         fmt = 'XLSX'

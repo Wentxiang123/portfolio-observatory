@@ -214,15 +214,25 @@ export function LiveMarketDrawer({
   }, [])
 
   useEffect(() => {
-    void loadChart(assetKey, rangeKey, false)
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void loadChart(assetKey, rangeKey, false)
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [assetKey, loadChart, rangeKey])
 
   // Subscribe to SSE /api/market/stream; fallback to snapshot polling on SSE disconnect
   useEffect(() => {
     let closed = false
     let pollTimer: ReturnType<typeof setInterval> | null = null
-    setConnState('waiting')
-    setStreamNotice(null)
+    queueMicrotask(() => {
+      if (closed) return
+      setConnState('waiting')
+      setStreamNotice(null)
+    })
 
     const activeInterval = (RANGE_OPTIONS.find((o) => o.key === rangeKey) ?? RANGE_OPTIONS[0]).interval
 
@@ -456,7 +466,7 @@ export function LiveMarketDrawer({
         es = null
       }
     }
-  }, [assetKey, chartType, rangeKey])
+  }, [assetKey, chartType, loadChart, rangeKey])
 
   // Render & manage Lightweight Charts instance
   useEffect(() => {

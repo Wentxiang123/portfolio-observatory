@@ -35,8 +35,41 @@ import {
   type ResearchReportItem,
   type ResearchReportsPage,
 } from './newsDeskModel'
+import {
+  bodyStatusMeta,
+  buildNewsEventsQueryString,
+  coverageStatusMeta,
+  eventStatusMeta,
+  formatEvidenceLocator,
+  formatExposureRatioPct,
+  formatMacroIndicatorValue,
+  isSafeEvidenceHttpsUrl,
+  macroStatusMeta,
+  verificationStatusMeta,
+  type CnFundOverviewResponse,
+  type CryptoContextResponse,
+  type MacroCalendarResponse,
+  type MacroIndicatorsResponse,
+  type NewsEventView,
+  type NewsEventsPageResponse,
+  type ResearchEventDetailResponse,
+  type ResearchEventSummary,
+} from './newsEventsModel'
 import { ResearchProfileDrawer } from './ResearchProfileDrawer'
-import { resolveAssetDisplay, type ResearchProfile } from './researchProfiles'
+import {
+  fetchCnFundsOverviewApi,
+  fetchCryptoContextApi,
+  fetchEvidenceBodyApi,
+  fetchMacroCalendarApi,
+  fetchMacroIndicatorsApi,
+  fetchResearchJobApi,
+  refreshCnFundApi,
+  refreshMacroIndicatorsApi,
+  resolveAssetDisplay,
+  syncMacroCalendarApi,
+  triggerProfileSecRefreshApi,
+  type ResearchProfile,
+} from './researchProfiles'
 
 type NewsDeskProps = {
   holdingView: HoldingView | undefined
@@ -51,7 +84,7 @@ type NewsDeskProps = {
   onOpenUpload: () => void
 }
 
-type NewsTab = 'watchlist' | 'archives'
+type NewsTab = 'watchlist' | 'events' | 'sources' | 'archives'
 
 const EMPTY_CURRENCIES: CurrencyInsight[] = []
 
@@ -134,15 +167,52 @@ export function NewsDesk({
   const [reportsError, setReportsError] = useState('')
   const [reportsLoadedOnce, setReportsLoadedOnce] = useState(false)
 
+  // N1 Read-only events list & detail state (zero external network calls)
+  const [eventView, setEventView] = useState<NewsEventView>('mainstream')
+  const [eventMatchedOnly, setEventMatchedOnly] = useState(false)
+  const [eventsPage, setEventsPage] = useState<NewsEventsPageResponse | null>(null)
+  const [eventItems, setEventItems] = useState<ResearchEventSummary[]>([])
+  const [eventsLoading, setEventsLoading] = useState(false)
+  const [eventsLoadingMore, setEventsLoadingMore] = useState(false)
+  const [eventsError, setEventsError] = useState('')
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
+  const [eventDetail, setEventDetail] = useState<ResearchEventDetailResponse | null>(null)
+  const [eventDetailLoading, setEventDetailLoading] = useState(false)
+  const [eventDetailError, setEventDetailError] = useState('')
+
+  // N2 Explicit SEC refresh & on-demand safe body fetch states (never auto-triggered!)
+  const [secRefreshProfileId, setSecRefreshProfileId] = useState('')
+  const [secRefreshing, setSecRefreshing] = useState(false)
+  const [secRefreshNotice, setSecRefreshNotice] = useState('')
+  const [secRefreshError, setSecRefreshError] = useState('')
+  const [bodyLoadingId, setBodyLoadingId] = useState<string | null>(null)
+  const [bodyFetchError, setBodyFetchError] = useState('')
+
+  // N4 Cost-ordered source expansion states (all local read-only on load!)
+  const [macroIndicators, setMacroIndicators] = useState<MacroIndicatorsResponse | null>(null)
+  const [macroCalendar, setMacroCalendar] = useState<MacroCalendarResponse | null>(null)
+  const [cnFundsOverview, setCnFundsOverview] = useState<CnFundOverviewResponse | null>(null)
+  const [cryptoContext, setCryptoContext] = useState<CryptoContextResponse | null>(null)
+  const [macroSeriesFilter, setMacroSeriesFilter] = useState<string>('')
+  const [sourcesLoading, setSourcesLoading] = useState(false)
+  const [sourcesError, setSourcesError] = useState('')
+  const [sourcesNotice, setSourcesNotice] = useState('')
+  const [macroRefreshing, setMacroRefreshing] = useState(false)
+  const [calendarSyncing, setCalendarSyncing] = useState(false)
+  const [cnFundRefreshingCode, setCnFundRefreshingCode] = useState<string | null>(null)
+
   // Clipboard copy feedback
   const [copiedId, setCopiedId] = useState('')
 
   // Concurrency guards & owner-change detection
   const overviewSeqRef = useRef(0)
   const reportsSeqRef = useRef(0)
+  const eventsSeqRef = useRef(0)
+  const eventDetailSeqRef = useRef(0)
   const ownerFpRef = useRef<string | null>(null)
   const mismatchReloadedRef = useRef<string | null>(null)
   const copyTimerRef = useRef<number | null>(null)
+  const secPollCancelledRef = useRef(false)
 
   const insightsKeySig = useMemo(() => buildInsightsKeySignature(insights), [insights])
 
@@ -161,6 +231,24 @@ export function NewsDesk({
     setLegacyExcerpts([])
     setReportsError('')
     setReportsLoadedOnce(false)
+    setEventsPage(null)
+    setEventItems([])
+    setEventsError('')
+    setSelectedEventId(null)
+    setEventDetail(null)
+    setEventDetailError('')
+    setSecRefreshProfileId('')
+    setSecRefreshing(false)
+    setSecRefreshNotice('')
+    setSecRefreshError('')
+    setBodyLoadingId(null)
+    setBodyFetchError('')
+    setMacroIndicators(null)
+    setMacroCalendar(null)
+    setCnFundsOverview(null)
+    setCryptoContext(null)
+    setSourcesError('')
+    setSourcesNotice('')
     setThresholds({
       warnPct: DEFAULT_CONCENTRATION_THRESHOLDS.warnPct,
       highPct: DEFAULT_CONCENTRATION_THRESHOLDS.highPct,
@@ -248,19 +336,229 @@ export function NewsDesk({
     }
   }, [applyOwnerFingerprint, fetchReports])
 
+  const fetchEvents = useCallback(
+    async (cursor?: string | null) => {
+      const seq = ++eventsSeqRef.current
+      const append = Boolean(cursor)
+      if (append) {
+        setEventsLoadingMore(true)
+      } else {
+        setEventsLoading(true)
+      }
+      setEventsError('')
+      try {
+        const qs = buildNewsEventsQueryString({
+          view: eventView,
+          currency: selectedCurrency || undefined,
+          matchedOnly: eventMatchedOnly,
+          limit: 20,
+          cursor,
+        })
+        const page = await api<NewsEventsPageResponse>(`/news/events?${qs}`)
+        if (seq !== eventsSeqRef.current) return
+        applyOwnerFingerprint(page.owner_fingerprint)
+        setEventsPage(page)
+        setEventItems((prev) => {
+          if (!append) return page.items
+          const seen = new Set(prev.map((item) => item.id))
+          const extra = page.items.filter((item) => !seen.has(item.id))
+          return [...prev, ...extra]
+        })
+      } catch (err) {
+        if (seq !== eventsSeqRef.current) return
+        setEventsError(parseApiError(err).message)
+      } finally {
+        if (seq === eventsSeqRef.current) {
+          setEventsLoading(false)
+          setEventsLoadingMore(false)
+        }
+      }
+    },
+    [applyOwnerFingerprint, eventMatchedOnly, eventView, selectedCurrency],
+  )
+
+  const openEventDetail = useCallback(
+    async (eventId: string) => {
+      if (selectedEventId === eventId && eventDetail?.event.id === eventId) {
+        setSelectedEventId(null)
+        setEventDetail(null)
+        setEventDetailError('')
+        return
+      }
+      const seq = ++eventDetailSeqRef.current
+      setSelectedEventId(eventId)
+      setEventDetail(null)
+      setEventDetailLoading(true)
+      setEventDetailError('')
+      try {
+        const curQs = selectedCurrency ? `?currency=${encodeURIComponent(selectedCurrency)}` : ''
+        const detail = await api<ResearchEventDetailResponse>(
+          `/news/events/${encodeURIComponent(eventId)}${curQs}`,
+        )
+        if (seq !== eventDetailSeqRef.current) return
+        applyOwnerFingerprint(detail.owner_fingerprint)
+        setEventDetail(detail)
+      } catch (err) {
+        if (seq !== eventDetailSeqRef.current) return
+        setEventDetailError(parseApiError(err).message)
+      } finally {
+        if (seq === eventDetailSeqRef.current) {
+          setEventDetailLoading(false)
+        }
+      }
+    },
+    [applyOwnerFingerprint, eventDetail?.event.id, selectedCurrency, selectedEventId],
+  )
+
+  const fetchN4Sources = useCallback(
+    async (seriesOverride?: string) => {
+      setSourcesLoading(true)
+      setSourcesError('')
+      try {
+        const effSeries = seriesOverride !== undefined ? seriesOverride : macroSeriesFilter
+        const [ind, cal, cn, cry] = await Promise.all([
+          fetchMacroIndicatorsApi(),
+          fetchMacroCalendarApi(effSeries || undefined),
+          fetchCnFundsOverviewApi(),
+          fetchCryptoContextApi(),
+        ])
+        applyOwnerFingerprint(ind.owner_fingerprint)
+        setMacroIndicators(ind)
+        setMacroCalendar(cal)
+        setCnFundsOverview(cn)
+        setCryptoContext(cry)
+      } catch (err) {
+        setSourcesError(parseApiError(err).message)
+      } finally {
+        setSourcesLoading(false)
+      }
+    },
+    [applyOwnerFingerprint, macroSeriesFilter],
+  )
+
+  const handleRefreshMacroIndicators = useCallback(async () => {
+    setMacroRefreshing(true)
+    setSourcesError('')
+    setSourcesNotice('')
+    try {
+      const res = await refreshMacroIndicatorsApi()
+      setMacroIndicators(res.snapshot)
+      const warnText = res.warnings.length > 0 ? `（提示：${res.warnings.join('；')}）` : ''
+      setSourcesNotice(`宏观指标日线缓存已更新${warnText}`)
+      const cry = await fetchCryptoContextApi()
+      setCryptoContext(cry)
+    } catch (err) {
+      setSourcesError(parseApiError(err).message)
+    } finally {
+      setMacroRefreshing(false)
+    }
+  }, [])
+
+  const handleSyncMacroCalendar = useCallback(async () => {
+    setCalendarSyncing(true)
+    setSourcesError('')
+    setSourcesNotice('')
+    try {
+      const res = await syncMacroCalendarApi()
+      setSourcesNotice(
+        `已从本地 data/macro_calendar.json 同步 ${res.synced_events} 条宏观日程（新增 ${res.created_events}、更新 ${res.updated_events}，零外网请求）。`,
+      )
+    } catch (err) {
+      setSourcesError(parseApiError(err).message)
+    } finally {
+      setCalendarSyncing(false)
+    }
+  }, [])
+
+  const handleRefreshCnFund = useCallback(async (fundCode: string) => {
+    setCnFundRefreshingCode(fundCode)
+    setSourcesError('')
+    setSourcesNotice('')
+    try {
+      const res = await refreshCnFundApi(fundCode)
+      const pagesTxt = res.pages_fetched ? `（翻页 ${res.pages_fetched} 页）` : ''
+      if (res.ok) {
+        const warnTxt = res.warnings.length > 0 ? `；提示：${res.warnings.join('；')}` : ''
+        setSourcesNotice(
+          `基金 ${fundCode} 白名单披露刷新完成${pagesTxt}：新增 ${res.ingested_items} 条、去重 ${res.deduplicated_items} 条，已到达覆盖边界并更新水位${warnTxt}。`,
+        )
+      } else if (res.partial_coverage) {
+        setSourcesError(
+          res.error_message ||
+            `基金 ${fundCode} 仅部分覆盖${pagesTxt}（新增 ${res.ingested_items} 条），未到达 90 天边界，已保留旧成功水位。`,
+        )
+      } else {
+        setSourcesError(res.error_message || `基金 ${fundCode} 刷新失败，请通过证监会官网人工核验。`)
+      }
+      const updated = await fetchCnFundsOverviewApi()
+      setCnFundsOverview(updated)
+    } catch (err) {
+      setSourcesError(parseApiError(err).message)
+    } finally {
+      setCnFundRefreshingCode(null)
+    }
+  }, [])
+
+  // Load N4 local read-only sources when switching to `sources` tab (zero external network calls)
+  useEffect(() => {
+    if (activeTab !== 'sources') return
+    void ledgerVersion
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void fetchN4Sources()
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [activeTab, fetchN4Sources, ledgerVersion])
+
+  // Load N1 events when switching to events tab or changing filters/ledger version
+  useEffect(() => {
+    if (activeTab !== 'events') return
+    void ledgerVersion
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void fetchEvents(null)
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [activeTab, fetchEvents, ledgerVersion])
+
   // Load research overview on mount and whenever dashboard holdings/ledger version changes.
   useEffect(() => {
-    void fetchOverview()
+    void ledgerVersion
+    void insightsKeySig
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void fetchOverview()
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [fetchOverview, ledgerVersion, insightsKeySig])
 
   // Load personal report archive on mount (and when ledger version changes if already loaded).
   useEffect(() => {
-    void fetchReports(null)
+    void ledgerVersion
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void fetchReports(null)
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [fetchReports, ledgerVersion])
 
-  // Clear copy feedback timer on unmount.
+  // Clear copy feedback timer & cancel any active SEC job polling on unmount.
   useEffect(() => {
+    secPollCancelledRef.current = false
     return () => {
+      secPollCancelledRef.current = true
       if (copyTimerRef.current != null) {
         window.clearTimeout(copyTimerRef.current)
       }
@@ -333,6 +631,117 @@ export function NewsDesk({
     [profilesByKey, overview?.profiles_by_key],
   )
 
+  const secConfirmedProfiles = useMemo(() => {
+    const byId = new Map<string, ResearchProfile>()
+    for (const p of Object.values(effectiveProfilesByKey)) {
+      if (p?.id && p.sec_binding?.confirmed && p.sec_binding?.cik) {
+        byId.set(p.id, p)
+      }
+    }
+    for (const p of overview?.unmatched_profiles ?? []) {
+      if (p?.id && p.sec_binding?.confirmed && p.sec_binding?.cik) {
+        byId.set(p.id, p)
+      }
+    }
+    return Array.from(byId.values())
+  }, [effectiveProfilesByKey, overview?.unmatched_profiles])
+
+  const selectedSecProfile = useMemo(() => {
+    if (!secConfirmedProfiles.length) return null
+    if (secRefreshProfileId) {
+      const hit = secConfirmedProfiles.find((p) => p.id === secRefreshProfileId)
+      if (hit) return hit
+    }
+    return secConfirmedProfiles[0]
+  }, [secConfirmedProfiles, secRefreshProfileId])
+
+  const handleTriggerSecRefresh = useCallback(async () => {
+    if (!selectedSecProfile || secRefreshing) return
+    setSecRefreshing(true)
+    setSecRefreshError('')
+    setSecRefreshNotice(
+      `已提交「${selectedSecProfile.display_name}」（CIK ${selectedSecProfile.sec_binding?.cik}）的 SEC 公告刷新任务…`,
+    )
+    try {
+      const job = await triggerProfileSecRefreshApi(selectedSecProfile.id, {
+        lookback_days: 90,
+        overlap_days: 7,
+        force: true,
+      })
+      let latest = job
+      for (let i = 0; i < 40; i += 1) {
+        if (secPollCancelledRef.current) return
+        if (
+          latest.status === 'succeeded' ||
+          latest.status === 'partial' ||
+          latest.status === 'failed' ||
+          latest.status === 'cancelled'
+        ) {
+          break
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 600))
+        if (secPollCancelledRef.current) return
+        latest = await fetchResearchJobApi(job.id)
+      }
+      if (secPollCancelledRef.current) return
+      if (latest.status === 'succeeded') {
+        const s = latest.result_summary ?? {}
+        const ingested = Number(s.ingested_items ?? 0)
+        const dedup = Number(s.deduplicated_items ?? 0)
+        setSecRefreshNotice(
+          `SEC 刷新完成（${selectedSecProfile.display_name}）：新增 ${ingested} 条、去重 ${dedup} 条申报索引（覆盖窗口 ${String(s.window_from ?? '')} ~ ${String(s.window_to ?? '')}）。`,
+        )
+        await fetchEvents(null)
+      } else if (latest.status === 'queued' || latest.status === 'running') {
+        setSecRefreshNotice(
+          latest.error_message ||
+            'SEC 刷新任务仍在后台排队或等待限流退避（未推进旧成功水位），稍后可点击「刷新列表」查看结果。',
+        )
+      } else {
+        setSecRefreshError(latest.error_message || `SEC 刷新未完成（状态：${latest.status}），已保留旧成功水位。`)
+        await fetchEvents(null)
+      }
+    } catch (err) {
+      if (!secPollCancelledRef.current) {
+        setSecRefreshError(parseApiError(err).message)
+      }
+    } finally {
+      if (!secPollCancelledRef.current) {
+        setSecRefreshing(false)
+      }
+    }
+  }, [fetchEvents, secRefreshing, selectedSecProfile])
+
+  const handleFetchEvidenceBody = useCallback(async (itemId: string, force = false) => {
+    setBodyLoadingId(itemId)
+    setBodyFetchError('')
+    try {
+      const res = await fetchEvidenceBodyApi(itemId, force)
+      setEventDetail((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          evidences: prev.evidences.map((item) =>
+            item.id === itemId
+              ? {
+                  ...item,
+                  body_status: res.body_status,
+                  body_excerpt: res.body_excerpt,
+                  body_fetched_at: res.body_fetched_at,
+                  body_truncated: res.body_truncated,
+                  body_issues: res.body_issues,
+                }
+              : item,
+          ),
+        }
+      })
+    } catch (err) {
+      setBodyFetchError(parseApiError(err).message)
+    } finally {
+      setBodyLoadingId(null)
+    }
+  }, [])
+
   const currencyTags = useMemo(() => {
     if (!activeCurrency) return []
     const set = new Set<string>()
@@ -393,6 +802,7 @@ export function NewsDesk({
         onReloadDashboard(),
         fetchOverview(),
         fetchReports(null),
+        ...(activeTab === 'events' ? [fetchEvents(null)] : []),
       ])
     } finally {
       setReloadingAll(false)
@@ -1241,6 +1651,970 @@ export function NewsDesk({
     )
   }
 
+  function renderEventsTab() {
+    const covMeta = coverageStatusMeta(eventsPage?.coverage_status, eventsPage?.coverage_status_label)
+    return (
+      <section className="card news-events-section" aria-label="研究事件观察">
+        <div className="section-heading wrap-heading">
+          <div>
+            <span className="eyebrow">RESEARCH EVENTS · LOCAL READ-ONLY</span>
+            <h2>事件列表与可追溯证据</h2>
+          </div>
+          <div className="action-group" style={{ flexWrap: 'wrap' }}>
+            <div className="choice-segmented" role="group" aria-label="事件视图切换">
+              <button
+                type="button"
+                className={eventView === 'mainstream' ? 'choice-active' : ''}
+                onClick={() => {
+                  setEventView('mainstream')
+                  setSelectedEventId(null)
+                  setEventDetail(null)
+                }}
+              >
+                主流事件
+              </button>
+              <button
+                type="button"
+                className={eventView === 'scheduled' ? 'choice-active' : ''}
+                onClick={() => {
+                  setEventView('scheduled')
+                  setSelectedEventId(null)
+                  setEventDetail(null)
+                }}
+              >
+                计划日程
+              </button>
+            </div>
+            <button
+              type="button"
+              className={`preset-btn ${eventMatchedOnly ? 'active' : ''}`}
+              onClick={() => setEventMatchedOnly((prev) => !prev)}
+            >
+              {eventMatchedOnly ? '仅看与我相关 ✓' : '仅看与我相关'}
+            </button>
+            <button
+              type="button"
+              className="secondary compact-btn"
+              disabled={eventsLoading}
+              onClick={() => void fetchEvents(null)}
+            >
+              {eventsLoading ? '加载中…' : '刷新列表'}
+            </button>
+          </div>
+        </div>
+
+        {/* Coverage status strip distinguishing all coverage states */}
+        <div className="news-events-coverage-strip" role="status" aria-label="事件覆盖状态">
+          <div className="action-group" style={{ flexWrap: 'wrap' }}>
+            <span className={`pill ${covMeta.tone}`}>覆盖状态：{covMeta.label}</span>
+            <span className="pill">自动联网抓取：已关闭（仅手动刷新）</span>
+            {selectedCurrency && <span className="pill">当前币种筛选：{selectedCurrency}</span>}
+          </div>
+          <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
+            {eventsPage?.coverage_detail ||
+              '当前页面仅读取本地已落库的公开证据与本人匹配记录，不发起外部网络请求，不以假消息填充空状态。'}
+          </p>
+          {eventsPage && eventsPage.profile_coverage.length > 0 && (
+            <div className="news-profile-cov-list">
+              {eventsPage.profile_coverage.slice(0, 6).map((pc) => {
+                const pm = coverageStatusMeta(pc.coverage_status, pc.coverage_status_label)
+                return (
+                  <span
+                    key={`${pc.profile_id}:${pc.source}`}
+                    className={`pill ${pm.tone}`}
+                    title={pc.failure_reason || pc.last_success_at || pm.label}
+                  >
+                    {pc.profile_name} · {pm.label}
+                  </span>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* N2 Explicit SEC EDGAR manual refresh control (confirmed CIK profiles only) */}
+        <div className="news-sec-refresh-bar" aria-label="SEC 公告手动刷新">
+          {secConfirmedProfiles.length > 0 && selectedSecProfile ? (
+            <div className="news-sec-refresh-row">
+              <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                <label className="news-sec-select-label">
+                  <span>已确认 SEC 主体：</span>
+                  <select
+                    value={selectedSecProfile.id}
+                    disabled={secRefreshing}
+                    onChange={(e) => setSecRefreshProfileId(e.target.value)}
+                  >
+                    {secConfirmedProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.display_name}（CIK {p.sec_binding?.cik} · {p.sec_binding?.entity_kind_label}）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="primary compact-btn"
+                  disabled={secRefreshing}
+                  onClick={() => void handleTriggerSecRefresh()}
+                >
+                  {secRefreshing ? '正在刷新 SEC 申报…' : '手动刷新 SEC 公告（近 90 天）'}
+                </button>
+              </div>
+              <small className="muted">
+                覆盖 10-K / 10-Q / 8-K / 20-F / 6-K 及修订与撤回；先落索引与官方链接，未解析正文不推断业绩，失败不前移成功水位。
+              </small>
+            </div>
+          ) : (
+            <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+              尚未确认任何美股 / ETF 档案的 SEC CIK 主体。请在「持仓观察」中打开对应资产的「档案管理」→「SEC EDGAR 主体绑定」，完成 CIK 预览与人工确认后即可手动刷新 SEC 公告（系统不会按代码自动猜测）。
+            </p>
+          )}
+          {secRefreshNotice && (
+            <div className="preview-result" role="status" style={{ marginTop: 8 }}>
+              {secRefreshNotice}
+            </div>
+          )}
+          {secRefreshError && (
+            <div className="toast error" role="alert" style={{ marginTop: 8 }}>
+              {secRefreshError}
+            </div>
+          )}
+        </div>
+
+        {eventsError && (
+          <div className="toast error" role="alert" style={{ marginTop: 12 }}>
+            <span>{eventsError}</span>
+            <button
+              type="button"
+              className="secondary compact-btn"
+              style={{ marginLeft: 10 }}
+              onClick={() => void fetchEvents(null)}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {eventsLoading && !eventsPage && (
+          <div className="loading" style={{ marginTop: 12 }}>
+            正在加载本地研究事件列表…
+          </div>
+        )}
+
+        {!eventsLoading && eventItems.length === 0 && !eventsError && (
+          <div className="empty compact-empty" style={{ marginTop: 12 }}>
+            <h3>{eventView === 'scheduled' ? '暂无已落库的计划日程事件' : '暂无可展示的本地事件'}</h3>
+            <p>
+              当前覆盖状态为「{covMeta.label}」。N1 仅展示经质量校验入库的本地公开证据与本人匹配记录，不自动联网抓取，也不填充示例假新闻。
+            </p>
+          </div>
+        )}
+
+        {eventItems.length > 0 && (
+          <div className="news-events-list" aria-label="研究事件列表">
+            {eventItems.map((ev) => {
+              const stMeta = eventStatusMeta(ev.status, ev.status_label)
+              const isOpen = selectedEventId === ev.id
+              const timeStr =
+                eventView === 'scheduled'
+                  ? ev.scheduled_at
+                    ? `计划：${formatDateTime(ev.scheduled_at)}`
+                    : '计划时间待定'
+                  : ev.published_at || ev.occurred_at
+                    ? `发布：${formatDateTime(ev.published_at || ev.occurred_at || '')}`
+                    : ev.scheduled_at
+                      ? `计划：${formatDateTime(ev.scheduled_at)}`
+                      : ''
+              return (
+                <article key={ev.id} className={`news-event-card ${isOpen ? 'expanded' : ''}`}>
+                  <div className="news-event-card-head">
+                    <div className="news-event-meta-pills">
+                      <span className={`pill ${stMeta.tone}`}>{stMeta.label}</span>
+                      <span className="pill">{ev.event_type}</span>
+                      {ev.currency && <span className="pill">{ev.currency}</span>}
+                      {ev.revision_count > 0 && (
+                        <span className="pill warn">已修订 {ev.revision_count} 次</span>
+                      )}
+                      <span className="pill">{ev.evidence_count} 条证据</span>
+                    </div>
+                    {timeStr && <small className="muted mono">{timeStr}</small>}
+                  </div>
+
+                  <div className="news-event-card-body">
+                    <h3>{ev.title}</h3>
+                    <p className="muted news-event-subject">
+                      主体：<b>{ev.subject_name || ev.subject_key}</b>
+                      {ev.subject_name && ev.subject_key && (
+                        <span className="mono">（{ev.subject_key}）</span>
+                      )}
+                    </p>
+                    {ev.summary && <p className="news-event-summary">{ev.summary}</p>}
+                  </div>
+
+                  {ev.matches.length > 0 && (
+                    <div className="news-event-match-strip">
+                      {ev.matches.map((m) => (
+                        <span key={`${ev.id}:${m.profile_id}`} className="pill green">
+                          {m.profile_name} · {m.match_path_label}
+                          {m.in_current_holdings ? ' · 当前持仓' : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="news-event-card-actions">
+                    <button
+                      type="button"
+                      className="secondary compact-btn"
+                      aria-expanded={isOpen}
+                      onClick={() => void openEventDetail(ev.id)}
+                    >
+                      {isOpen ? '收起事件详情' : '查看事件详情与证据'}
+                    </button>
+                    {ev.latest_evidence_url && isSafeEvidenceHttpsUrl(ev.latest_evidence_url) && (
+                      <a
+                        className="text-button"
+                        href={ev.latest_evidence_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        打开最新原文 ↗
+                      </a>
+                    )}
+                  </div>
+
+                  {isOpen && (
+                    <div className="news-event-detail-panel" role="region" aria-label="研究事件详情">
+                      {eventDetailLoading && (
+                        <div className="loading">正在加载可追溯证据链…</div>
+                      )}
+                      {eventDetailError && (
+                        <div className="toast error" role="alert">
+                          {eventDetailError}
+                        </div>
+                      )}
+                      {eventDetail && eventDetail.event.id === ev.id && (
+                        <>
+                          {/* N3 Observation Window & Active Verification Summary */}
+                          {(eventDetail.observation_window || eventDetail.verification_summary) && (
+                            <div className="news-detail-block news-n3-context-strip" aria-label="观察窗口与核验状态">
+                              <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                                {eventDetail.observation_window && (
+                                  <span className="pill">{eventDetail.observation_window.label}</span>
+                                )}
+                                {eventDetail.verification_summary && (() => {
+                                  const vs = eventDetail.verification_summary
+                                  const vm = verificationStatusMeta(vs.status, vs.status_label)
+                                  if (vs.historical_verified && vs.latest_refresh_failed) {
+                                    return (
+                                      <>
+                                        <span className="pill green">历史证据已核验</span>
+                                        <span className="pill warn">最新刷新失败</span>
+                                      </>
+                                    )
+                                  }
+                                  return <span className={`pill ${vm.tone}`}>{vm.label}</span>
+                                })()}
+                              </div>
+                              {eventDetail.observation_window && (
+                                <small className="muted">{eventDetail.observation_window.detail}</small>
+                              )}
+                              {eventDetail.verification_summary && (
+                                <small className="muted">
+                                  {eventDetail.verification_summary.detail}
+                                  {eventDetail.verification_summary.last_success_at
+                                    ? `（最后成功刷新：${formatDateTime(eventDetail.verification_summary.last_success_at)}）`
+                                    : ''}
+                                </small>
+                              )}
+                              {eventDetail.verification_summary?.historical_verified &&
+                                eventDetail.verification_summary?.latest_refresh_failed &&
+                                eventDetail.verification_summary.latest_failure_detail && (
+                                  <small className="conflict-tag" role="status" style={{ display: 'block', marginTop: 4 }}>
+                                    ⚠ {eventDetail.verification_summary.latest_failure_detail}
+                                  </small>
+                                )}
+                            </div>
+                          )}
+
+                          {/* N3 Original vs Revised Value Records */}
+                          {eventDetail.value_records && eventDetail.value_records.length > 0 && (
+                            <div className="news-detail-block" aria-label="原值与修订值记录">
+                              <strong>原值 / 修订值核对</strong>
+                              <div className="table-scroll" style={{ marginTop: 6 }}>
+                                <table>
+                                  <thead>
+                                    <tr>
+                                      <th>指标</th>
+                                      <th>首次发布原值</th>
+                                      <th>修订值</th>
+                                      <th>预期 / 前值</th>
+                                      <th>来源</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {eventDetail.value_records.map((vr, i) => (
+                                      <tr key={`${vr.label}-${i}`}>
+                                        <td><b>{vr.label}</b></td>
+                                        <td className="mono">{vr.original_value ?? '—'}{vr.unit ? ` ${vr.unit}` : ''}</td>
+                                        <td className="mono">{vr.revised_value ?? '—'}{vr.revised_value && vr.unit ? ` ${vr.unit}` : ''}</td>
+                                        <td className="mono">
+                                          {vr.expected_value ?? '—'} / {vr.previous_value ?? '—'}
+                                        </td>
+                                        <td>{vr.source || '—'}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* N3 Deduplicated 3-Path Holding Exposure Projection */}
+                          {eventDetail.exposure && (
+                            <div className="news-detail-block news-exposure-box" aria-label="持仓关联与去重暴露">
+                              <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                                <strong>持仓关联与去重暴露（{eventDetail.exposure.currency}）</strong>
+                                <span
+                                  className={`pill ${
+                                    eventDetail.exposure.holdings_basis === 'current_holdings_fallback'
+                                      ? 'warn'
+                                      : 'green'
+                                  }`}
+                                >
+                                  {eventDetail.exposure.holdings_basis_label}
+                                </span>
+                              </div>
+                              <div className="news-exposure-metrics">
+                                <div>
+                                  <small className="muted">已知去重暴露</small>
+                                  <b className="mono">
+                                    {formatFlexibleNumber(eventDetail.exposure.known_exposure_value, 2)}{' '}
+                                    {eventDetail.exposure.currency}（
+                                    {formatExposureRatioPct(eventDetail.exposure.known_exposure_ratio)}）
+                                  </b>
+                                </div>
+                                <div>
+                                  <small className="muted">计算分母（{eventDetail.exposure.holdings_as_of}）</small>
+                                  <b className="mono">
+                                    {formatFlexibleNumber(eventDetail.exposure.denominator_value, 2)}{' '}
+                                    {eventDetail.exposure.currency}
+                                  </b>
+                                </div>
+                                <div>
+                                  <small className="muted">未披露成分份额</small>
+                                  <b className="mono">
+                                    {formatFlexibleNumber(eventDetail.exposure.undisclosed_value, 2)}{' '}
+                                    {eventDetail.exposure.currency}（
+                                    {formatExposureRatioPct(eventDetail.exposure.undisclosed_ratio)}）
+                                  </b>
+                                </div>
+                              </div>
+                              {eventDetail.exposure.paths.length > 0 ? (
+                                <div className="news-exposure-paths">
+                                  {eventDetail.exposure.paths.map((p, idx) => (
+                                    <div key={`${p.holding_key}:${p.path_type}:${idx}`} className="news-exposure-path-row">
+                                      <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                                        <span className={`pill ${p.deduplicated ? '' : 'green'}`}>
+                                          {p.path_type_label}
+                                        </span>
+                                        <b>{p.holding_symbol}</b>
+                                        {p.holding_name && <small className="muted">{p.holding_name}</small>}
+                                        <small className="mono">
+                                          原始持仓 {formatFlexibleNumber(p.raw_holding_value, 2)} → 计入{' '}
+                                          {formatFlexibleNumber(p.effective_value, 2)}（
+                                          {formatExposureRatioPct(p.effective_ratio)}）
+                                        </small>
+                                      </div>
+                                      {p.chain.length > 0 && (
+                                        <small className="muted mono">路径：{p.chain.join(' → ')}</small>
+                                      )}
+                                      {p.deduplication_note && (
+                                        <small className="muted">去重说明：{p.deduplication_note}</small>
+                                      )}
+                                      {p.channel_explanation && (
+                                        <small className="muted">渠道说明：{p.channel_explanation}</small>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <small className="muted">当前币种持仓未通过直接、穿透或标准暴露枚举命中该事件。</small>
+                              )}
+                              {eventDetail.exposure.warnings.length > 0 && (
+                                <ul className="sec-preview-warnings" style={{ marginTop: 6 }}>
+                                  {eventDetail.exposure.warnings.map((w, i) => (
+                                    <li key={i}>⚠ {w}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              <small className="muted" style={{ display: 'block', marginTop: 6 }}>
+                                {eventDetail.exposure.correlation_disclaimer}
+                              </small>
+                            </div>
+                          )}
+
+                          {eventDetail.event.matches.length > 0 && (
+                            <div className="news-detail-block">
+                              <strong>本人档案匹配明细</strong>
+                              <ul className="news-detail-match-list">
+                                {eventDetail.event.matches.map((m) => (
+                                  <li key={m.profile_id}>
+                                    <b>{m.profile_name}</b>（{m.match_path_label} · 绑定版本 v{m.binding_version}）：
+                                    {m.match_reason}
+                                    {m.matched_asset_key && (
+                                      <code className="mono"> [{m.matched_asset_key}]</code>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          <div className="news-detail-block" aria-label="可追溯证据链">
+                            <strong>可追溯公开证据（{eventDetail.evidences.length} 条）</strong>
+                            {eventDetail.evidences.length === 0 ? (
+                              <p className="muted" style={{ fontSize: 12 }}>
+                                暂无关联证据条目。
+                              </p>
+                            ) : (
+                              <div className="news-evidence-list">
+                                {eventDetail.evidences.map((item) => {
+                                  const locText = formatEvidenceLocator(item.evidence_locator)
+                                  const canOpenLink =
+                                    item.url_safe && isSafeEvidenceHttpsUrl(item.canonical_url)
+                                  const bMeta = bodyStatusMeta(item.body_status)
+                                  const isBodyLoading = bodyLoadingId === item.id
+                                  return (
+                                    <div key={item.id} className="news-evidence-row">
+                                      <div className="news-evidence-head">
+                                        <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                                          <b>{item.source}</b>
+                                          <code className="mono">{item.external_id}</code>
+                                          <span className="pill">v{item.content_version}</span>
+                                          <span className="pill">{item.correction_status_label}</span>
+                                          <span className="pill">{item.relation_type_label}</span>
+                                          <span
+                                            className={`pill ${
+                                              item.quality_status === 'passed' ? 'green' : 'warn'
+                                            }`}
+                                          >
+                                            {item.quality_status_label}
+                                          </span>
+                                          {item.source === 'sec_edgar' && (
+                                            <span className={`pill ${bMeta.tone}`}>{bMeta.label}</span>
+                                          )}
+                                          {item.supersedes_item_id && (
+                                            <span className="pill warn">
+                                              替代前序证据 {item.supersedes_item_id.slice(0, 8)}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <small className="muted mono">
+                                          发布 {formatDateTime(item.published_at)} · 解析器 {item.parser_version}
+                                        </small>
+                                      </div>
+                                      <p className="news-evidence-title">{item.title}</p>
+                                      {item.summary && <p className="muted news-evidence-summary">{item.summary}</p>}
+                                      {locText && (
+                                        <small className="muted mono">证据定位：{locText}</small>
+                                      )}
+                                      {item.body_status && item.body_status !== 'not_fetched' && (
+                                        <div className="news-evidence-body-box" aria-label="纯文本安全正文摘要">
+                                          <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                                            <strong style={{ fontSize: 12 }}>
+                                              纯文本安全摘要（已剥离脚本与外部资源）
+                                            </strong>
+                                            {item.body_fetched_at && (
+                                              <small className="muted mono">
+                                                提取于 {formatDateTime(item.body_fetched_at)}
+                                              </small>
+                                            )}
+                                          </div>
+                                          {item.body_issues && item.body_issues.length > 0 && (
+                                            <small className="conflict-tag" style={{ display: 'block', marginTop: 4 }}>
+                                              ⚠ 正文异常提示：{item.body_issues.join('、')}（未推断业绩，请直接核验官方原文）
+                                            </small>
+                                          )}
+                                          {item.body_excerpt ? (
+                                            <div className="news-evidence-body-text">
+                                              {item.body_excerpt}
+                                            </div>
+                                          ) : (
+                                            <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
+                                              正文无可安全提取的文本内容，请直接打开官方链接核验。
+                                            </p>
+                                          )}
+                                          {item.body_truncated && (
+                                            <small className="muted">摘要已按安全长度上限截断，完整内容请查阅官方原文。</small>
+                                          )}
+                                        </div>
+                                      )}
+                                      {bodyFetchError && bodyLoadingId === null && item.can_fetch_body && (
+                                        <small className="conflict-tag" role="alert">
+                                          {bodyFetchError}
+                                        </small>
+                                      )}
+                                      <div className="news-evidence-link-row">
+                                        {canOpenLink && item.canonical_url ? (
+                                          <a
+                                            className="text-button"
+                                            href={item.canonical_url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                          >
+                                            核验原始公开链接 ↗
+                                          </a>
+                                        ) : (
+                                          <span className="muted" style={{ fontSize: 12 }}>
+                                            原文链接未通过公开 HTTPS 安全校验，已禁用跳转。
+                                          </span>
+                                        )}
+                                        {item.can_fetch_body && (
+                                          <button
+                                            type="button"
+                                            className="secondary compact-btn"
+                                            disabled={isBodyLoading}
+                                            onClick={() =>
+                                              void handleFetchEvidenceBody(
+                                                item.id,
+                                                item.body_status === 'incomplete' ||
+                                                  item.body_status === 'malformed',
+                                              )
+                                            }
+                                          >
+                                            {isBodyLoading
+                                              ? '正在提取纯文本摘要…'
+                                              : item.body_status === 'parsed'
+                                                ? '已缓存安全正文摘要'
+                                                : item.body_status === 'incomplete' ||
+                                                    item.body_status === 'malformed'
+                                                  ? '重新拉取安全正文摘要'
+                                                  : '按需获取安全正文摘要'}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        )}
+
+        {eventsPage?.has_more && eventsPage.next_cursor && (
+          <div style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="secondary"
+              disabled={eventsLoadingMore}
+              onClick={() => void fetchEvents(eventsPage.next_cursor)}
+            >
+              {eventsLoadingMore ? '加载更多中…' : '加载更多事件'}
+            </button>
+          </div>
+        )}
+      </section>
+    )
+  }
+
+  function renderSourcesTab() {
+    return (
+      <div className="n4-sources-stack" aria-label="扩展信源与宏观背景">
+        {sourcesNotice && (
+          <div className="toast success" role="status">
+            <span>{sourcesNotice}</span>
+            <button type="button" aria-label="关闭提示" onClick={() => setSourcesNotice('')}>
+              ×
+            </button>
+          </div>
+        )}
+        {sourcesError && (
+          <div className="toast error" role="alert">
+            <span>{sourcesError}</span>
+          </div>
+        )}
+
+        {/* 1. Macro Regime Indicators (^VIX, ^TNX, DX-Y.NYB) */}
+        <section className="card" aria-label="宏观波动与利率指标">
+          <div className="section-heading wrap-heading">
+            <div>
+              <span className="eyebrow">MACRO REGIME · LOCAL CACHE</span>
+              <h2>宏观波动与利率分位（^VIX / ^TNX / DX-Y.NYB）</h2>
+            </div>
+            <div className="action-group" style={{ flexWrap: 'wrap' }}>
+              <span className="pill">ETF 资金流：暂未开放</span>
+              <button
+                type="button"
+                className="secondary compact-btn"
+                disabled={macroRefreshing || sourcesLoading}
+                onClick={() => void handleRefreshMacroIndicators()}
+              >
+                {macroRefreshing ? '刷新日线中…' : '手动刷新宏观指标'}
+              </button>
+            </div>
+          </div>
+
+          {sourcesLoading && !macroIndicators ? (
+            <div className="loading">正在读取本地宏观日线缓存…</div>
+          ) : (
+            <>
+              <div className="n4-indicator-grid">
+                {(macroIndicators?.items ?? []).map((item) => (
+                  <div key={item.symbol} className="n4-indicator-card">
+                    <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                      <b>{item.name}</b>
+                      <span className="pill">{item.unit_label}</span>
+                    </div>
+                    <div className="n4-indicator-value mono">
+                      {formatMacroIndicatorValue(item.latest_value, item.unit)}
+                    </div>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <span className={`pill ${item.is_stale || !item.available ? 'warn' : 'green'}`}>
+                        {item.available
+                          ? item.is_stale
+                            ? `已过期 · 截至 ${item.as_of_date}`
+                            : `截至 ${item.as_of_date}`
+                          : '暂无缓存'}
+                      </span>
+                      <span className="pill">{item.frequency_label}</span>
+                      {item.percentile != null && (
+                        <span className="pill mono">
+                          250日分位 {formatExposureRatioPct(item.percentile)}（n={item.sample_count}）
+                        </span>
+                      )}
+                    </div>
+                    <small className="muted">{item.unit_note}</small>
+                    <small className="muted">{item.percentile_note}</small>
+                  </div>
+                ))}
+              </div>
+              <p className="muted" style={{ fontSize: 12, margin: '10px 0 0' }}>
+                {macroIndicators?.disclaimer} {macroIndicators?.etf_flows_note}
+              </p>
+            </>
+          )}
+        </section>
+
+        {/* 2. Independently Maintained Local Macro Calendar (FOMC / CPI / PCE / NFP) */}
+        <section className="card" aria-label="本地维护宏观日程">
+          <div className="section-heading wrap-heading">
+            <div>
+              <span className="eyebrow">MACRO CALENDAR · DATA/MACRO_CALENDAR.JSON</span>
+              <h2>宏观日程（FOMC / CPI / PCE / 非农）</h2>
+            </div>
+            <div className="action-group" style={{ flexWrap: 'wrap' }}>
+              {['', 'FOMC', 'CPI', 'PCE', 'NFP'].map((ser) => (
+                <button
+                  key={ser || 'ALL'}
+                  type="button"
+                  className={`preset-btn ${macroSeriesFilter === ser ? 'active' : ''}`}
+                  onClick={() => {
+                    setMacroSeriesFilter(ser)
+                    void fetchN4Sources(ser)
+                  }}
+                >
+                  {ser || '全部'}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="secondary compact-btn"
+                disabled={calendarSyncing}
+                onClick={() => void handleSyncMacroCalendar()}
+              >
+                {calendarSyncing ? '同步中…' : '本地同步到事件列表'}
+              </button>
+            </div>
+          </div>
+          {macroCalendar?.maintenance_note && (
+            <p className="muted" style={{ fontSize: 12, marginTop: 0 }}>
+              {macroCalendar.maintenance_note}
+            </p>
+          )}
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>指标 / 标题</th>
+                  <th>状态</th>
+                  <th>计划时间（含时区）</th>
+                  <th>首次发布原值</th>
+                  <th>修订值</th>
+                  <th>前值 / 可追溯预期</th>
+                  <th>来源核验</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(macroCalendar?.items ?? []).map((ev) => {
+                  const sm = macroStatusMeta(ev.status, ev.status_label)
+                  return (
+                    <tr key={ev.event_key}>
+                      <td>
+                        <b>{ev.series}</b> · {ev.title}
+                        {ev.original_scheduled_at && (
+                          <div>
+                            <small className="muted">
+                              原计划：{ev.original_scheduled_at}
+                              {ev.reschedule_reason ? `（${ev.reschedule_reason}）` : ''}
+                            </small>
+                          </div>
+                        )}
+                        {ev.cancel_reason && (
+                          <div>
+                            <small className="conflict-tag">撤销原因：{ev.cancel_reason}</small>
+                          </div>
+                        )}
+                        {ev.warnings && ev.warnings.length > 0 && (
+                          <div>
+                            <small className="conflict-tag">⚠ {ev.warnings.join('；')}</small>
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`pill ${sm.tone}`}>{sm.label}</span>
+                      </td>
+                      <td className="mono">
+                        {ev.scheduled_at}
+                        <div>
+                          <small className="muted">{ev.timezone}</small>
+                        </div>
+                      </td>
+                      <td className="mono">
+                        {ev.first_release_value != null ? `${ev.first_release_value}${ev.unit}` : '—'}
+                      </td>
+                      <td className="mono">
+                        {ev.revised_value != null ? `${ev.revised_value}${ev.unit}` : '—'}
+                      </td>
+                      <td className="mono">
+                        {ev.previous_value != null ? `${ev.previous_value}${ev.unit}` : '—'} /{' '}
+                        {ev.expected_value != null
+                          ? `${ev.expected_value}${ev.unit}（${ev.expected_source}）`
+                          : '无（留空）'}
+                      </td>
+                      <td>
+                        {ev.source_url && isSafeEvidenceHttpsUrl(ev.source_url) ? (
+                          <a href={ev.source_url} target="_blank" rel="noopener noreferrer" className="text-button">
+                            {ev.source} ↗
+                          </a>
+                        ) : (
+                          <span className="muted">{ev.source}</span>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 3. CN Domestic Mutual Funds (Allowlisted Disclosures + A5 Look-Through) */}
+        <section className="card" aria-label="国内基金披露与底层穿透">
+          <div className="section-heading wrap-heading">
+            <div>
+              <span className="eyebrow">CN FUNDS · ALLOWLISTED DISCLOSURES & LOOK-THROUGH</span>
+              <h2>国内公募基金披露与底层穿透关联</h2>
+            </div>
+            <div className="action-group" style={{ flexWrap: 'wrap' }}>
+              {(cnFundsOverview?.allowlisted_categories ?? []).map((c) => (
+                <span key={c.code} className="pill">
+                  {c.label}
+                </span>
+              ))}
+            </div>
+          </div>
+          <p className="muted" style={{ fontSize: 12, marginTop: 0 }}>
+            {cnFundsOverview?.boundary_note}
+          </p>
+          {cnFundsOverview && cnFundsOverview.funds.length > 0 ? (
+            <div className="n4-fund-list">
+              {cnFundsOverview.funds.map((f) => (
+                <div key={f.asset_key} className="n4-fund-card">
+                  <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                    <div>
+                      <b>
+                        {f.fund_code} · {f.display_name}
+                      </b>
+                      {f.known_value && (
+                        <small className="muted mono" style={{ marginLeft: 8 }}>
+                          当前市值 {formatFlexibleNumber(f.known_value, 2)} CNY
+                        </small>
+                      )}
+                    </div>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <a
+                        className="text-button"
+                        href={f.manual_csrc_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        证监会电子披露 ↗
+                      </a>
+                      <button
+                        type="button"
+                        className="secondary compact-btn"
+                        disabled={cnFundRefreshingCode === f.fund_code}
+                        onClick={() => void handleRefreshCnFund(f.fund_code)}
+                      >
+                        {cnFundRefreshingCode === f.fund_code ? '刷新中…' : '手动刷新基金披露'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="action-group" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+                    {f.partial_coverage ? (
+                      <span className="pill warn">
+                        部分覆盖（未推进水位{f.pages_fetched ? ` · 已翻 ${f.pages_fetched} 页` : ''}）
+                      </span>
+                    ) : f.refresh_status === 'failed' ? (
+                      <span className="pill warn">最近刷新失败（已保留旧水位）</span>
+                    ) : f.coverage_complete ? (
+                      <span className="pill green">
+                        覆盖完整{f.pages_fetched ? ` · ${f.pages_fetched} 页` : ''}
+                      </span>
+                    ) : (
+                      <span className="pill">
+                        {f.refresh_status === 'never_refreshed' ? '尚未刷新' : f.refresh_status}
+                      </span>
+                    )}
+                    {f.last_success_at && (
+                      <small className="muted mono">
+                        最后成功：{formatDateTime(f.last_success_at)}
+                      </small>
+                    )}
+                  </div>
+                  {(f.coverage_note || f.failure_reason) && (
+                    <small
+                      className={f.partial_coverage || f.refresh_status === 'failed' ? 'conflict-tag' : 'muted'}
+                      style={{ display: 'block', marginTop: 2 }}
+                    >
+                      {f.failure_reason || f.coverage_note}
+                    </small>
+                  )}
+                  {f.proxy_cue && <small className="muted">{f.proxy_cue}</small>}
+                  {f.underlying_companies.length > 0 ? (
+                    <div className="n4-underlying-strip">
+                      <small className="muted">A5 底层穿透关联：</small>
+                      {f.underlying_companies.slice(0, 6).map((u, i) => (
+                        <span key={`${u.child_key}-${i}`} className="pill green">
+                          {u.child_symbol}（权重 {formatExposureRatioPct(u.effective_weight)}）
+                        </span>
+                      ))}
+                      {f.undisclosed_weight && (
+                        <span className="pill warn">
+                          未披露 {formatExposureRatioPct(f.undisclosed_weight)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <small className="muted">
+                      暂无已导入的 A5 底层成分披露；未披露权重：{f.undisclosed_weight ? formatExposureRatioPct(f.undisclosed_weight) : '100%'}。
+                    </small>
+                  )}
+                  {f.disclosures.length > 0 && (
+                    <ul className="contemp-events-list" style={{ marginTop: 6 }}>
+                      {f.disclosures.slice(0, 4).map((d) => (
+                        <li key={d.event_id}>
+                          <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                            <span className="pill">{d.category_label}</span>
+                            <span>{d.title}</span>
+                            {d.canonical_url && isSafeEvidenceHttpsUrl(d.canonical_url) && (
+                              <a
+                                href={d.canonical_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-button"
+                              >
+                                原文 ↗
+                              </a>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty compact-empty">
+              <h3>当前无 6 位国内场外基金持仓</h3>
+              <p>添加已确认的 6 位国内公募基金后，可在此查看四类白名单披露（分红/限购/清盘/定期披露）与 A5 底层穿透公司关联。</p>
+            </div>
+          )}
+        </section>
+
+        {/* 4. Crypto Spot Context (VERIFIED_CRYPTO_DIRECTORY + Macro & Volatility Boundary) */}
+        <section className="card" aria-label="加密资产观察边界">
+          <div className="section-heading wrap-heading">
+            <div>
+              <span className="eyebrow">CRYPTO · VERIFIED DIRECTORY & VOLATILITY</span>
+              <h2>加密资产官方入口与波动背景</h2>
+            </div>
+            <span className="pill">不抓币圈快讯 · 低分位 ≠ 风险消失</span>
+          </div>
+          <p className="muted" style={{ fontSize: 12, marginTop: 0 }}>
+            {cryptoContext?.boundary_note}
+          </p>
+          {cryptoContext && cryptoContext.holdings.length > 0 ? (
+            <div className="n4-fund-list">
+              {cryptoContext.holdings.map((c) => (
+                <div key={c.asset_key} className="n4-fund-card">
+                  <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                    <b>
+                      {c.symbol} · {c.display_name}（{c.currency}）
+                    </b>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <span className={`pill ${c.verified_in_directory ? 'green' : 'warn'}`}>
+                        {c.verified_in_directory ? '已收录官方目录' : '未收录官方目录'}
+                      </span>
+                      {c.vol_percentile_250d != null && (
+                        <span className="pill mono">
+                          250日波动分位 {formatExposureRatioPct(c.vol_percentile_250d)}（n={c.vol_sample_days}）
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {c.official_entries.length > 0 ? (
+                    <div className="action-group" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+                      {c.official_entries.map((e) => (
+                        <a
+                          key={e.url}
+                          href={e.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-button"
+                          title={e.scope}
+                        >
+                          {e.institution} ↗
+                        </a>
+                      ))}
+                    </div>
+                  ) : (
+                    <small className="muted">{c.gap_note}</small>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty compact-empty">
+              <h3>当前无已确认加密现货持仓</h3>
+              <p>已确认加密现货将自动匹配 VERIFIED_CRYPTO_DIRECTORY 官方与治理入口，并结合宏观日程及波动分位观察。</p>
+            </div>
+          )}
+        </section>
+      </div>
+    )
+  }
+
   function renderArchivesTab() {
     return (
       <>
@@ -1467,8 +2841,7 @@ export function NewsDesk({
         </div>
       </section>
 
-      {/* P0a delivered sections only: Watchlist & Archives (undelivered P1a/b/c sections stay hidden) */}
-      <div className="analytics-subtabs" role="tablist" aria-label="消息观察功能分区">
+      <div className="analytics-subtabs news-subtabs-4" role="tablist" aria-label="消息观察功能分区">
         <button
           type="button"
           role="tab"
@@ -1477,7 +2850,27 @@ export function NewsDesk({
           onClick={() => setActiveTab('watchlist')}
         >
           <b>持仓观察</b>
-          <small>统一口径清单 · 同币种提醒 · 通用安全人工核验入口与缺口</small>
+          <small>统一口径清单 · 同币种提醒 · 安全人工入口</small>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'events'}
+          className={activeTab === 'events' ? 'active' : ''}
+          onClick={() => setActiveTab('events')}
+        >
+          <b>事件观察</b>
+          <small>本地只读事件流 · 去重暴露 · SEC 手动刷新</small>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'sources'}
+          className={activeTab === 'sources' ? 'active' : ''}
+          onClick={() => setActiveTab('sources')}
+        >
+          <b>信源与宏观</b>
+          <small>宏观分位 · 宏观日程 · 国内基金穿透 · 加密目录</small>
         </button>
         <button
           type="button"
@@ -1500,7 +2893,13 @@ export function NewsDesk({
         </div>
       )}
 
-      {activeTab === 'watchlist' ? renderWatchlistTab() : renderArchivesTab()}
+      {activeTab === 'watchlist'
+        ? renderWatchlistTab()
+        : activeTab === 'events'
+          ? renderEventsTab()
+          : activeTab === 'sources'
+            ? renderSourcesTab()
+            : renderArchivesTab()}
 
       {drawerState && (
         <ResearchProfileDrawer

@@ -43,6 +43,8 @@ class ReviewRowEdit(BaseModel):
     fee_currency: str | None = None
     external_ref: str | None = None
     occurred_at: str | None = None
+    related_symbol: str | None = Field(default=None, max_length=40)
+    intent_tag: str | None = Field(default=None, max_length=32)
     reason: str | None = None
 
 
@@ -57,6 +59,7 @@ class SourceReviewReq(BaseModel):
     timezone_confirmed: bool | None = None
     confirm_date_only_cashflows: bool = False
     exclude_non_trade_cashflows: bool = False
+    seed_opening_cash: bool = False
     row_edits: list[ReviewRowEdit] | None = None
     edit_reason: str = Field(default='', max_length=200)
 
@@ -148,6 +151,7 @@ def api_ingestion_review_source(source_id: str, body: SourceReviewReq):
                 timezone_confirmed=body.timezone_confirmed,
                 confirm_date_only_cashflows=body.confirm_date_only_cashflows,
                 exclude_non_trade_cashflows=body.exclude_non_trade_cashflows,
+                seed_opening_cash=body.seed_opening_cash,
                 row_edits=[e.model_dump(exclude_unset=True) for e in (body.row_edits or [])],
                 edit_reason=body.edit_reason,
             )
@@ -225,6 +229,12 @@ def api_ingestion_commit_source(source_id: str, body: SourceCommitReq):
                     private_dir=PRIVATE, rollback_files=rollback_files,
                 )
             rollback_files.pop_all()
+            if body.mode == 'ledger':
+                try:
+                    from .. import market as _market
+                    _market.discover()
+                except Exception:
+                    pass
             return result
     except CommitConflictError as exc:
         raise HTTPException(409, str(exc)) from exc

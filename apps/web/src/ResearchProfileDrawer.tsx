@@ -3,18 +3,27 @@ import { parseApiError } from './api'
 import { ASSET_TYPE_LABELS, formatDateTime, type AssetType, type PortfolioAsset } from './holdings'
 import {
   MAX_BOOKMARKS_PER_PROFILE,
+  MAX_STANDARD_EXPOSURES,
   MAX_TAGS_PER_PROFILE,
   MAX_TAG_LENGTH,
+  SEC_ENTITY_KIND_OPTIONS,
+  STANDARD_EXPOSURE_OPTIONS,
+  clearSecBindingApi,
   confirmProfileRebindApi,
+  confirmSecBindingApi,
   fetchProfileDetail,
+  normalizeCikDraft,
   patchProfileApi,
   previewProfileRebindApi,
+  previewSecBindingApi,
   updateProfilePreferencesApi,
   upsertProfilesApi,
   validateBookmarkDraft,
   type ProfileBookmark,
   type ProfileRebindPreview,
   type ResearchProfile,
+  type SecBindingPreview,
+  type SecEntityKind,
 } from './researchProfiles'
 
 type DrawerTab = 'profile' | 'preferences' | 'rebind'
@@ -56,11 +65,27 @@ export function ResearchProfileDrawer({
 
   // Preferences fields
   const [tags, setTags] = useState<string[]>(initialProfile?.tags ?? [])
+  const [standardExposures, setStandardExposures] = useState<string[]>(
+    initialProfile?.standard_exposures ?? [],
+  )
   const [newTagInput, setNewTagInput] = useState('')
   const [bookmarks, setBookmarks] = useState<ProfileBookmark[]>(initialProfile?.bookmarks ?? [])
   const [bmTitle, setBmTitle] = useState('')
   const [bmUrl, setBmUrl] = useState('')
   const [bmNote, setBmNote] = useState('')
+
+  // SEC CIK entity binding fields (N2)
+  const [secCikInput, setSecCikInput] = useState(
+    initialProfile?.sec_binding?.cik ?? initialProfile?.external_ids?.cik ?? '',
+  )
+  const [secEntityKind, setSecEntityKind] = useState<SecEntityKind>(
+    (initialProfile?.sec_binding?.entity_kind as SecEntityKind | undefined) ??
+      (initialProfile?.asset_type === 'etf' ? 'etf' : 'issuer'),
+  )
+  const [secManualName, setSecManualName] = useState(
+    initialProfile?.sec_binding?.entity_name ?? '',
+  )
+  const [secPreview, setSecPreview] = useState<SecBindingPreview | null>(null)
 
   // Rebind fields
   const [rebindTargetKey, setRebindTargetKey] = useState('')
@@ -77,7 +102,19 @@ export function ResearchProfileDrawer({
     setDisplayName(p.display_name)
     setExchange(p.exchange)
     setTags(p.tags ?? [])
+    setStandardExposures(p.standard_exposures ?? [])
     setBookmarks(p.bookmarks ?? [])
+    setSecCikInput(p.sec_binding?.cik ?? p.external_ids?.cik ?? '')
+    const nextKind = p.sec_binding?.entity_kind
+    setSecEntityKind(
+      nextKind === 'issuer' || nextKind === 'security' || nextKind === 'etf'
+        ? nextKind
+        : p.asset_type === 'etf'
+          ? 'etf'
+          : 'issuer',
+    )
+    setSecManualName(p.sec_binding?.entity_name ?? '')
+    setSecPreview(null)
     setRebindPreview(null)
     setVersionConflict(false)
   }, [])
@@ -261,6 +298,103 @@ export function ResearchProfileDrawer({
     setBookmarks((prev) => prev.filter((b) => b.id !== id))
   }
 
+  function handleToggleStandardExposure(code: string) {
+    setStandardExposures((prev) => {
+      if (prev.includes(code)) {
+        return prev.filter((x) => x !== code)
+      }
+      if (prev.length >= MAX_STANDARD_EXPOSURES) {
+        setError(`单个研究档案最多选择 ${MAX_STANDARD_EXPOSURES} 项标准暴露枚举。`)
+        return prev
+      }
+      setError('')
+      return [...prev, code]
+    })
+  }
+
+  async function handlePreviewSecBinding(allowNetwork: boolean) {
+    if (!profile) return
+    const norm = normalizeCikDraft(secCikInput)
+    if (!norm) {
+      setError('CIK 格式无效：请输入 1–10 位有效数字（例如 320193 或 0000320193）。')
+      return
+    }
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setVersionConflict(false)
+    try {
+      const prev = await previewSecBindingApi(profile.id, {
+        version: profile.version,
+        cik: norm,
+        entity_kind: secEntityKind,
+        manual_entity_name: secManualName.trim(),
+        allow_network: allowNetwork,
+      })
+      setSecCikInput(prev.cik)
+      setSecPreview(prev)
+    } catch (err) {
+      const parsed = parseApiError(err)
+      setError(parsed.message)
+      if (parsed.status === 409) setVersionConflict(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleConfirmSecBinding() {
+    if (!profile || !secPreview || !secPreview.can_confirm) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setVersionConflict(false)
+    try {
+      const res = await confirmSecBindingApi(profile.id, {
+        version: secPreview.version,
+        cik: secPreview.cik,
+        entity_kind: secPreview.entity_kind,
+        entity_name: secPreview.entity_name,
+        preview_token: secPreview.preview_token,
+        source: secPreview.source,
+        tickers: secPreview.tickers,
+        exchanges: secPreview.exchanges,
+        entity_type: secPreview.entity_type,
+        sic_description: secPreview.sic_description,
+      })
+      syncFromProfile(res.profile)
+      await onChanged(
+        `已确认 SEC 主体绑定：CIK ${secPreview.cik} · ${secPreview.entity_name}（v${res.version}）。`,
+      )
+      setNotice(`已确认 SEC 主体（CIK ${secPreview.cik}），可在「事件观察」中手动刷新其 SEC 申报。`)
+    } catch (err) {
+      const parsed = parseApiError(err)
+      setError(parsed.message)
+      if (parsed.status === 409) setVersionConflict(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleClearSecBinding() {
+    if (!profile) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setVersionConflict(false)
+    try {
+      const res = await clearSecBindingApi(profile.id, { version: profile.version })
+      syncFromProfile(res.profile)
+      await onChanged(`已解除「${res.profile.display_name}」的 SEC CIK 绑定（v${res.version}）。`)
+      setNotice('已解除 SEC 主体绑定。')
+    } catch (err) {
+      const parsed = parseApiError(err)
+      setError(parsed.message)
+      if (parsed.status === 409) setVersionConflict(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function handleSavePreferences() {
     if (!profile) return
     setBusy(true)
@@ -271,11 +405,12 @@ export function ResearchProfileDrawer({
       const resp = await updateProfilePreferencesApi(profile.id, {
         version: profile.version,
         tags,
+        standard_exposures: standardExposures,
         bookmarks: bookmarks.map((b) => ({ id: b.id, title: b.title, url: b.url, note: b.note })),
       })
       syncFromProfile(resp.profile)
-      await onChanged(`已更新「${resp.profile.display_name}」的标签与个人书签（v${resp.profile.version}）。`)
-      setNotice(`标签与个人书签已保存（版本 v${resp.profile.version}）。`)
+      await onChanged(`已更新「${resp.profile.display_name}」的标签、标准暴露与个人书签（v${resp.profile.version}）。`)
+      setNotice(`研究标签、标准暴露与书签已保存（版本 v${resp.profile.version}）。`)
     } catch (err) {
       const parsed = parseApiError(err)
       setError(parsed.message)
@@ -540,6 +675,167 @@ export function ResearchProfileDrawer({
             </form>
           )}
 
+          {activeTab === 'profile' && profile && (
+            <div className="profile-subblock sec-binding-section" aria-label="SEC EDGAR 主体绑定">
+              <div className="news-detail-col-head">
+                <strong>SEC EDGAR 主体绑定（CIK 规范化与人工确认）</strong>
+                <a
+                  className="text-button"
+                  href="https://www.sec.gov/edgar/search/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  官方 EDGAR 检索 ↗
+                </a>
+              </div>
+              <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                {profile.sec_binding?.confirmed ? (
+                  <span className="pill green">
+                    已确认 CIK {profile.sec_binding.cik} · {profile.sec_binding.entity_kind_label}
+                  </span>
+                ) : profile.sec_binding?.cik ? (
+                  <span className="pill warn">
+                    待确认 CIK {profile.sec_binding.cik}（请先预览并确认）
+                  </span>
+                ) : (
+                  <span className="pill">未绑定 SEC 主体（不按代码自动猜测）</span>
+                )}
+                {profile.sec_binding?.entity_name && (
+                  <small className="muted">主体：{profile.sec_binding.entity_name}</small>
+                )}
+              </div>
+
+              <div className="sec-binding-grid">
+                <label>
+                  SEC CIK（自动补齐 10 位）
+                  <input
+                    type="text"
+                    maxLength={24}
+                    placeholder="如 320193 或 0000320193"
+                    value={secCikInput}
+                    onChange={(e) => {
+                      setSecCikInput(e.target.value)
+                      setSecPreview(null)
+                    }}
+                  />
+                  {secCikInput.trim() && (
+                    <small className="muted mono">
+                      {normalizeCikDraft(secCikInput)
+                        ? `规范 10 位 CIK：${normalizeCikDraft(secCikInput)}`
+                        : '请输入 1–10 位有效数字'}
+                    </small>
+                  )}
+                </label>
+
+                <label>
+                  SEC 主体类别
+                  <select
+                    value={secEntityKind}
+                    onChange={(e) => {
+                      setSecEntityKind(e.target.value as SecEntityKind)
+                      setSecPreview(null)
+                    }}
+                  >
+                    {SEC_ENTITY_KIND_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label>
+                  人工核验主体名称（离线确认或无在线映射时填写）
+                  <input
+                    type="text"
+                    maxLength={160}
+                    placeholder="例如：Apple Inc. / SPDR S&P 500 ETF Trust"
+                    value={secManualName}
+                    onChange={(e) => {
+                      setSecManualName(e.target.value)
+                      setSecPreview(null)
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="secondary compact-btn"
+                  disabled={busy || !normalizeCikDraft(secCikInput)}
+                  onClick={() => void handlePreviewSecBinding(false)}
+                >
+                  离线校验并预览
+                </button>
+                <button
+                  type="button"
+                  className="secondary compact-btn"
+                  disabled={busy || !normalizeCikDraft(secCikInput)}
+                  onClick={() => void handlePreviewSecBinding(true)}
+                >
+                  联网预览 SEC 主体
+                </button>
+                {profile.sec_binding?.cik && (
+                  <button
+                    type="button"
+                    className="danger-action-btn"
+                    disabled={busy}
+                    onClick={() => void handleClearSecBinding()}
+                  >
+                    解除 SEC 绑定
+                  </button>
+                )}
+              </div>
+
+              {secPreview && (
+                <div className="sec-preview-card" role="region" aria-label="SEC 主体绑定预览">
+                  <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                    <strong>
+                      预览主体：{secPreview.entity_name}（CIK {secPreview.cik}）
+                    </strong>
+                    <span className="pill">{secPreview.entity_kind_label}</span>
+                  </div>
+                  <small className="muted">
+                    来源：{secPreview.source === 'sec_edgar' ? 'SEC EDGAR 官方元数据' : '离线人工核验录入'}
+                    {secPreview.tickers.length > 0 ? ` · 登记代码：${secPreview.tickers.join(', ')}` : ''}
+                    {secPreview.exchanges.length > 0 ? ` · 交易所：${secPreview.exchanges.join(', ')}` : ''}
+                  </small>
+                  {secPreview.sic_description && (
+                    <small className="muted">行业/分类：{secPreview.sic_description}</small>
+                  )}
+                  {secPreview.warnings.length > 0 && (
+                    <ul className="sec-preview-warnings">
+                      {secPreview.warnings.map((w, idx) => (
+                        <li key={idx}>⚠ {w}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="action-group" style={{ flexWrap: 'wrap', marginTop: 8 }}>
+                    {secPreview.can_confirm && (
+                      <button
+                        type="button"
+                        className="primary compact-btn"
+                        disabled={busy}
+                        onClick={() => void handleConfirmSecBinding()}
+                      >
+                        {busy ? '确认中…' : '确认绑定此 SEC 主体'}
+                      </button>
+                    )}
+                    <a
+                      className="text-button"
+                      href={secPreview.manual_edgar_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      在 SEC EDGAR 核验此 CIK ↗
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {activeTab === 'preferences' && profile && (
             <div className="profile-pref-section">
               <div className="profile-subblock">
@@ -587,9 +883,35 @@ export function ResearchProfileDrawer({
                   </div>
                 ) : (
                   <p className="muted" style={{ margin: 0 }}>
-                    尚未添加标签。
+                    尚未添加自由研究标签。
                   </p>
                 )}
+              </div>
+
+              <div className="profile-subblock" aria-label="可计算标准暴露枚举">
+                <div className="news-detail-col-head">
+                  <strong>
+                    标准暴露枚举（{standardExposures.length} / {MAX_STANDARD_EXPOSURES}）
+                  </strong>
+                  <small className="muted">与自由标签严格分离，仅使用预定义枚举供后续宏观/暴露统计</small>
+                </div>
+                <div className="exposure-chip-grid">
+                  {STANDARD_EXPOSURE_OPTIONS.map((opt) => {
+                    const selected = standardExposures.includes(opt.code)
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        className={`preset-btn ${selected ? 'active' : ''}`}
+                        aria-pressed={selected}
+                        disabled={busy}
+                        onClick={() => handleToggleStandardExposure(opt.code)}
+                      >
+                        {selected ? `${opt.label} ✓` : opt.label}
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
 
               <div className="profile-subblock">

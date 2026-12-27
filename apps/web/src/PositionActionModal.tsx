@@ -109,7 +109,14 @@ export function PositionActionModal({
   }, [target.assetKey, target.currency, target.symbol])
 
   useEffect(() => {
-    void loadInTransit()
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void loadInTransit()
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [loadInTransit])
 
   useEffect(() => {

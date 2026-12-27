@@ -18,14 +18,17 @@ import {
   type PortfolioInsights as PortfolioInsightsData,
 } from './holdings'
 import { resolveAssetDisplay, type ResearchProfile } from './researchProfiles'
+import { PortfolioLookthroughPanel } from './PortfolioLookthroughPanel'
 
 type PortfolioInsightsProps = {
+  ownerKey?: string
   insights: PortfolioInsightsData | undefined
   profilesByKey?: Record<string, ResearchProfile>
   preferredCurrency?: string
   onSelectCurrency?: (currency: string) => void
   onOpenPositions: () => void
   onOpenUpload: () => void
+  onOpenReview?: () => void
 }
 
 type MetricDetailKey = 'valued' | 'largest' | 'concentration' | 'pnl' | null
@@ -46,12 +49,14 @@ function formatDateRange(cur: CurrencyInsight): string {
 }
 
 export function PortfolioInsights({
+  ownerKey = 'local',
   insights,
   profilesByKey,
   preferredCurrency,
   onSelectCurrency,
   onOpenPositions,
   onOpenUpload,
+  onOpenReview,
 }: PortfolioInsightsProps) {
   const currencies = insights?.currencies ?? EMPTY_CURRENCIES
 
@@ -319,6 +324,11 @@ export function PortfolioInsights({
             <button type="button" className="secondary" onClick={onOpenUpload}>
               前往导入中心上传账单
             </button>
+            {onOpenReview && (
+              <button type="button" className="secondary" onClick={onOpenReview}>
+                查看历史区间复盘
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -1100,6 +1110,13 @@ export function PortfolioInsights({
               首版测算单一普通多头持仓的直接金额变动；不代表未来预测，不包含基金/ETF 底层成分穿透敞口与跨币种汇率变化。
             </div>
           </section>
+
+          {/* A5: Look-Through Exposure, Multi-Asset Scenario & 250-Day Volatility Context */}
+          <PortfolioLookthroughPanel
+            ownerKey={ownerKey}
+            currency={curUnit}
+            actualAssets={activeCurrency.assets}
+          />
         </>
       )}
 

@@ -6,6 +6,7 @@ accounting & parsing contract without reaching into cross-module `_private` symb
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -102,6 +103,7 @@ def compute_cross_currency_pnl_components(
     rate_open: Decimal,
     rate_close: Decimal,
     rate_flow: Decimal | None = None,
+    flow_disp_override: Decimal | None = None,
 ) -> dict[str, Decimal]:
     """Canonical accounting identity (shared across full portfolio, sub-portfolio & calendar):
 
@@ -110,11 +112,13 @@ def compute_cross_currency_pnl_components(
         fx_pnl    = net_pnl - price_pnl
 
     Guarantees EXACT additivity: `price_pnl + fx_pnl == net_pnl`!
+    When `flow_disp_override` is supplied (per-flow converted sum), per-flow FX gains/losses
+    `sum(f_i * (rate_close - rate_i))` are folded strictly into `fx_pnl`.
     """
     eff_r_flow = rate_flow if rate_flow is not None else rate_close
     open_disp = open_val_orig * rate_open
     close_disp = close_val_orig * rate_close
-    flow_disp = flow_orig * eff_r_flow
+    flow_disp = flow_disp_override if flow_disp_override is not None else (flow_orig * eff_r_flow)
     net_pnl = close_disp - open_disp - flow_disp
     price_pnl = (close_val_orig - open_val_orig - flow_orig) * rate_close
     fx_pnl = net_pnl - price_pnl
@@ -125,6 +129,238 @@ def compute_cross_currency_pnl_components(
         'net_pnl': net_pnl,
         'price_pnl': price_pnl,
         'fx_pnl': fx_pnl,
+    }
+
+
+def resolve_day_external_flows_in_display(
+    *,
+    raw_flows: Sequence[Mapping[str, Any]] | None,
+    net_flow_orig: Decimal,
+    src_currency: str,
+    dst_currency: str,
+    rate_close: Decimal,
+    tolerance: Decimal,
+) -> dict[str, Any]:
+    """Convert a day's external flows from `src_currency` to `dst_currency` per flow.
+
+    Contract for each flow item:
+    - `amount`: signed original-currency amount (Decimal-compatible)
+    - `fx_rate`: optional positive Decimal, units of `dst_currency` per 1 unit of `src_currency`
+    - `fx_currency`: optional display currency code matching `dst_currency`
+    - preserves `occurred_at` / `t` / `source` without fabricating timestamps.
+
+    Rules:
+    - Verifies `sum(external_flows.amount)` matches `net_flow_orig` within `tolerance`.
+    - When `raw_flows` is `None` (legacy day doc with only `net_flow`), falls back to
+      `net_flow_orig * rate_close` and marks `is_estimated=True, is_legacy_net_flow_only=True`
+      whenever `net_flow_orig != 0` and `src != dst`.
+    - When a day has >= 2 non-zero external flows (including offsetting net-zero flows) and any
+      flow lacks an evidenced `fx_rate` for `dst_currency`, returns `ok=False` with
+      `reason_code='multi_flow_fx_unverifiable'` so callers can disable conversion safely.
+    - When a day has 1 non-zero flow lacking per-flow `fx_rate`, estimates using `rate_close`
+      with `is_estimated=True`.
+    """
+    src = (src_currency or '').strip().upper()
+    dst = (dst_currency or '').strip().upper()
+    r_close_dec = to_decimal(rate_close)
+    net_flow_dec = to_decimal(net_flow_orig)
+    tol_dec = to_decimal(tolerance)
+    if r_close_dec is None or r_close_dec <= 0 or net_flow_dec is None or tol_dec is None or tol_dec < 0:
+        return {
+            'ok': False,
+            'reason_code': 'external_flows_reconcile_mismatch',
+            'flow_disp': None,
+            'used_evidenced_count': 0,
+            'used_estimated_count': 0,
+            'is_estimated': False,
+            'is_legacy_net_flow_only': False,
+            'converted_flows': [],
+        }
+
+    if raw_flows is None:
+        if net_flow_dec == 0:
+            return {
+                'ok': True,
+                'reason_code': None,
+                'flow_disp': Decimal(0),
+                'used_evidenced_count': 0,
+                'used_estimated_count': 0,
+                'is_estimated': False,
+                'is_legacy_net_flow_only': False,
+                'converted_flows': [],
+            }
+        eff_r = Decimal(1) if src == dst else r_close_dec
+        is_est = src != dst
+        return {
+            'ok': True,
+            'reason_code': None,
+            'flow_disp': net_flow_dec * eff_r,
+            'used_evidenced_count': 0 if is_est else 1,
+            'used_estimated_count': 1 if is_est else 0,
+            'is_estimated': is_est,
+            'is_legacy_net_flow_only': is_est,
+            'converted_flows': [],
+        }
+
+    if not isinstance(raw_flows, (list, tuple)):
+        return {
+            'ok': False,
+            'reason_code': 'external_flows_reconcile_mismatch',
+            'flow_disp': None,
+            'used_evidenced_count': 0,
+            'used_estimated_count': 0,
+            'is_estimated': False,
+            'is_legacy_net_flow_only': False,
+            'converted_flows': [],
+        }
+
+    parsed: list[tuple[Mapping[str, Any], Decimal]] = []
+    flows_sum = Decimal(0)
+    for item in raw_flows:
+        if not isinstance(item, Mapping):
+            return {
+                'ok': False,
+                'reason_code': 'external_flows_reconcile_mismatch',
+                'flow_disp': None,
+                'used_evidenced_count': 0,
+                'used_estimated_count': 0,
+                'is_estimated': False,
+                'is_legacy_net_flow_only': False,
+                'converted_flows': [],
+            }
+        if 'currency' in item and item.get('currency') is not None:
+            raw_item_cur = item.get('currency')
+            if not isinstance(raw_item_cur, str):
+                return {
+                    'ok': False,
+                    'reason_code': 'external_flows_reconcile_mismatch',
+                    'flow_disp': None,
+                    'used_evidenced_count': 0,
+                    'used_estimated_count': 0,
+                    'is_estimated': False,
+                    'is_legacy_net_flow_only': False,
+                    'converted_flows': [],
+                }
+            clean_item_cur = raw_item_cur.strip().upper()
+            if clean_item_cur and clean_item_cur != src:
+                return {
+                    'ok': False,
+                    'reason_code': 'external_flows_reconcile_mismatch',
+                    'flow_disp': None,
+                    'used_evidenced_count': 0,
+                    'used_estimated_count': 0,
+                    'is_estimated': False,
+                    'is_legacy_net_flow_only': False,
+                    'converted_flows': [],
+                }
+        amt = to_decimal(item.get('amount'))
+        if amt is None:
+            return {
+                'ok': False,
+                'reason_code': 'external_flows_reconcile_mismatch',
+                'flow_disp': None,
+                'used_evidenced_count': 0,
+                'used_estimated_count': 0,
+                'is_estimated': False,
+                'is_legacy_net_flow_only': False,
+                'converted_flows': [],
+            }
+        parsed.append((item, amt))
+        flows_sum += amt
+
+    if abs(flows_sum - net_flow_dec) > tol_dec:
+        return {
+            'ok': False,
+            'reason_code': 'external_flows_reconcile_mismatch',
+            'flow_disp': None,
+            'used_evidenced_count': 0,
+            'used_estimated_count': 0,
+            'is_estimated': False,
+            'is_legacy_net_flow_only': False,
+            'converted_flows': [],
+        }
+
+    nonzero = [(item, amt) for item, amt in parsed if amt != 0]
+    if not nonzero:
+        return {
+            'ok': True,
+            'reason_code': None,
+            'flow_disp': Decimal(0),
+            'used_evidenced_count': 0,
+            'used_estimated_count': 0,
+            'is_estimated': False,
+            'is_legacy_net_flow_only': False,
+            'converted_flows': [],
+        }
+
+    resolved_items: list[dict[str, Any]] = []
+    missing_fx_count = 0
+    for item, amt in nonzero:
+        if src == dst:
+            eff_r: Decimal | None = Decimal(1)
+            evidenced = True
+        else:
+            raw_fx_cur = item.get('fx_currency')
+            f_fx_cur = raw_fx_cur.strip().upper() if isinstance(raw_fx_cur, str) else ''
+            f_fx_rate = to_decimal(item.get('fx_rate'))
+            if f_fx_cur == dst and f_fx_rate is not None and f_fx_rate > 0:
+                eff_r = f_fx_rate
+                evidenced = True
+            else:
+                eff_r = None
+                evidenced = False
+                missing_fx_count += 1
+        resolved_items.append({
+            'item': item,
+            'amount': amt,
+            'eff_fx_rate': eff_r,
+            'fx_evidenced': evidenced,
+        })
+
+    if len(nonzero) >= 2 and missing_fx_count > 0:
+        return {
+            'ok': False,
+            'reason_code': 'multi_flow_fx_unverifiable',
+            'flow_disp': None,
+            'used_evidenced_count': len(nonzero) - missing_fx_count,
+            'used_estimated_count': 0,
+            'is_estimated': False,
+            'is_legacy_net_flow_only': False,
+            'converted_flows': [],
+        }
+
+    flow_disp = Decimal(0)
+    used_evidenced = 0
+    used_estimated = 0
+    converted_flows: list[dict[str, Any]] = []
+    for entry in resolved_items:
+        amt = entry['amount']
+        eff_r = entry['eff_fx_rate']
+        evidenced = entry['fx_evidenced']
+        if eff_r is None:
+            eff_r = r_close_dec
+            used_estimated += 1
+        else:
+            used_evidenced += 1
+        conv_amt = amt * eff_r
+        flow_disp += conv_amt
+        converted_flows.append({
+            'item': entry['item'],
+            'amount': amt,
+            'eff_fx_rate': eff_r,
+            'converted_amount': conv_amt,
+            'fx_evidenced': evidenced,
+        })
+
+    return {
+        'ok': True,
+        'reason_code': None,
+        'flow_disp': flow_disp,
+        'used_evidenced_count': used_evidenced,
+        'used_estimated_count': used_estimated,
+        'is_estimated': used_estimated > 0,
+        'is_legacy_net_flow_only': False,
+        'converted_flows': converted_flows,
     }
 
 

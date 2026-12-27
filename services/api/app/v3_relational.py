@@ -11,11 +11,12 @@ Guarantees:
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -732,10 +733,197 @@ def delete_position_baselines_v3(session, ids: list[str]) -> bool:
     return _run_v3_guard(session, _do)
 
 
-def sync_daily_pnl_v3(session, owner: str, currency: str, trading_date: date | str, val: dict[str, Any]) -> bool:
-    """Dual-write a single `(owner, currency, trading_date)` calendar doc into `daily_pnl` + `daily_pnl_assets`."""
+class DailyPnlSyncError(RuntimeError):
+    """Raised when a strict daily_pnl backfill shard fails v3 dual-write and must roll back."""
+
+
+_STRICT_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_STRICT_CURRENCY_RE = re.compile(r'^[A-Z]{2,10}$')
+_MAX_DAILY_PNL_ASSET_KEY_LEN = 160
+_REQUIRED_DAILY_PNL_KEYS: tuple[str, ...] = (
+    'schema',
+    'date',
+    'currency',
+    'status',
+    'opening_total',
+    'closing_total',
+    'net_flow',
+    'net_pnl',
+    'pnl',
+    'calculation_version',
+    'ledger_version',
+    'total_count',
+    'assets',
+)
+_NULLABLE_AMOUNT_KEYS: tuple[str, ...] = (
+    'opening_total',
+    'closing_total',
+    'net_flow',
+    'net_pnl',
+    'pnl',
+)
+_NULLABLE_INT_VERSION_KEYS: tuple[str, ...] = (
+    'calculation_version',
+    'ledger_version',
+)
+
+
+def _validate_nullable_decimal(val: Any, field_name: str) -> None:
+    if val is None:
+        return
+    if isinstance(val, bool) or isinstance(val, (dict, list)):
+        raise ValueError(f'日历双写文档字段 {field_name} 类型无效。')
+    if vc.to_decimal(val) is None:
+        raise ValueError(f'日历双写文档字段 {field_name} 不是有效十进制数：{val!r}')
+
+
+def validate_complete_daily_pnl_doc(
+    val: Any,
+    *,
+    owner: str | None = None,
+    currency: str | None = None,
+    trading_date: date | str | None = None,
+) -> None:
+    """Ensure `val` is a complete schema-3 daily PnL document (never a partial patch that would prune assets)."""
+    if not isinstance(val, dict):
+        raise ValueError('日历双写仅允许完整日文档（必须为 dict）。')
+    if val.get('partial_patch') or val.get('_partial'):
+        raise ValueError('日历双写禁止写入局部补丁文档，必须传入完整日文档。')
+
+    if owner is not None:
+        if not isinstance(owner, str) or not owner.strip() or owner.strip() != owner or owner == '__no_owner__':
+            raise ValueError(f'日历双写归属无效：{owner!r}')
+        if 'owner_id' in val or 'owner' in val:
+            doc_owner = val.get('owner_id') if 'owner_id' in val else val.get('owner')
+            if not isinstance(doc_owner, str) or doc_owner != owner:
+                raise ValueError(f'日历双写文档归属不匹配：文档为 {doc_owner!r}，目标为 {owner!r}。')
+
+    missing_fields = [k for k in _REQUIRED_DAILY_PNL_KEYS if k not in val]
+    if missing_fields:
+        raise ValueError(f'日历双写文档不完整，缺少必需字段：{", ".join(missing_fields)}。')
+
+    schema_val = val.get('schema')
+    if isinstance(schema_val, bool) or schema_val != 3:
+        raise ValueError(f'日历双写仅允许完整 schema 3 日文档（当前 schema={schema_val!r}）。')
+
+    doc_status = val.get('status')
+    if not isinstance(doc_status, str) or not doc_status.strip():
+        raise ValueError('日历双写文档的 status 必须为非空字符串。')
+
+    doc_date = val.get('date')
+    if not isinstance(doc_date, str) or not _STRICT_DATE_RE.fullmatch(doc_date):
+        raise ValueError(f'日历双写文档的 date 格式无效（须为 YYYY-MM-DD）：{doc_date!r}')
     try:
-        t_day = trading_date if isinstance(trading_date, date) else date.fromisoformat(str(trading_date))
+        parsed_doc_date = date.fromisoformat(doc_date)
+    except ValueError as exc:
+        raise ValueError(f'日历双写文档的 date 无效：{doc_date!r}') from exc
+
+    doc_cur = val.get('currency')
+    if not isinstance(doc_cur, str) or not _STRICT_CURRENCY_RE.fullmatch(doc_cur):
+        raise ValueError(f'日历双写文档的 currency 格式无效（须为 2-10 位大写字母）：{doc_cur!r}')
+
+    if trading_date is not None:
+        if isinstance(trading_date, date) and not isinstance(trading_date, datetime):
+            exp_date = trading_date
+        elif isinstance(trading_date, str) and _STRICT_DATE_RE.fullmatch(trading_date):
+            try:
+                exp_date = date.fromisoformat(trading_date)
+            except ValueError as exc:
+                raise ValueError(f'目标交易日期无效：{trading_date!r}') from exc
+        else:
+            raise ValueError(f'目标交易日期格式无效（须为 YYYY-MM-DD）：{trading_date!r}')
+        if parsed_doc_date != exp_date:
+            raise ValueError(f'日历双写文档日期不匹配：文档为 {doc_date}，目标为 {exp_date.isoformat()}。')
+
+    if currency is not None:
+        if not isinstance(currency, str) or not _STRICT_CURRENCY_RE.fullmatch(currency):
+            raise ValueError(f'目标币种格式无效（须为 2-10 位大写字母）：{currency!r}')
+        if doc_cur != currency:
+            raise ValueError(f'日历双写文档币种不匹配：文档为 {doc_cur}，目标为 {currency}。')
+
+    for a_key in _NULLABLE_AMOUNT_KEYS:
+        _validate_nullable_decimal(val.get(a_key), a_key)
+
+    for v_key in _NULLABLE_INT_VERSION_KEYS:
+        v_val = val.get(v_key)
+        if v_val is not None and (isinstance(v_val, bool) or not isinstance(v_val, int)):
+            raise ValueError(f'日历双写文档版本字段 {v_key} 必须为整数或 null（当前为 {v_val!r}）。')
+
+    assets = val.get('assets')
+    if not isinstance(assets, list):
+        raise ValueError('日历双写文档的 assets 必须为完整列表，不能为 null 或非列表。')
+
+    total_count = val.get('total_count')
+    if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
+        raise ValueError(f'日历双写文档的 total_count 必须为非负整数（当前为 {total_count!r}）。')
+    if total_count != len(assets):
+        raise ValueError(f'日历双写文档的 total_count ({total_count}) 与 assets 实际长度 ({len(assets)}) 不一致。')
+
+    seen_keys: set[str] = set()
+    for idx, a_item in enumerate(assets):
+        if not isinstance(a_item, dict):
+            raise ValueError(f'日历双写文档 assets[{idx}] 必须为对象。')
+        raw_ak = a_item.get('asset_key') if 'asset_key' in a_item else a_item.get('key')
+        if not isinstance(raw_ak, str) or not raw_ak.strip():
+            raise ValueError(f'日历双写文档 assets[{idx}] 缺少或为空的 asset_key。')
+        ak_clean = raw_ak.strip()
+        if len(ak_clean) > _MAX_DAILY_PNL_ASSET_KEY_LEN:
+            raise ValueError(
+                f'日历双写文档 assets[{idx}] 的 asset_key 长度超过 {_MAX_DAILY_PNL_ASSET_KEY_LEN} 字符，禁止截断写入。'
+            )
+        if ak_clean in seen_keys:
+            raise ValueError(f'日历双写文档包含重复资产键：{ak_clean}')
+        seen_keys.add(ak_clean)
+
+        sym = a_item.get('symbol')
+        if not isinstance(sym, str) or not sym.strip():
+            raise ValueError(f'日历双写文档 assets[{idx}] ({ak_clean}) 缺少或为空的 symbol。')
+        if 'pnl' not in a_item:
+            raise ValueError(f'日历双写文档 assets[{idx}] ({ak_clean}) 缺少 pnl 字段。')
+        _validate_nullable_decimal(a_item.get('pnl'), f'assets[{idx}].pnl')
+        if 'market_value' in a_item:
+            _validate_nullable_decimal(a_item.get('market_value'), f'assets[{idx}].market_value')
+        if 'close_val' in a_item:
+            _validate_nullable_decimal(a_item.get('close_val'), f'assets[{idx}].close_val')
+        a_status = a_item.get('status')
+        if not isinstance(a_status, str) or not a_status.strip():
+            raise ValueError(f'日历双写文档 assets[{idx}] ({ak_clean}) 缺少或为空的 status。')
+
+
+def is_complete_daily_pnl_doc(
+    val: Any,
+    *,
+    owner: str | None = None,
+    currency: str | None = None,
+    trading_date: date | str | None = None,
+) -> bool:
+    try:
+        validate_complete_daily_pnl_doc(val, owner=owner, currency=currency, trading_date=trading_date)
+        return True
+    except ValueError:
+        return False
+
+
+def sync_daily_pnl_v3(
+    session,
+    owner: str,
+    currency: str,
+    trading_date: date | str,
+    val: dict[str, Any],
+    *,
+    require_complete: bool = False,
+) -> bool:
+    """Dual-write a single `(owner, currency, trading_date)` calendar doc into `daily_pnl` + `daily_pnl_assets`."""
+    if require_complete:
+        validate_complete_daily_pnl_doc(val, owner=owner, currency=currency, trading_date=trading_date)
+    if not isinstance(val, dict):
+        return False
+    try:
+        t_day = (
+            trading_date
+            if (isinstance(trading_date, date) and not isinstance(trading_date, datetime))
+            else date.fromisoformat(str(trading_date))
+        )
     except ValueError:
         return False
     cur = str(currency or '').upper()
@@ -745,7 +933,7 @@ def sync_daily_pnl_v3(session, owner: str, currency: str, trading_date: date | s
         open_t = vc.to_decimal(val.get('opening_total'))
         close_t = vc.to_decimal(val.get('closing_total'))
         n_flow = vc.to_decimal(val.get('net_flow'))
-        n_pnl = vc.to_decimal(val.get('net_pnl') if val.get('net_pnl') is not None else val.get('pnl'))
+        n_pnl = vc.to_decimal(val.get('net_pnl', val.get('pnl')))
         session.execute(
             pg_insert(DailyPnlRow)
             .values(
@@ -1429,7 +1617,7 @@ def backfill_all_v3_tables(
             open_t = vc.to_decimal(val.get('opening_total'))
             close_t = vc.to_decimal(val.get('closing_total'))
             n_flow = vc.to_decimal(val.get('net_flow'))
-            n_pnl = vc.to_decimal(val.get('net_pnl') if val.get('net_pnl') is not None else val.get('pnl'))
+            n_pnl = vc.to_decimal(val.get('net_pnl', val.get('pnl')))
             session.execute(
                 pg_insert(DailyPnlRow)
                 .values(

@@ -1,8 +1,9 @@
-"""Shared public market-data HTTP gateway (A3).
+"""Shared public market-data HTTP gateway (A3 / H5 domain-separated).
 
-Single pooled HTTP client, strict host allowlist, URL encoding, per-host rate limiting,
-bounded retry/backoff on transient upstream errors, response size cap (8 MB), and TTL caching.
-Never sends private holdings, balances, account IDs, or credentials to upstream hosts.
+Delegates pooled HTTP transport, strict host allowlist, no-proxy/no-redirect enforcement,
+per-domain/per-host rate limiting, decompressed streaming byte caps, and sanitized error
+classification (including 429 Retry-After) to `app.outbound_http` (`domain='market'`),
+while keeping market-domain TTL caching and existing helper signatures compatible.
 """
 from __future__ import annotations
 
@@ -10,31 +11,28 @@ import json
 import threading
 import time
 from typing import Any
-from urllib.parse import quote as urlquote, urlparse
+from urllib.parse import quote as urlquote
 
 import httpx
 
-ALLOWED_HOSTS: frozenset[str] = frozenset({
-    'query1.finance.yahoo.com',
-    'query2.finance.yahoo.com',
-    'www.okx.com',
-    'fund.eastmoney.com',
-    'api.fund.eastmoney.com',
-    'fundf10.eastmoney.com',
-})
+from ..outbound_http import (
+    DOMAIN_CONFIGS,
+    MARKET_ALLOWED_HOSTS,
+    OutboundHttpError,
+    OutboundValidationError,
+    fetch_domain_text,
+    get_domain_client,
+    reset_outbound_state,
+    validate_domain_url,
+)
 
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-DEFAULT_TIMEOUT_SEC = 8.0
-DEFAULT_CONNECT_TIMEOUT_SEC = 3.0
-DEFAULT_MAX_RETRIES = 2
-DEFAULT_HOST_MIN_INTERVAL_SEC = 0.08
+ALLOWED_HOSTS: frozenset[str] = MARKET_ALLOWED_HOSTS
+MAX_RESPONSE_BYTES = DOMAIN_CONFIGS['market'].max_response_bytes
+DEFAULT_TIMEOUT_SEC = DOMAIN_CONFIGS['market'].timeout_sec
+DEFAULT_CONNECT_TIMEOUT_SEC = DOMAIN_CONFIGS['market'].connect_timeout_sec
+DEFAULT_MAX_RETRIES = DOMAIN_CONFIGS['market'].max_retries
+DEFAULT_HOST_MIN_INTERVAL_SEC = DOMAIN_CONFIGS['market'].min_interval_sec
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
-
-_CLIENT_LOCK = threading.Lock()
-_SHARED_CLIENT: httpx.Client | None = None
-
-_RATE_LOCK = threading.Lock()
-_LAST_HOST_REQ_TS: dict[str, float] = {}
 
 _CACHE_LOCK = threading.Lock()
 _RAW_CACHE: dict[str, tuple[float, float, str]] = {}
@@ -43,29 +41,14 @@ _MAX_CACHE_ENTRIES = 512
 
 def get_http_client() -> httpx.Client:
     """Return process-wide pooled httpx.Client for public market-data requests."""
-    global _SHARED_CLIENT
-    if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
-        with _CLIENT_LOCK:
-            if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
-                _SHARED_CLIENT = httpx.Client(
-                    timeout=httpx.Timeout(DEFAULT_TIMEOUT_SEC, connect=DEFAULT_CONNECT_TIMEOUT_SEC),
-                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
-                    follow_redirects=False,
-                    trust_env=False,
-                    headers={
-                        'User-Agent': 'Mozilla/5.0 PortfolioObservatory/2.0',
-                        'Accept': 'application/json,text/javascript,*/*',
-                    },
-                )
-    return _SHARED_CLIENT
+    return get_domain_client('market')
 
 
 def reset_gateway_state() -> None:
     """Clear TTL cache & per-host rate limiter timestamps (useful in isolated tests)."""
     with _CACHE_LOCK:
         _RAW_CACHE.clear()
-    with _RATE_LOCK:
-        _LAST_HOST_REQ_TS.clear()
+    reset_outbound_state('market')
 
 
 def encode_symbol(symbol: str, *, safe: str = '') -> str:
@@ -73,29 +56,7 @@ def encode_symbol(symbol: str, *, safe: str = '') -> str:
 
 
 def validate_public_url(url: str) -> str:
-    parsed = urlparse(url)
-    if parsed.scheme != 'https':
-        raise ValueError(f'行情网关仅允许 HTTPS 协议: {parsed.scheme!r}')
-    host = (parsed.hostname or '').lower()
-    if host not in ALLOWED_HOSTS:
-        raise ValueError(f'行情网关拒绝未授权上游域名: {host!r}')
-    return host
-
-
-def _throttle_host(host: str, min_interval_sec: float = DEFAULT_HOST_MIN_INTERVAL_SEC) -> None:
-    if min_interval_sec <= 0:
-        return
-    with _RATE_LOCK:
-        now_m = time.monotonic()
-        last = _LAST_HOST_REQ_TS.get(host, 0.0)
-        wait_s = min_interval_sec - (now_m - last)
-        if wait_s > 0:
-            _LAST_HOST_REQ_TS[host] = now_m + wait_s
-        else:
-            _LAST_HOST_REQ_TS[host] = now_m
-            wait_s = 0.0
-    if wait_s > 0:
-        time.sleep(min(wait_s, 10.0))
+    return validate_domain_url('market', url)
 
 
 def _cache_get(key: str, *, allow_stale: bool = False) -> str | None:
@@ -132,62 +93,63 @@ def fetch_text(
     allow_stale_on_error: bool = False,
     client: httpx.Client | None = None,
 ) -> str:
-    """Fetch UTF-8 text from an allowlisted public market-data endpoint."""
-    host = validate_public_url(url)
+    """Fetch UTF-8 text from an allowlisted public market-data endpoint (with streaming byte cap)."""
+    validate_public_url(url)
     if cache_ttl > 0:
         cached = _cache_get(url)
         if cached is not None:
             return cached
 
-    headers: dict[str, str] = {}
-    if referer:
-        headers['Referer'] = referer
-
     eff_client = client if client is not None else get_http_client()
-    eff_read = float(timeout)
-    eff_connect = (
-        min(float(connect_timeout), eff_read)
-        if connect_timeout is not None
-        else min(DEFAULT_CONNECT_TIMEOUT_SEC, eff_read)
-    )
-    req_timeout = httpx.Timeout(timeout=eff_read, connect=eff_connect, read=eff_read)
-    last_exc: Exception | None = None
-    for attempt in range(max(1, int(max_retries) + 1)):
-        _throttle_host(host)
-        try:
-            resp = eff_client.get(url, headers=headers, timeout=req_timeout) if headers else eff_client.get(url, timeout=req_timeout)
-            if resp.status_code in RETRYABLE_STATUS_CODES and attempt < max_retries:
-                time.sleep(0.15 * (2 ** attempt))
-                continue
-            if hasattr(resp, 'raise_for_status'):
-                resp.raise_for_status()
-            payload = getattr(resp, 'content', None)
-            if payload is None:
-                if hasattr(resp, 'text') and isinstance(resp.text, str):
-                    text = resp.text
-                elif hasattr(resp, 'json'):
-                    text = json.dumps(resp.json())
-                else:
-                    raise ValueError('行情响应缺少内容')
-            else:
-                if len(payload) > MAX_RESPONSE_BYTES:
-                    raise ValueError('行情响应过大')
-                text = payload.decode('utf-8-sig')
-            if cache_ttl > 0:
-                _cache_put(url, text, cache_ttl)
-            return text
-        except Exception as exc:
-            last_exc = exc
-            if isinstance(exc, ValueError):
-                raise
-            if attempt < max_retries:
-                time.sleep(0.15 * (2 ** attempt))
-                continue
-    if allow_stale_on_error:
-        stale = _cache_get(url, allow_stale=True)
-        if stale is not None:
-            return stale
-    raise last_exc if last_exc is not None else RuntimeError('行情网关请求失败')
+    try:
+        text = fetch_domain_text(
+            'market',
+            url,
+            referer=referer,
+            timeout=timeout,
+            connect_timeout=connect_timeout,
+            max_retries=max_retries,
+            max_response_bytes=MAX_RESPONSE_BYTES,
+            client=eff_client,
+        )
+    except OutboundValidationError:
+        raise
+    except OutboundHttpError:
+        if allow_stale_on_error:
+            stale = _cache_get(url, allow_stale=True)
+            if stale is not None:
+                return stale
+        raise
+    except Exception:
+        if allow_stale_on_error:
+            stale = _cache_get(url, allow_stale=True)
+            if stale is not None:
+                return stale
+        raise
+
+    if cache_ttl > 0:
+        _cache_put(url, text, cache_ttl)
+    return text
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise OutboundValidationError(
+            domain='market',
+            kind='format_changed',
+            safe_message='行情响应不是有效 JSON',
+            retryable=False,
+        ) from None
+    if not isinstance(data, dict):
+        raise OutboundValidationError(
+            domain='market',
+            kind='format_changed',
+            safe_message='行情响应不是 JSON 对象',
+            retryable=False,
+        )
+    return data
 
 
 def fetch_json(
@@ -201,19 +163,41 @@ def fetch_json(
     allow_stale_on_error: bool = False,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    raw = fetch_text(
-        url,
-        referer=referer,
-        timeout=timeout,
-        connect_timeout=connect_timeout,
-        cache_ttl=cache_ttl,
-        max_retries=max_retries,
-        allow_stale_on_error=allow_stale_on_error,
-        client=client,
-    )
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError('行情响应不是 JSON 对象')
+    validate_public_url(url)
+    if cache_ttl > 0:
+        cached = _cache_get(url)
+        if cached is not None:
+            try:
+                return _parse_json_object(cached)
+            except OutboundValidationError:
+                pass
+
+    try:
+        raw = fetch_text(
+            url,
+            referer=referer,
+            timeout=timeout,
+            connect_timeout=connect_timeout,
+            cache_ttl=0.0,
+            max_retries=max_retries,
+            allow_stale_on_error=False,
+            client=client,
+        )
+        data = _parse_json_object(raw)
+    except OutboundValidationError:
+        raise
+    except Exception:
+        if allow_stale_on_error:
+            stale = _cache_get(url, allow_stale=True)
+            if stale is not None:
+                try:
+                    return _parse_json_object(stale)
+                except OutboundValidationError:
+                    pass
+        raise
+
+    if cache_ttl > 0:
+        _cache_put(url, raw, cache_ttl)
     return data
 
 

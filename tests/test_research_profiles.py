@@ -635,7 +635,16 @@ def test_migration_0004_idempotent_on_upgrade_and_legacy_create_all():
             conn.execute(text(f'SET LOCAL search_path TO {schema_a}'))
             pre_tables = [
                 t for name, t in Base.metadata.tables.items()
-                if name not in {'research_profiles', 'profile_bindings', 'profile_preferences'}
+                if name not in {
+                    'research_profiles',
+                    'profile_bindings',
+                    'profile_preferences',
+                    'news_items',
+                    'research_events',
+                    'research_event_evidences',
+                    'profile_event_matches',
+                    'profile_refresh_states',
+                }
             ]
             Base.metadata.create_all(conn, tables=pre_tables)
             ctx = MigrationContext.configure(conn)

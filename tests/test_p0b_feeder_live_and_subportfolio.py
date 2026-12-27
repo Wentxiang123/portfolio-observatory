@@ -17,10 +17,11 @@ def _seed_fx(day_open: date, day_close: date, cny_rate: str = '7.00') -> None:
     ts = datetime(day_close.year, day_close.month, day_close.day, 12, 0, tzinfo=BJ_TZ).astimezone(timezone.utc)
     with Session.begin() as s:
         for d in (day_open, day_close):
+            fixing = datetime(d.year, d.month, d.day, 12, 0, tzinfo=BJ_TZ).astimezone(timezone.utc)
             fx_mod.save_historical_fx_day(s, d, {
                 'date': d.isoformat(), 'fx_as_of_date': d.isoformat(), 'base': 'USD',
                 'rates': {'USD': '1', 'USDT': '1', 'CNY': cny_rate, 'MYR': '4.40'},
-                'source': 'TestFX', 'as_of': ts.isoformat(), 'fetched_at': ts.isoformat(),
+                'source': 'TestFX', 'as_of': fixing.isoformat(), 'fetched_at': ts.isoformat(),
                 'is_estimated': False, 'estimated_currencies': [],
             })
 

@@ -15,10 +15,12 @@ import {
   buildHashUrl,
   NAV_ITEMS,
   parseHashState,
+  resolveAnalyticsTab,
   resolveNavRoute,
   resolveRouteTitle,
   resolveSettingsTab,
   resolveTradesTab,
+  type AnalyticsTab,
   type RouteId,
   type SettingsTab,
   type TradesTab,
@@ -69,6 +71,9 @@ const NewsDesk = lazy(() => import('./NewsDesk').then((m) => ({ default: m.NewsD
 const PnlCalendar = lazy(() => import('./PnlCalendar').then((m) => ({ default: m.PnlCalendar })))
 const PortfolioInsights = lazy(() =>
   import('./PortfolioInsights').then((m) => ({ default: m.PortfolioInsights })),
+)
+const AnalyticsPeriodReview = lazy(() =>
+  import('./AnalyticsPeriodReview').then((m) => ({ default: m.AnalyticsPeriodReview })),
 )
 const SystemStatusPage = lazy(() =>
   import('./SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })),
@@ -138,6 +143,9 @@ function App() {
   const navRoute = resolveNavRoute(page)
   const tradesTab = resolveTradesTab(page, hashState.query)
   const settingsTab = resolveSettingsTab(hashState.query)
+  const analyticsTab = resolveAnalyticsTab(hashState.query)
+  const reviewInitMonth = hashState.query.get('month')
+  const reviewInitCurrency = hashState.query.get('currency')
   const tradeFilterStatus = hashState.query.get('status') || undefined
   const focusBatchId = hashState.query.get('batch_id') || null
   const focusSourceId = hashState.query.get('source_id') || null
@@ -154,7 +162,6 @@ function App() {
     document.title = resolveRouteTitle(page, hashState.query)
   }, [page, hashState.query])
 
-  const [analyticsTab, setAnalyticsTab] = useState<'insights' | 'ledger'>('insights')
   const [insightsCurrency, setInsightsCurrency] = useState('')
   const [focusAssetKey, setFocusAssetKey] = useState<string | null>(null)
   const [allocCurrency, setAllocCurrency] = useState('')
@@ -235,11 +242,12 @@ function App() {
 
   const isTradesView = navRoute === 'trades'
   const isImportsView = isTradesView && tradesTab === 'imports'
+  const isAnalyticsReviewView = navRoute === 'analytics' && analyticsTab === 'review'
   const needDashboard =
     ownerReady &&
     (navRoute === 'overview' ||
       navRoute === 'positions' ||
-      navRoute === 'analytics' ||
+      (navRoute === 'analytics' && analyticsTab !== 'review') ||
       navRoute === 'news' ||
       (navRoute === 'settings' && (settingsTab === 'general' || showManualQuoteModal)))
   const needAccounts =
@@ -249,7 +257,7 @@ function App() {
     ownerReady &&
     (navRoute === 'overview' ||
       navRoute === 'positions' ||
-      navRoute === 'analytics' ||
+      (navRoute === 'analytics' && analyticsTab !== 'review') ||
       navRoute === 'calendar' ||
       navRoute === 'news')
 
@@ -392,9 +400,14 @@ function App() {
     })
   }
 
+  const selectAnalyticsTab = useCallback(
+    (next: AnalyticsTab) => {
+      navigate('analytics', next === 'insights' ? undefined : { tab: next })
+    },
+    [navigate],
+  )
   const openInsights = useCallback(
     (currency?: string) => {
-      setAnalyticsTab('insights')
       if (currency) setInsightsCurrency(currency)
       setFocusAssetKey(null)
       navigate('analytics')
@@ -973,10 +986,21 @@ function App() {
       <aside className="sidebar">
         <div className="brand">
           <span className="logo-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 64 64" fill="none">
-              <circle cx="47" cy="18" r="6" fill="#34d399" />
-              <path d="M14 43C21 43 24 27 32 27C39 27 40 34 49 21" stroke="#ffffff" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M14 50H49" stroke="#34d399" strokeOpacity="0.55" strokeWidth="4" strokeLinecap="round" />
+            <svg width="34" height="34" viewBox="0 0 64 64" fill="none">
+              <defs>
+                <linearGradient id="brand-logo-bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#0b2530" />
+                  <stop offset="100%" stopColor="#115e59" />
+                </linearGradient>
+              </defs>
+              <rect width="64" height="64" rx="16" fill="url(#brand-logo-bg)" />
+              <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" stroke="#ffffff" strokeOpacity="0.14" strokeWidth="1.2" />
+              <rect x="13" y="38" width="8" height="13" rx="3" fill="#ffffff" fillOpacity="0.69" />
+              <rect x="28" y="31" width="8" height="20" rx="3" fill="#ffffff" fillOpacity="0.85" />
+              <rect x="43" y="24" width="8" height="27" rx="3" fill="#ffffff" fillOpacity="0.98" />
+              <path d="M17 29L32 22L47 14" stroke="#fbbf24" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="47" cy="14" r="7.5" fill="#fbbf24" fillOpacity="0.28" />
+              <circle cx="47" cy="14" r="4.5" fill="#fbbf24" />
             </svg>
           </span>
           <div>持仓观测站<small>个人投资笔记</small></div>
@@ -1058,6 +1082,224 @@ function App() {
             <Suspense fallback={<RouteFallback />}>
               <PnlCalendar profilesByKey={profilesByKey} displayCurrency={displayCurrency} onChangeDisplayCurrency={handleChangeDisplayCurrency} onNotice={setNotice} onError={setError} />
             </Suspense>
+          ) : navRoute === 'analytics' ? (
+            <Suspense fallback={<RouteFallback />}>
+              <div className="analytics-subtabs" role="tablist" aria-label="收益与风险分析模式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={analyticsTab === 'insights'}
+                  className={analyticsTab === 'insights' ? 'active' : ''}
+                  onClick={() => selectAnalyticsTab('insights')}
+                >
+                  <b>组合透视</b>
+                  <small>手填与账本统一 · 当前持仓结构、集中度与情景</small>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={analyticsTab === 'review'}
+                  className={analyticsTab === 'review' ? 'active' : ''}
+                  onClick={() => selectAnalyticsTab('review')}
+                >
+                  <b>区间复盘</b>
+                  <small>全组合单币种月度 · 覆盖度、净流对账与证据下钻</small>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={analyticsTab === 'ledger'}
+                  className={analyticsTab === 'ledger' ? 'active' : ''}
+                  onClick={() => selectAnalyticsTab('ledger')}
+                >
+                  <b>账本复盘</b>
+                  <small>仅已入账交易账本口径 · 买入归因与交易复盘</small>
+                </button>
+              </div>
+              {isAnalyticsReviewView ? (
+                <AnalyticsPeriodReview
+                  ownerKey={ownerKey}
+                  initialMonth={reviewInitMonth}
+                  initialCurrency={reviewInitCurrency}
+                  onOpenCalendar={() => navigate('calendar')}
+                  onOpenImports={() => navigate('trades', { tab: 'imports' })}
+                  onOpenManualQuote={() => setShowManualQuoteModal(true)}
+                  onOpenInsights={(cur) => openInsights(cur)}
+                  onOpenTradeFilter={(params) => navigate('trades', params)}
+                />
+              ) : !d ? (
+                <div className="loading">
+                  {error ? (
+                    <>
+                      <div>本地账本暂未加载，请根据上方错误信息检查后刷新。</div>
+                      <div style={{ marginTop: 14 }}>
+                        <button className="secondary" disabled={busy} onClick={() => void act(load)}>
+                          重新加载
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    '正在读取本地账本…'
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="data-strip">
+                    <span>
+                      <i className="dot" />
+                      {useHoldingStrip ? (
+                        <>
+                          {positionsStatusText}
+                          <b> {hvUnit}</b>
+                        </>
+                      ) : (
+                        <>
+                          {quoteTimes.length ? `价格时间 ${quoteTimes.join(' / ')} · 已存估值` : '尚未形成完整估值'}
+                          <b> {unit}</b>
+                        </>
+                      )}
+                    </span>
+                    {analyticsTab === 'insights' && !d.positions.length ? (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void act(async () => {
+                            await load()
+                            setNotice('已刷新组合透视数据。')
+                          })
+                        }
+                      >
+                        <Icon name="refresh" size={15} />
+                        刷新组合数据
+                      </button>
+                    ) : (
+                      <button
+                        disabled={busy || !d.positions.length}
+                        onClick={() =>
+                          void act(async () => {
+                            await api('/quotes/refresh', {})
+                            await load()
+                            setNotice('已请求后台行情更新，请留意最新行情时间。')
+                          })
+                        }
+                      >
+                        <Icon name="refresh" size={15} />
+                        更新持仓行情
+                      </button>
+                    )}
+                  </div>
+                  {analyticsTab === 'insights' && (
+                    <PortfolioInsights
+                      ownerKey={ownerKey}
+                      insights={d.portfolio_insights}
+                      profilesByKey={profilesByKey}
+                      preferredCurrency={insightsCurrency || undefined}
+                      onSelectCurrency={setInsightsCurrency}
+                      onOpenPositions={() => openPositions()}
+                      onOpenUpload={() => navigate('trades', { tab: 'imports' })}
+                      onOpenReview={() => selectAnalyticsTab('review')}
+                    />
+                  )}
+                  {analyticsTab === 'ledger' && d.event_count === 0 && (
+                    <Card>
+                      <Empty title="尚无已入账交易记录">
+                        账本复盘仅统计已入账交易账本；若你当前仅有手填持仓或历史日历，请切换到「组合透视」或「区间复盘」。
+                        <div className="action-group empty-actions" style={{ marginTop: 12 }}>
+                          <button type="button" className="secondary" onClick={() => selectAnalyticsTab('review')}>
+                            查看区间复盘
+                          </button>
+                          <button type="button" className="secondary" onClick={() => selectAnalyticsTab('insights')}>
+                            查看组合透视
+                          </button>
+                          <button type="button" className="secondary" onClick={() => navigate('trades', { tab: 'imports' })}>
+                            导入账单
+                          </button>
+                        </div>
+                      </Empty>
+                    </Card>
+                  )}
+                  {analyticsTab === 'ledger' && d.event_count > 0 && d.multi_currency && <CurrencyPanels data={d} analytics />}
+                  {analyticsTab === 'ledger' && d.event_count > 0 && !d.multi_currency && (
+                    <>
+                      {attribution()}
+                      <div className="two-columns">
+                        <Card>
+                          <div className="section-heading">
+                            <div>
+                              <h2>情景模拟</h2>
+                            </div>
+                            <span className="pill">假设，非预测</span>
+                          </div>
+                          <p className="muted">持仓同步涨跌，现金不变。</p>
+                          <div className="scenario-grid">
+                            {d.scenarios.map((s) => (
+                              <div key={s.shock}>
+                                <span>价格 {signed(s.shock, 0)}%</span>
+                                <strong className={pnlClass(s.change)}>{signed(s.change)}</strong>
+                                <small>
+                                  资产 {fmt(s.nav)} {unit}
+                                </small>
+                              </div>
+                            ))}
+                          </div>
+                        </Card>
+                        <Card>
+                          <div className="section-heading">
+                            <div>
+                              <h2>指标概览</h2>
+                            </div>
+                          </div>
+                          <dl>
+                            <div>
+                              <dt>持仓收益率</dt>
+                              <dd>{pct(d.cost_return)}</dd>
+                            </div>
+                            <div>
+                              <dt>已实现收益</dt>
+                              <dd>
+                                {signed(d.realized, 4)} {unit}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>TWR / 年化收益</dt>
+                              <dd className="muted">待积累时间序列</dd>
+                            </div>
+                            <div>
+                              <dt>夏普 / 最大回撤</dt>
+                              <dd className="muted">待积累日度净值</dd>
+                            </div>
+                          </dl>
+                        </Card>
+                      </div>
+                      <Card>
+                        <div className="section-heading">
+                          <h2>交易复盘</h2>
+                        </div>
+                        <p>
+                          买入 <b>{d.buy_count}</b> 笔，卖出 <b>{d.sell_count}</b> 笔，费用合计{' '}
+                          <b>
+                            {fmt(d.fees, 8)} {unit}
+                          </b>
+                          （已计入盈亏）。
+                        </p>
+                      </Card>
+                      {d.warnings.length > 0 && (
+                        <Card>
+                          <div className="section-heading">
+                            <h2>数据提示</h2>
+                          </div>
+                          <ul className="quality-list">
+                            {d.warnings.map((n) => (
+                              <li key={n}>{n}</li>
+                            ))}
+                          </ul>
+                        </Card>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </Suspense>
           ) : navRoute === 'settings' ? (
             renderSettingsContent()
           ) : !d ? (
@@ -1076,11 +1318,7 @@ function App() {
               {navRoute !== 'news' && (
                 <div className="data-strip">
                   <span><i className="dot" />{useHoldingStrip ? <>{positionsStatusText}<b> {hvUnit}</b></> : <>{quoteTimes.length ? `价格时间 ${quoteTimes.join(' / ')} · 已存估值` : '尚未形成完整估值'}<b> {unit}</b></>}</span>
-                  {navRoute === 'analytics' && analyticsTab === 'insights' && !d.positions.length ? (
-                    <button disabled={busy} onClick={() => void act(async () => { await load(); setNotice('已刷新组合透视数据。') })}><Icon name="refresh" size={15} />刷新组合数据</button>
-                  ) : (
-                    <button disabled={busy || !d.positions.length} onClick={() => void act(async () => { await api('/quotes/refresh', {}); await load(); setNotice('已请求后台行情更新，请留意最新行情时间。') })}><Icon name="refresh" size={15} />更新持仓行情</button>
-                  )}
+                  <button disabled={busy || !d.positions.length} onClick={() => void act(async () => { await api('/quotes/refresh', {}); await load(); setNotice('已请求后台行情更新，请留意最新行情时间。') })}><Icon name="refresh" size={15} />更新持仓行情</button>
                 </div>
               )}
 
@@ -1120,18 +1358,6 @@ function App() {
                       <Card><div className="section-heading"><h2>持仓完整性确认</h2></div><p className="muted">确认当前交易、转入与转出均已入账，覆盖全部平台来源。</p><button className="secondary" disabled={busy || !d.event_count} onClick={() => void act(async () => { await api(`/accounts/${aid}/confirm`, {}); await load(); setNotice('已确认当前持仓与账本一致。') })}>确认持仓一致</button></Card>
                     </div>
                   </details>
-                </Suspense>
-              )}
-
-              {navRoute === 'analytics' && (
-                <Suspense fallback={<RouteFallback />}>
-                  <div className="analytics-subtabs" role="tablist" aria-label="收益与风险分析模式">
-                    <button type="button" role="tab" aria-selected={analyticsTab === 'insights'} className={analyticsTab === 'insights' ? 'active' : ''} onClick={() => setAnalyticsTab('insights')}><b>组合透视</b><small>手填与账本统一 · 持仓结构、集中度、盈亏与情景</small></button>
-                    <button type="button" role="tab" aria-selected={analyticsTab === 'ledger'} className={analyticsTab === 'ledger' ? 'active' : ''} onClick={() => setAnalyticsTab('ledger')}><b>账本复盘</b><small>原已入账交易账本口径 · 买入归因与交易复盘</small></button>
-                  </div>
-                  {analyticsTab === 'insights' && <PortfolioInsights insights={d.portfolio_insights} profilesByKey={profilesByKey} preferredCurrency={insightsCurrency || undefined} onSelectCurrency={setInsightsCurrency} onOpenPositions={() => openPositions()} onOpenUpload={() => navigate('trades', { tab: 'imports' })} />}
-                  {analyticsTab === 'ledger' && d.multi_currency && <CurrencyPanels data={d} analytics />}
-                  {analyticsTab === 'ledger' && !d.multi_currency && <>{attribution()}<div className="two-columns"><Card><div className="section-heading"><div><h2>情景模拟</h2></div><span className="pill">假设，非预测</span></div><p className="muted">持仓同步涨跌，现金不变。</p><div className="scenario-grid">{d.scenarios.map((s) => <div key={s.shock}><span>价格 {signed(s.shock, 0)}%</span><strong className={pnlClass(s.change)}>{signed(s.change)}</strong><small>资产 {fmt(s.nav)} {unit}</small></div>)}</div></Card><Card><div className="section-heading"><div><h2>指标概览</h2></div></div><dl><div><dt>持仓收益率</dt><dd>{pct(d.cost_return)}</dd></div><div><dt>已实现收益</dt><dd>{signed(d.realized, 4)} {unit}</dd></div><div><dt>TWR / 年化收益</dt><dd className="muted">待积累时间序列</dd></div><div><dt>夏普 / 最大回撤</dt><dd className="muted">待积累日度净值</dd></div></dl></Card></div><Card><div className="section-heading"><h2>交易复盘</h2></div><p>买入 <b>{d.buy_count}</b> 笔，卖出 <b>{d.sell_count}</b> 笔，费用合计 <b>{fmt(d.fees, 8)} {unit}</b>（已计入盈亏）。</p></Card>{d.warnings.length > 0 && <Card><div className="section-heading"><h2>数据提示</h2></div><ul className="quality-list">{d.warnings.map((n) => <li key={n}>{n}</li>)}</ul></Card>}</>}
                 </Suspense>
               )}
 

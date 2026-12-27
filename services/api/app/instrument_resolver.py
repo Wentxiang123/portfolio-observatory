@@ -311,7 +311,7 @@ def _format_yahoo_query(code: str, market: str) -> str:
         if re.fullmatch(r'[A-Z0-9]{4,8}', base):
             return f'{base}.KL'
     elif market == 'US':
-        return up.replace('.', '-')
+        return re.sub(r'[\s.]+', '-', up)
     return up
 
 

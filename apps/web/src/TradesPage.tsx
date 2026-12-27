@@ -44,6 +44,9 @@ type CurrencySummary = {
   buy_amount: string
   sell_amount: string
   fee_sum: string
+  dividend_sum?: string
+  standalone_fee_sum?: string
+  withholding_tax_sum?: string
 }
 
 type UnifiedTradesResp = {
@@ -298,6 +301,10 @@ export function TradesPage({
               <span>{s.currency} · {s.count} 条（有效 {s.active_count}{s.record_only_count ? ` / 仅明细 ${s.record_only_count}` : ''}{s.in_transit_count ? ` / 在途 ${s.in_transit_count}` : ''}{s.reverted_count ? ` / 撤销 ${s.reverted_count}` : ''}）</span>
               <strong>买 {s.buy_amount} / 卖 {s.sell_amount}</strong>
               <small>同币种有效手续费合计 {s.fee_sum} {s.currency}</small>
+              {s.dividend_sum != null && <small>股息收入 {s.dividend_sum} {s.currency}</small>}
+              {s.standalone_fee_sum != null && <small>独立费用 {s.standalone_fee_sum} {s.currency}
+                {s.withholding_tax_sum != null && <>（含预扣税 {s.withholding_tax_sum}）</>}
+              </small>}
             </div>
           ))}
         </div>

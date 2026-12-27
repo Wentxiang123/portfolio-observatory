@@ -1307,7 +1307,7 @@ def verify_v3_parity(
                 col.add_diff('daily_pnl', check='daily_pnl_extra_in_v3', kind='extra_in_v3', key=bkey, legacy=None, v3=vr.net_pnl)
                 continue
             assert val is not None and vr is not None
-            exp_net_pnl = val.get('net_pnl') if val.get('net_pnl') is not None else val.get('pnl')
+            exp_net_pnl = val.get('net_pnl', val.get('pnl'))
             col.cmp_field('daily_pnl', bkey, 'opening_total', val.get('opening_total'), vr.opening_total, is_decimal=True)
             col.cmp_field('daily_pnl', bkey, 'closing_total', val.get('closing_total'), vr.closing_total, is_decimal=True)
             col.cmp_field('daily_pnl', bkey, 'net_flow', val.get('net_flow'), vr.net_flow, is_decimal=True)

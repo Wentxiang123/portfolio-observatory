@@ -19,8 +19,12 @@ from .position_events import router as position_events_router
 from .trade_import import router as trade_import_router
 from .fx import router as fx_router, get_fx_rates
 from .pnl_calendar import router as calendar_router
+from .analytics.routes import router as analytics_router
 from .portfolio_live import router as portfolio_live_router
 from .ingestion.routes import router as ingestion_router
+from .research_jobs import router as research_jobs_router
+from .news_events import router as news_events_router
+from .news_sources import router as news_sources_router
 from .calendar_scheduler import calendar_lifespan
 from .manual_holdings import (
     CashBalanceInput, save_cash_balance,
@@ -47,9 +51,16 @@ from .research_profiles import (
     ProfilePatchInput,
     ProfilePreferencesInput,
     ProfileRebindRequest,
+    STANDARD_EXPOSURE_ENUMS,
+    SecBindingClearRequest,
+    SecBindingConfirmRequest,
+    SecBindingPreviewRequest,
+    clear_sec_binding,
+    confirm_sec_binding,
     get_profile_detail,
     list_profiles_snapshot,
     patch_profile,
+    preview_sec_binding_detached,
     rebind_profile,
     update_profile_preferences,
     upsert_profiles_batch,
@@ -251,6 +262,7 @@ def add_account(body:NewAccount):
 @workspace_router.put('/api/portfolio/cash')
 def portfolio_cash(body: CashBalanceInput):
     with Session.begin() as s:
+        ledger(s, True)
         return save_cash_balance(s, body)
 
 
@@ -277,22 +289,52 @@ def preview_manual_holdings(body: ManualPreview):
 def save_manual_holdings(body: ManualBatch):
     with Session.begin() as s:
         # Serialize current-version checks with other manual saves and ledger commits.
-        ledger(s, True)
-        return save_batch(s, body, all_rows)
+        lv_row = ledger(s, True)
+        res = save_batch(s, body, all_rows)
+        owner = request_owner.get()
+        if owner and owner not in {'__no_owner__', '__anonymous__'}:
+            from . import news_events as _ne
+            _ne.recompute_owner_event_matches(
+                s,
+                owner,
+                live_assets_by_key=_live_assets_by_key(s),
+                ledger_version=int((lv_row.value or {}).get('n', 0)) if lv_row and isinstance(lv_row.value, dict) else None,
+            )
+        return res
 
 
 @workspace_router.post('/api/manual-holdings/delete')
 def remove_manual_holding(body: ManualDeleteInput):
     with Session.begin() as s:
-        ledger(s, True)
-        return delete_manual_holding(s, body, all_rows)
+        lv_row = ledger(s, True)
+        res = delete_manual_holding(s, body, all_rows)
+        owner = request_owner.get()
+        if owner and owner not in {'__no_owner__', '__anonymous__'}:
+            from . import news_events as _ne
+            _ne.recompute_owner_event_matches(
+                s,
+                owner,
+                live_assets_by_key=_live_assets_by_key(s),
+                ledger_version=int((lv_row.value or {}).get('n', 0)) if lv_row and isinstance(lv_row.value, dict) else None,
+            )
+        return res
 
 
 @workspace_router.post('/api/ledger-holdings/exclude')
 def exclude_ledger_holding(body: LedgerExclusionInput):
     with Session.begin() as s:
-        ledger(s, True)
-        return set_ledger_exclusion(s, body, all_rows)
+        lv_row = ledger(s, True)
+        res = set_ledger_exclusion(s, body, all_rows)
+        owner = request_owner.get()
+        if owner and owner not in {'__no_owner__', '__anonymous__'}:
+            from . import news_events as _ne
+            _ne.recompute_owner_event_matches(
+                s,
+                owner,
+                live_assets_by_key=_live_assets_by_key(s),
+                ledger_version=int((lv_row.value or {}).get('n', 0)) if lv_row and isinstance(lv_row.value, dict) else None,
+            )
+        return res
 
 
 @workspace_router.post('/api/manual-holdings/quotes/verify')
@@ -1155,8 +1197,12 @@ def _commit_batch_in_session(s, b: Batch, mode: str) -> dict:
         s.add(Audit(action='commit_record_only', target=bid_or_id(b), details=info))
         return {'ok': True, **info}
     from . import v3_relational as _v3r
+    from .analytics.backfill import try_record_recalc_invalidation
+    committed_dts: list[datetime] = []
     for r in rows:
-        ev_row = Event(account_id=b.account_id, batch_id=b.id, **{**r, 'occurred_at': datetime.fromisoformat(r['occurred_at'])})
+        occ_dt = datetime.fromisoformat(r['occurred_at'])
+        committed_dts.append(occ_dt)
+        ev_row = Event(account_id=b.account_id, batch_id=b.id, **{**r, 'occurred_at': occ_dt})
         s.add(ev_row)
         s.flush()
         _v3r.sync_ledger_event_v3(s, ev_row)
@@ -1164,6 +1210,15 @@ def _commit_batch_in_session(s, b: Batch, mode: str) -> dict:
     b.status = 'committed'
     b.version += 1
     ledger_state.value = {'n': ledger_state.value['n'] + 1}
+    if committed_dts:
+        acct_obj = account(s, b.account_id)
+        try_record_recalc_invalidation(
+            s,
+            request_owner.get() or 'legacy',
+            acct_obj.currency,
+            min(committed_dts),
+            'ledger_import_commit',
+        )
     s.add(Audit(action='commit', target=bid_or_id(b), details=info))
     return {'ok': True, **info}
 
@@ -1226,12 +1281,25 @@ def retract(bid:str,body:Version):
             s.add(Audit(action='retract',target=bid,details={'version':b.version,'commit_mode':'record_only','reverted_actions':reverted_actions}))
             return {'ok':True,'commit_mode':'record_only','reverted_actions':reverted_actions}
         rows=[r for r in all_rows(s,b.account_id) if r['batch_id']!=bid]
-        compute(rows,{},account(s,b.account_id).currency)
+        acct_obj=account(s,b.account_id)
+        compute(rows,{},acct_obj.currency)
         from . import v3_relational as _v3r
+        from .analytics.backfill import try_record_recalc_invalidation
+        retracted_dts: list[datetime] = []
         for e in s.scalars(select(Event).where(Event.batch_id==bid)):
+            if e.occurred_at is not None:
+                retracted_dts.append(e.occurred_at)
             e.active=0
             _v3r.sync_ledger_event_v3(s, e)
         b.status='retracted';b.version+=1;ledger_state.value={'n':ledger_state.value['n']+1}
+        if retracted_dts:
+            try_record_recalc_invalidation(
+                s,
+                owner,
+                acct_obj.currency,
+                min(retracted_dts),
+                'ledger_import_retract',
+            )
         s.add(Audit(action='retract',target=bid,details={'version':b.version,'commit_mode':'ledger'}));return {'ok':True,'commit_mode':'ledger'}
 
 class Price(BaseModel):
@@ -1352,6 +1420,7 @@ def api_unified_trades(
                     diffs=shadow['diffs'],
                     legacy_ms=float(shadow['legacy_ms']),
                     v3_ms=float(shadow['v3_ms']),
+                    check_scope='sample',
                 )
         except Exception:
             pass
@@ -1487,22 +1556,24 @@ def api_system_b3_shadow_status():
 
 
 @workspace_router.post('/api/system/b3-shadow-check')
-def api_system_b3_shadow_check():
+def api_system_b3_shadow_check(domain: str = Query(default='trades')):
     from .db import engine as db_engine
-    from .v3_read_shadow import get_b3_shadow_status, record_shadow_observation, run_readonly_trades_shadow_check
+    from .v3_read_shadow import get_b3_shadow_status, record_shadow_observation, run_readonly_b3_shadow_check
     owner = require_active_owner()
     bind_engine = Session.kw.get('bind') or db_engine
-    res = run_readonly_trades_shadow_check(bind_engine, owner)
+    res = run_readonly_b3_shadow_check(bind_engine, owner, domain=domain)
+    eff_domain = str(res['domain'])
     with Session.begin() as s:
         record_shadow_observation(
             s,
             owner,
-            'trades',
+            eff_domain,
             ok=bool(res['ok']),
             diff_count=int(res['diff_count']),
             diffs=res['diffs'],
             legacy_ms=float(res['legacy_ms']),
             v3_ms=float(res['v3_ms']),
+            check_scope='full',
         )
         status = get_b3_shadow_status(s, owner)
     return {**res, 'shadow_status': status}
@@ -1656,6 +1727,36 @@ def news_profile_preferences_put(profile_id: str, body: ProfilePreferencesInput)
         return update_profile_preferences(s, profile_id, body, _live_assets_by_key(s))
 
 
+@workspace_router.get('/api/news/standard-exposures')
+def news_standard_exposures_catalog():
+    require_active_owner()
+    return {
+        'items': [{'code': code, 'label': label} for code, label in STANDARD_EXPOSURE_ENUMS.items()],
+    }
+
+
+@workspace_router.post('/api/news/profiles/{profile_id}/sec-binding/preview')
+def news_profile_sec_binding_preview(profile_id: str, body: SecBindingPreviewRequest):
+    owner = require_active_owner()
+    if body.allow_network:
+        throttle('sec-preview:' + owner, 12, 60)
+    return preview_sec_binding_detached(profile_id, body)
+
+
+@workspace_router.post('/api/news/profiles/{profile_id}/sec-binding/confirm')
+def news_profile_sec_binding_confirm(profile_id: str, body: SecBindingConfirmRequest):
+    require_active_owner()
+    with Session.begin() as s:
+        return confirm_sec_binding(s, profile_id, body, _live_assets_by_key(s))
+
+
+@workspace_router.post('/api/news/profiles/{profile_id}/sec-binding/clear')
+def news_profile_sec_binding_clear(profile_id: str, body: SecBindingClearRequest):
+    require_active_owner()
+    with Session.begin() as s:
+        return clear_sec_binding(s, profile_id, body, _live_assets_by_key(s))
+
+
 @workspace_router.get('/api/research/reports')
 def research_reports(
     limit: int = Query(default=30, ge=1, le=100),
@@ -1715,5 +1816,9 @@ app.include_router(position_events_router,dependencies=local_access)
 app.include_router(trade_import_router,dependencies=local_access)
 app.include_router(fx_router,dependencies=local_access)
 app.include_router(calendar_router,dependencies=local_access)
+app.include_router(analytics_router,dependencies=local_access)
 app.include_router(portfolio_live_router,dependencies=local_access)
 app.include_router(ingestion_router,dependencies=local_access)
+app.include_router(research_jobs_router,dependencies=local_access)
+app.include_router(news_events_router,dependencies=local_access)
+app.include_router(news_sources_router,dependencies=local_access)

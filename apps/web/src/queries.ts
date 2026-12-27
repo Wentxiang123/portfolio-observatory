@@ -24,6 +24,45 @@ export const qk = {
   trades: (owner: string, params: Record<string, unknown>) =>
     ['owner', ownerScope(owner), 'trades', params] as const,
   systemStatus: (owner: string) => ['owner', ownerScope(owner), 'system-status'] as const,
+  analyticsScopes: (owner: string) => ['owner', ownerScope(owner), 'analytics-scopes'] as const,
+  analyticsMonth: (
+    owner: string,
+    granularity: string,
+    dateFrom: string,
+    dateTo: string,
+    currency: string,
+    displayCurrency: string,
+    benchmark: string,
+    refreshNonce: number,
+  ) =>
+    [
+      'owner',
+      ownerScope(owner),
+      'analytics-period',
+      granularity,
+      dateFrom,
+      dateTo,
+      currency,
+      displayCurrency,
+      benchmark,
+      refreshNonce,
+    ] as const,
+  analyticsEvidence: (
+    owner: string,
+    snapshotId: string,
+    metric: string,
+    targetDate: string | null,
+    page: number,
+  ) =>
+    ['owner', ownerScope(owner), 'analytics-evidence', snapshotId, metric, targetDate ?? '', page] as const,
+  analyticsBehavior: (owner: string, snapshotId: string) =>
+    ['owner', ownerScope(owner), 'analytics-behavior', snapshotId] as const,
+  analyticsLookthrough: (owner: string, currency: string, asOf: string) =>
+    ['owner', ownerScope(owner), 'analytics-lookthrough', currency, asOf] as const,
+  analyticsVolatility: (owner: string, currency: string) =>
+    ['owner', ownerScope(owner), 'analytics-volatility', currency] as const,
+  researchJob: (owner: string, jobId: string) =>
+    ['owner', ownerScope(owner), 'research-job', jobId] as const,
 }
 
 export async function invalidatePortfolioQueries(owner?: string): Promise<void> {

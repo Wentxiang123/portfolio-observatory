@@ -286,14 +286,8 @@ def _canon_section(raw_sec: str) -> str:
     return _IBKR_SECTION_ALIASES.get(_norm_tok(raw_sec), 'unknown')
 
 
-def is_ibkr_activity_csv(path: Path, suffix: str) -> bool:
-    """Detect real multi-section IBKR Activity Statement CSV structure (never trusts filename/hint!)."""
-    if suffix not in {'.csv', '.tsv', '.txt'}:
-        return False
-    try:
-        text = _decode_csv_text(path)
-    except Exception:
-        return False
+def is_ibkr_activity_csv_text(text: str) -> bool:
+    """Detect real multi-section IBKR Activity Statement CSV structure from decoded text."""
     reader = csv.reader(io.StringIO(text[:65536]))
     has_header = False
     has_data = False
@@ -321,6 +315,17 @@ def is_ibkr_activity_csv(path: Path, suffix: str) -> bool:
             if cs != 'unknown':
                 known_secs.add(cs)
     return bool(has_header and has_data and (trades_header_seen or len(known_secs & {'statement', 'account_info', 'trades', 'cash_report', 'nav'}) >= 2))
+
+
+def is_ibkr_activity_csv(path: Path, suffix: str) -> bool:
+    """Detect real multi-section IBKR Activity Statement CSV structure (never trusts filename/hint!)."""
+    if suffix not in {'.csv', '.tsv', '.txt'}:
+        return False
+    try:
+        text = _decode_csv_text(path)
+    except Exception:
+        return False
+    return is_ibkr_activity_csv_text(text)
 
 
 def _row_text(cols: list[str]) -> str:
@@ -430,6 +435,39 @@ def _map_trade_cols(headers: list[str], values: list[str]) -> dict[str, Any]:
     return out
 
 
+_CASHFLOW_NON_TICKERS = frozenset({
+    'USD', 'HKD', 'CNY', 'CNH', 'EUR', 'GBP', 'JPY', 'SGD', 'MYR', 'AUD', 'CAD', 'CHF',
+    'CASH', 'DIVIDEND', 'PAYMENT', 'ELECTRONIC', 'WIRE', 'TRANSFER', 'WITHHOLDING', 'TAX', 'US',
+})
+_IBKR_ISIN_SYM_RE = re.compile(
+    r'^\s*([A-Z0-9][A-Z0-9.\- ]{0,15}?)\s*\([A-Z]{2}[A-Z0-9]{9}\d\)',
+)
+_IBKR_PLAIN_DIV_SYM_RE = re.compile(
+    r'^\s*([A-Z0-9]{1,10}(?:[.\s][A-Z0-9]{1,4})?)\s+'
+    r'(?:Cash\s+Dividend|Payment\s+in\s+Lieu|Special\s+Dividend|Withholding|US\s+Tax|'
+    r'现金(?:红利|股息)|代替股息|特别股息|预扣税|代扣税|股息|红利)',
+    re.IGNORECASE,
+)
+
+
+def _extract_ibkr_cashflow_symbol(desc: str | None) -> str:
+    """Extract payer ticker symbol from IBKR Dividend / Withholding Tax description without guessing."""
+    txt = str(desc or '').strip()
+    if not txt:
+        return ''
+    m = _IBKR_ISIN_SYM_RE.match(txt)
+    if not m:
+        m = _IBKR_PLAIN_DIV_SYM_RE.match(txt)
+    if not m:
+        return ''
+    cand = preserve_raw_symbol(re.sub(r'\s+', ' ', m.group(1)).strip().upper())
+    if not cand or cand in _CASHFLOW_NON_TICKERS:
+        return ''
+    if not all(ch.isalnum() or ch in {'.', '-', ' ', '_'} for ch in cand):
+        return ''
+    return cand
+
+
 def _extract_ibkr_timezone_evidence(
     statement_meta: dict[str, str],
     note_texts: list[str],
@@ -484,7 +522,11 @@ def _extract_ibkr_timezone_evidence(
 
 def parse_ibkr_activity_csv(path: Path, *, tz_spec: str | None = None) -> dict[str, Any]:
     """Parse an IBKR English or Chinese Activity Statement CSV into M1a/M1b canonical bundle."""
-    text = _decode_csv_text(path)
+    return parse_ibkr_activity_csv_text(_decode_csv_text(path), tz_spec=tz_spec)
+
+
+def parse_ibkr_activity_csv_text(text: str, *, tz_spec: str | None = None) -> dict[str, Any]:
+    """Parse decoded IBKR English or Chinese Activity Statement CSV text into canonical bundle."""
     reader = csv.reader(io.StringIO(text))
 
     is_chinese = any(tok in text[:10000] for tok in _CHINESE_MARKERS)
@@ -684,6 +726,8 @@ def parse_ibkr_activity_csv(path: Path, *, tz_spec: str | None = None) -> dict[s
             ts_info = parse_canonical_timestamp(raw_d, tz_spec=tz_spec)
             cf_issues: list[str] = []
             if sec_key == 'dividends':
+                rel_sym = _extract_ibkr_cashflow_symbol(desc)
+                sub_kind = 'dividend'
                 if amt > 0:
                     kind = 'DIVIDEND'
                     reason_label = '股息'
@@ -692,6 +736,8 @@ def parse_ibkr_activity_csv(path: Path, *, tz_spec: str | None = None) -> dict[s
                     reason_label = '股息冲正（负金额）'
                     cf_issues.append(f'股息行出现负金额（{amt}），请人工核对冲正处理。')
             elif sec_key == 'withholding_tax':
+                rel_sym = _extract_ibkr_cashflow_symbol(desc)
+                sub_kind = 'withholding_tax'
                 if amt < 0:
                     kind = 'FEE'
                     reason_label = '代扣税'
@@ -700,7 +746,9 @@ def parse_ibkr_activity_csv(path: Path, *, tz_spec: str | None = None) -> dict[s
                     reason_label = '代扣税退税/冲回（正金额）'
                     cf_issues.append(f'代扣税行出现正金额（+{amt}，可能为退税/冲回），禁止静默按扣税支出入账，请人工核对。')
             else:
+                rel_sym = ''
                 kind = 'DEPOSIT' if amt > 0 else 'WITHDRAWAL'
+                sub_kind = 'deposit' if kind == 'DEPOSIT' else 'withdrawal'
                 reason_label = '入金' if kind == 'DEPOSIT' else '出金'
             rows.append({
                 'row_index': row_index,
@@ -717,6 +765,8 @@ def parse_ibkr_activity_csv(path: Path, *, tz_spec: str | None = None) -> dict[s
                     'raw_amount_signed': str(amt),
                     'code': code_val,
                     'ibkr_section': sec_key,
+                    'sub_kind': sub_kind,
+                    'related_symbol': rel_sym,
                     '_economic_event': True,
                 },
                 'role': 'trade',

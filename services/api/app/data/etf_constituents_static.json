@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "verified_at": "2026-12-27T06:47:26Z",
+  "provenance_note": "可独立核验的静态美股 ETF 单基金披露快照（依据发行商公开 Factsheet 第 2 页截至 2026-09-30 的数据人工核验录入，非页面爬取，禁止跨基金共用权重）；因发行商 PDF 未标明精确首次发布时间戳，按核验时间 2026-12-27T06:47:26Z 保守设定最早可见时间 disclosed_at，避免未来披露回流历史。未纳入或缺少独立披露的 ETF（如 VOO、IVV、QQQM、BIL）须按 100% 未知份额单列；SGOV 仅按资产类别披露 U.S. Treasury Debt（99.46%），余项为未知份额，不冒充具体债券。用户可通过私有 CSV 导入单基金完整持仓。",
+  "snapshots": [
+    {
+      "parent_key": "etf:US:USD:SPY",
+      "parent_aliases": ["stock:US:USD:SPY"],
+      "fund_name": "SPDR S&P 500 ETF Trust",
+      "issuer": "State Street Global Advisors",
+      "report_date": "2026-09-30",
+      "disclosed_at": "2026-12-27T06:47:26Z",
+      "verified_at": "2026-12-27T06:47:26Z",
+      "source": "static_snapshot:ssga_spy_top10",
+      "source_url": "https://www.ssga.com/library-content/products/factsheets/etfs/us/factsheet-us-en-spy.pdf",
+      "source_note": "SSGA SPY Factsheet page 2, holdings as of 2026-09-30; exact first publication timestamp unknown, disclosed_at conservatively pinned to verification time 2026-12-27T06:47:26Z.",
+      "version": 2,
+      "constituents": [
+        {"child_key": "stock:US:USD:NVDA", "child_symbol": "NVDA", "child_name": "NVIDIA Corp.", "weight": "0.0838"},
+        {"child_key": "stock:US:USD:AAPL", "child_symbol": "AAPL", "child_name": "Apple Inc.", "weight": "0.0737"},
+        {"child_key": "stock:US:USD:MSFT", "child_symbol": "MSFT", "child_name": "Microsoft Corp.", "weight": "0.0577"},
+        {"child_key": "stock:US:USD:AMZN", "child_symbol": "AMZN", "child_name": "Amazon.com Inc.", "weight": "0.0371"},
+        {"child_key": "stock:US:USD:GOOGL", "child_symbol": "GOOGL", "child_name": "Alphabet Inc. Class A", "weight": "0.0306"},
+        {"child_key": "stock:US:USD:AVGO", "child_symbol": "AVGO", "child_name": "Broadcom Inc.", "weight": "0.0253"},
+        {"child_key": "stock:US:USD:GOOG", "child_symbol": "GOOG", "child_name": "Alphabet Inc. Class C", "weight": "0.0246"},
+        {"child_key": "stock:US:USD:META", "child_symbol": "META", "child_name": "Meta Platforms Inc.", "weight": "0.0242"},
+        {"child_key": "stock:US:USD:MU", "child_symbol": "MU", "child_name": "Micron Technology Inc.", "weight": "0.0182"},
+        {"child_key": "stock:US:USD:TSLA", "child_symbol": "TSLA", "child_name": "Tesla Inc.", "weight": "0.0152"}
+      ]
+    },
+    {
+      "parent_key": "etf:US:USD:QQQ",
+      "parent_aliases": ["stock:US:USD:QQQ"],
+      "fund_name": "Invesco QQQ Trust, Series 1",
+      "issuer": "Invesco",
+      "report_date": "2026-09-30",
+      "disclosed_at": "2026-12-27T06:47:26Z",
+      "verified_at": "2026-12-27T06:47:26Z",
+      "source": "static_snapshot:invesco_qqq_top10",
+      "source_url": "https://www.invesco.com/us-rest/contentdetail?contentId=841e411c-a1eb-4541-8cb8-0fa603abea81&dnsName=us",
+      "source_note": "Invesco QQQ Factsheet page 2, holdings as of 2026-09-30; exact first publication timestamp unknown, disclosed_at conservatively pinned to verification time 2026-12-27T06:47:26Z.",
+      "version": 2,
+      "constituents": [
+        {"child_key": "stock:US:USD:NVDA", "child_symbol": "NVDA", "child_name": "NVIDIA Corp.", "weight": "0.0833"},
+        {"child_key": "stock:US:USD:AAPL", "child_symbol": "AAPL", "child_name": "Apple Inc.", "weight": "0.0735"},
+        {"child_key": "stock:US:USD:MSFT", "child_symbol": "MSFT", "child_name": "Microsoft Corp.", "weight": "0.0576"},
+        {"child_key": "stock:US:USD:MU", "child_symbol": "MU", "child_name": "Micron Technology Inc.", "weight": "0.0502"},
+        {"child_key": "stock:US:USD:AMD", "child_symbol": "AMD", "child_name": "Advanced Micro Devices Inc.", "weight": "0.0417"},
+        {"child_key": "stock:US:USD:AMZN", "child_symbol": "AMZN", "child_name": "Amazon.com Inc.", "weight": "0.0407"},
+        {"child_key": "stock:US:USD:META", "child_symbol": "META", "child_name": "Meta Platforms Inc.", "weight": "0.0326"},
+        {"child_key": "stock:US:USD:GOOGL", "child_symbol": "GOOGL", "child_name": "Alphabet Inc. Class A", "weight": "0.0305"},
+        {"child_key": "stock:US:USD:GOOG", "child_symbol": "GOOG", "child_name": "Alphabet Inc. Class C", "weight": "0.0285"},
+        {"child_key": "stock:US:USD:TSLA", "child_symbol": "TSLA", "child_name": "Tesla Inc.", "weight": "0.0282"}
+      ]
+    },
+    {
+      "parent_key": "etf:US:USD:SGOV",
+      "parent_aliases": ["stock:US:USD:SGOV"],
+      "fund_name": "iShares 0-3 Month Treasury Bond ETF",
+      "issuer": "BlackRock / iShares",
+      "report_date": "2026-09-30",
+      "disclosed_at": "2026-12-27T06:47:26Z",
+      "verified_at": "2026-12-27T06:47:26Z",
+      "source": "static_snapshot:ishares_sgov_category",
+      "source_url": "https://www.ishares.com/us/literature/fact-sheet/sgov-ishares-0-3-month-treasury-bond-etf-fund-fact-sheet-en-us.pdf",
+      "source_note": "iShares SGOV Factsheet page 2, as of 2026-09-30: asset-class category U.S. Treasury Debt 99.46% only (not individual bonds); remainder 0.54% treated as unknown/undisclosed. Exact first publication timestamp unknown, disclosed_at conservatively pinned to verification time 2026-12-27T06:47:26Z.",
+      "version": 2,
+      "constituents": [
+        {"child_key": "category:US:USD:US_TREASURY_DEBT", "child_symbol": "US_TREASURY_DEBT", "child_name": "U.S. Treasury Debt", "weight": "0.9946"}
+      ]
+    }
+  ]
+}

@@ -184,6 +184,7 @@ class PositionActionInput(BaseModel):
     amount: Nonnegative | None = None
     fee: Nonnegative = Decimal('0')
     note: str = Field(default='', max_length=300)
+    intent_tag: str = Field(default='', max_length=32)
     dca_plan_id: str | None = None
     dca_execution_id: str | None = None
     is_estimated_fill: bool = False
@@ -232,6 +233,9 @@ def record_position_action(
     skip_cash_adjustment: bool = False,
 ) -> dict[str, Any]:
     """Record a structured add/reduce/correction action (settled or in_transit), updating snapshot & cash atomically."""
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, owner)
     fee = body.fee or Decimal(0)
     cur = body.currency.upper()
     sym = body.symbol.upper()
@@ -514,6 +518,7 @@ def record_position_action(
         'dca_execution_id': body.dca_execution_id,
         'is_estimated_fill': bool(body.is_estimated_fill),
         'already_deducted': bool(is_buy and (is_in_transit or skip_cash_adjustment)),
+        'intent_tag': (body.intent_tag or '').strip() or ('dca' if body.dca_plan_id else ''),
         'note': body.note,
         'reverted': False,
         'created_at': now().isoformat(),
@@ -524,6 +529,16 @@ def record_position_action(
     actions = load_position_actions(session, owner)
     actions.append(action_doc)
     save_position_actions(session, owner, actions)
+    if not action_doc.get('record_only'):
+        from .analytics.backfill import try_record_recalc_invalidation
+
+        try_record_recalc_invalidation(
+            session,
+            owner,
+            cur,
+            min(occ_bj.date(), eff_nav_d),
+            'position_action_record',
+        )
     return action_doc
 
 
@@ -534,6 +549,9 @@ def settle_position_action(
     body: PositionActionSettleInput | None = None,
 ) -> dict[str, Any]:
     """Settle an `in_transit` subscription (confirm shares) or redemption (confirm proceeds arrival) without double-counting."""
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, owner)
     req = body or PositionActionSettleInput()
     actions = load_position_actions(session, owner)
     act = next((a for a in actions if a.get('id') == action_id), None)
@@ -665,6 +683,15 @@ def settle_position_action(
         if req.note:
             act['note'] = req.note
         save_position_actions(session, owner, actions)
+        if not act.get('record_only'):
+            from .analytics.backfill import _parse_iso_bj, try_record_recalc_invalidation
+
+            cands: list[date] = [settled_dt.date()]
+            for raw_d in (act.get('effective_nav_date'), act.get('nav_date'), act.get('occurred_at')):
+                dt_c = _parse_iso_bj(raw_d)
+                if dt_c is not None:
+                    cands.append(dt_c.date())
+            try_record_recalc_invalidation(session, owner, cur, min(cands), 'position_action_settle')
         return act
 
     if at in {'sell_cash', 'sell_withdraw'}:
@@ -696,12 +723,24 @@ def settle_position_action(
         if req.note:
             act['note'] = req.note
         save_position_actions(session, owner, actions)
+        if not act.get('record_only'):
+            from .analytics.backfill import _parse_iso_bj, try_record_recalc_invalidation
+
+            cands_s: list[date] = [settled_dt.date()]
+            for raw_d in (act.get('effective_nav_date'), act.get('nav_date'), act.get('occurred_at')):
+                dt_c = _parse_iso_bj(raw_d)
+                if dt_c is not None:
+                    cands_s.append(dt_c.date())
+            try_record_recalc_invalidation(session, owner, cur, min(cands_s), 'position_action_settle')
         return act
 
     raise HTTPException(422, '该仓位变动类型不支持在途结算确认。')
 
 
 def revert_position_action(session, owner: str, action_id: str) -> dict[str, Any]:
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, owner)
     actions = load_position_actions(session, owner)
     target = next((a for a in actions if a.get('id') == action_id), None)
     if target is None:
@@ -747,6 +786,22 @@ def revert_position_action(session, owner: str, action_id: str) -> dict[str, Any
     target['reverted'] = True
     target['reverted_at'] = now().isoformat()
     save_position_actions(session, owner, actions)
+    if not target.get('record_only') and target.get('currency'):
+        from .analytics.backfill import _parse_iso_bj, try_record_recalc_invalidation
+
+        cands_r: list[date] = []
+        for raw_d in (target.get('effective_nav_date'), target.get('nav_date'), target.get('occurred_at')):
+            dt_c = _parse_iso_bj(raw_d)
+            if dt_c is not None:
+                cands_r.append(dt_c.date())
+        earliest_r = min(cands_r) if cands_r else now().astimezone(BJ_TZ).date()
+        try_record_recalc_invalidation(
+            session,
+            owner,
+            str(target['currency']),
+            earliest_r,
+            'position_action_revert',
+        )
     return target
 
 

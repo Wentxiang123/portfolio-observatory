@@ -256,3 +256,71 @@ def test_pdf_okx_and_generic_table_plus_templates_and_atomic_rollback(client, mo
     with Session() as s:
         snaps = latest_snapshots(s)
         assert not any(sym == 'MSFT' for (_, sym) in snaps.keys())
+
+
+def test_trade_import_and_legacy_adapter_ibkr_chinese_csv(client, tmp_path):
+    """Synthetic IBKR Chinese Activity Statement CSV works cleanly in quick trade import and redirects cleanly in legacy adapter."""
+    import pytest
+    from app.adapters import parse_file
+
+    synth_ibkr_zh = '\ufeff' + '\n'.join([
+        'Statement,Header,域名称,域值',
+        'Statement,Data,BrokerName,Interactive Brokers LLC',
+        'Statement,Data,Title,活动账单',
+        'Statement,Data,Period,"2026-01-01 - 2026-12-22"',
+        'Statement,Data,WhenGenerated,"2026-12-22, 10:00:00 EST"',
+        '账户信息,Header,域名称,域值',
+        '账户信息,Data,账户,U9999999',
+        '账户信息,Data,基础货币,USD',
+        '按市值计算的表现总结,Header,资产分类,代码,先前 数量,当前 数量,先前 价格,当前 价格,按市值计盈亏 持仓,按市值计盈亏 交易,按市值计盈亏 佣金,按市值计盈亏 其它,按市值计盈亏 总数,代码',
+        '按市值计算的表现总结,Data,股票,SYNTH1,0,2,0,105,0,10,-1,0,9,',
+        '交易,Header,DataDiscriminator,资产分类,货币,代码,日期/时间,数量,交易价格,收盘价格,收益,佣金/税,基础,已实现的损益,按市值计算的损益,代码',
+        '交易,Data,Order,股票,USD,SYNTH1,"2026-03-10, 10:30:00",2,100.00,105.00,-200.00,-1.00,201.00,0,10.00,O',
+        '存款和取款,Header,货币,结算日期,描述,金额',
+        '存款和取款,Data,USD,2026-03-01,Electronic Fund Transfer,1000.00',
+        '股息,Header,货币,日期,描述,金额',
+        '股息,Data,USD,2026-06-15,SYNTH1 (US0000000001) Cash Dividend,5.00',
+        '注释/法律注释,Header,类型,注',
+        '注释/法律注释,Data,Notes,交易执行时间以东部时间显示。',
+    ])
+
+    r_pv = client.post(
+        '/api/position-actions/import/preview',
+        files={'file': ('U9999999_20260101_20261222.csv', synth_ibkr_zh.encode('utf-8'), 'text/csv')},
+        data={'default_currency': 'CNY', 'default_timezone': 'Asia/Shanghai'},
+    )
+    assert r_pv.status_code == 200, r_pv.text
+    pv = r_pv.json()
+    assert pv['detected_format'] == 'IBKR_CSV'
+    assert pv['summary']['total'] == 1
+    assert pv['summary']['selected'] == 1
+    row = pv['rows'][0]
+    assert row['symbol'] == 'SYNTH1'
+    assert row['currency'] == 'USD'
+    assert row['action_type'] == 'buy_external'
+    assert row['quantity'] == '2'
+    assert Decimal(row['price']) == Decimal('100')
+    assert Decimal(row['fee']) == Decimal('1')
+    # 2026-03-10 10:30:00 EDT (-04:00) -> 2026-03-10 22:30:00 +08:00
+    assert row['occurred_at'] == '2026-03-10T22:30:00+08:00'
+    assert any('America/New_York' in n for n in pv['notes'])
+    assert any('导入草稿与核对台' in n for n in pv['notes'])
+
+    # Legacy adapters.parse_file refuses to mangle IBKR CSV as a flat standard template
+    csv_path = tmp_path / 'U9999999_synth.csv'
+    csv_path.write_text(synth_ibkr_zh, encoding='utf-8')
+    with pytest.raises(ValueError, match='导入草稿与核对台'):
+        parse_file(csv_path, 'USD', platform='Other')
+
+    # Multi-account IBKR CSV must still be rejected in quick import
+    multi_acct = synth_ibkr_zh.replace(
+        '账户信息,Data,基础货币,USD',
+        '账户信息,Data,账户,U8888888\n账户信息,Data,基础货币,USD',
+    )
+    r_multi = client.post(
+        '/api/position-actions/import/preview',
+        files={'file': ('multi_acct.csv', multi_acct.encode('utf-8'), 'text/csv')},
+        data={'default_currency': 'USD'},
+    )
+    assert r_multi.status_code == 422
+    assert '多个账户' in r_multi.text

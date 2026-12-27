@@ -125,7 +125,7 @@ def resolve_asset_for_chart(session, asset_key: str) -> ResolvedMarketAsset:
 
         # yfinance for US / HK / JP / GB / MY
         if market == 'US':
-            yf_sym = market_symbol.replace('.', '-')
+            yf_sym = '-'.join(market_symbol.replace('.', '-').split())
         elif market == 'HK':
             base = market_symbol[:-3] if market_symbol.endswith('.HK') else market_symbol
             if not base.isdigit() or int(base) <= 0:

@@ -129,7 +129,8 @@ async def calendar_lifespan(app):
     auto_calendar = os.environ.get('CALENDAR_AUTO_REFRESH', 'true').lower() != 'false'
     auto_import = os.environ.get('IMPORT_AUTO_WORKER', 'true').lower() != 'false'
     auto_quotes = os.environ.get('AUTO_QUOTES', 'true').lower() != 'false'
-    if not auto_calendar and not auto_import and not auto_quotes:
+    auto_research = os.environ.get('RESEARCH_JOBS_AUTO_WORKER', 'true').lower() != 'false'
+    if not auto_calendar and not auto_import and not auto_quotes and not auto_research:
         yield
         return
     with _LIFESPAN_LOCK:
@@ -147,6 +148,7 @@ async def calendar_lifespan(app):
         run_import_loop,
         run_legacy_quote_takeover_loop,
     )
+    from .research_jobs import run_research_job_loop, signal_research_job_ready
     from .portfolio_live import (
         HISTORY_INTEGRITY_DAYS,
         _notify_subscribers,
@@ -156,6 +158,7 @@ async def calendar_lifespan(app):
     stop = Event()
     worker = Thread(target=run_loop, args=(stop,), daemon=True, name='portfolio-calendar') if auto_calendar else None
     import_worker = Thread(target=run_import_loop, args=(stop,), daemon=True, name='import-jobs') if auto_import else None
+    research_worker = Thread(target=run_research_job_loop, args=(stop,), daemon=True, name='research-jobs') if auto_research else None
     quote_worker = (
         Thread(target=run_legacy_quote_takeover_loop, args=(stop,), daemon=True, name='quote-legacy-takeover')
         if (auto_calendar or auto_quotes)
@@ -167,6 +170,8 @@ async def calendar_lifespan(app):
             worker.start()
         if import_worker is not None:
             import_worker.start()
+        if research_worker is not None:
+            research_worker.start()
         if quote_worker is not None:
             quote_worker.start()
         if auto_calendar:
@@ -180,8 +185,9 @@ async def calendar_lifespan(app):
                 pass
     except Exception:
         stop.set()
+        signal_research_job_ready()
         live_eng.stop_live_engine(timeout=1.0)
-        for t in (quote_worker, import_worker, worker):
+        for t in (quote_worker, research_worker, import_worker, worker):
             if t is not None and t.is_alive():
                 t.join(timeout=1.0)
         with _LIFESPAN_LOCK:
@@ -191,12 +197,18 @@ async def calendar_lifespan(app):
         yield
     finally:
         stop.set()
+        signal_research_job_ready()
         live_eng.stop_live_engine(timeout=1.5)
-        for t in (quote_worker, import_worker, worker):
+        for t in (quote_worker, research_worker, import_worker, worker):
             if t is not None and t.is_alive():
                 t.join(timeout=1.5)
         for t in live_threads:
             if t.is_alive():
                 t.join(timeout=0.5)
+        try:
+            from .outbound_http import close_domain_clients
+            close_domain_clients()
+        except Exception:
+            pass
         with _LIFESPAN_LOCK:
             _LIFESPAN_ACTIVE = False

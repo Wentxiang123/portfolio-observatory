@@ -121,6 +121,8 @@ def _canonical_asset_key(
     """Return canonical 4-part `asset_key` (`{type}:{market}:{currency}:{symbol}`) matching `manual_holdings`."""
     rk = str(raw_key or '').strip()
     if rk and rk.count(':') == 3:
+        if rk.lower().startswith('etf:'):
+            return f'stock:{rk[4:]}'
         return rk
     sym = str(symbol or '').strip().upper()
     cur = str(currency or '').strip().upper()
@@ -129,14 +131,16 @@ def _canonical_asset_key(
     plat = str(platform or '').strip().upper()
     mkt = str(market or '').strip().upper()
     atype = str(asset_type or '').strip().lower()
-    if atype == 'crypto' or mkt == 'CRYPTO' or plat == 'OKX':
+    if atype == 'crypto' or mkt == 'CRYPTO' or plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}:
         return f'crypto:CRYPTO:{cur}:{sym}'
-    if atype == 'fund' or mkt == 'FUND_CN' or plat == 'ALIPAY':
+    if atype == 'fund' or mkt == 'FUND_CN' or plat in {'ALIPAY', '支付宝', '天天基金'}:
         return f'fund:FUND_CN:{cur}:{sym}'
     if not mkt:
         mkt = {'USD': 'US', 'HKD': 'HK', 'CNY': 'CN_SH', 'MYR': 'MY', 'JPY': 'JP', 'GBP': 'GB'}.get(cur, 'US')
-    eff_type = atype if atype in {'stock', 'etf'} else 'stock'
-    return f'{eff_type}:{mkt}:{cur}:{sym}'
+    if mkt == 'US':
+        sym = re.sub(r'[\s.]+', '-', sym)
+    # Align with `manual_holdings.source_free_discriminator`: equities & ETFs share canonical `stock:` prefix.
+    return f'stock:{mkt}:{cur}:{sym}'
 
 
 def collect_unified_trades(session, owner: str | None = None) -> list[dict[str, Any]]:
@@ -159,18 +163,33 @@ def collect_unified_trades(session, owner: str | None = None) -> list[dict[str, 
         is_reverted = not bool(ev.active)
         dt_bj = _to_bj_datetime(ev.occurred_at)
         ev_cur = str(ev.currency or '').upper()
+        ev_meta = ev.evidence if isinstance(ev.evidence, dict) else {}
+        rel_sym = str(ev_meta.get('related_symbol') or '').strip().upper()
+        sub_kind = str(ev_meta.get('sub_kind') or '').strip().lower()
+        intent_tag = str(ev_meta.get('intent_tag') or '').strip()
+        ev_note = str(ev_meta.get('note') or ev_meta.get('description') or '').strip()
+        plat_str = acct.platform if acct else ''
         ev_asset_key = (
             _canonical_asset_key(
                 symbol=ev.symbol,
                 currency=ev_cur,
-                platform=acct.platform if acct else '',
+                platform=plat_str,
             )
             if ev.symbol != ev_cur
             else f'cash:{ev_cur}'
         )
+        rel_asset_key = (
+            _canonical_asset_key(symbol=rel_sym, currency=ev_cur, platform=plat_str)
+            if rel_sym and rel_sym != ev_cur
+            else ''
+        )
         rows.append({
             'id': f'ev:{ev.id}',
             'asset_key': ev_asset_key,
+            'related_symbol': rel_sym,
+            'related_asset_key': rel_asset_key,
+            'sub_kind': sub_kind,
+            'intent_tag': intent_tag,
             'source_kind': 'ledger',
             'source_label': '账本流水',
             'occurred_at': dt_bj.isoformat() if dt_bj else '',
@@ -185,12 +204,12 @@ def collect_unified_trades(session, owner: str | None = None) -> list[dict[str, 
             'amount': _fmt_exact(amt),
             'fee': _fmt_exact(fee),
             'fee_currency': str(ev.fee_currency or ev.currency or '').upper(),
-            'platform': acct.platform if acct else '',
+            'platform': plat_str,
             'account_name': acct.name if acct else '',
             'batch_id': ev.batch_id,
             'source_filename': batch.filename if batch else '',
             'external_ref': ev.source_id,
-            'note': '',
+            'note': ev_note,
             'is_record_only': False,
             'is_reverted': is_reverted,
             'is_in_transit': False,
@@ -242,10 +261,26 @@ def collect_unified_trades(session, owner: str | None = None) -> list[dict[str, 
             platform=act.get('platform'),
             asset_type=act.get('asset_type'),
         )
+        act_rel_sym = str(act.get('related_symbol') or '').strip().upper()
+        act_cur_u = str(act.get('currency') or '').upper()
+        act_plat = str(act.get('platform') or '')
+        act_rel_akey = (
+            _canonical_asset_key(symbol=act_rel_sym, currency=act_cur_u, platform=act_plat)
+            if act_rel_sym and act_rel_sym != act_cur_u
+            else ''
+        )
+        act_intent = str(
+            act.get('intent_tag')
+            or ('dca' if (linked_dca is not None or act.get('dca_plan_id')) else '')
+        ).strip()
         rows.append({
             'id': f'pa:{aid or len(rows)}',
             'action_id': aid or None,
             'asset_key': act_asset_key,
+            'related_symbol': act_rel_sym,
+            'related_asset_key': act_rel_akey,
+            'sub_kind': str(act.get('sub_kind') or '').strip().lower(),
+            'intent_tag': act_intent,
             'source_kind': src_kind,
             'source_label': src_label,
             'occurred_at': dt_bj.isoformat() if dt_bj else str(act.get('occurred_at') or ''),
@@ -308,10 +343,24 @@ def collect_unified_trades(session, owner: str | None = None) -> list[dict[str, 
             status = 'in_transit'
         else:
             status = 'active'
+        dca_cur_u = str(de.get('currency') or '').upper()
+        dca_plat = str(de.get('platform') or '')
+        dca_akey = _canonical_asset_key(
+            raw_key=de.get('asset_key'),
+            symbol=str(de.get('symbol') or ''),
+            currency=dca_cur_u,
+            market=de.get('market'),
+            platform=dca_plat,
+            asset_type=de.get('asset_type'),
+        )
         rows.append({
             'id': f'dca:{de.get("id") or aid or len(rows)}',
             'action_id': aid or None,
-            'asset_key': str(de.get('asset_key') or de.get('symbol') or ''),
+            'asset_key': dca_akey,
+            'related_symbol': '',
+            'related_asset_key': '',
+            'sub_kind': '',
+            'intent_tag': str(de.get('intent_tag') or 'dca').strip(),
             'source_kind': 'dca',
             'source_label': '定投执行',
             'occurred_at': dt_bj.isoformat() if dt_bj else str(dt_raw or ''),
@@ -396,6 +445,8 @@ def filter_and_summarize_unified_trades(
         if q_low:
             hay = ' '.join([
                 str(r.get('symbol') or ''),
+                str(r.get('related_symbol') or ''),
+                str(r.get('intent_tag') or ''),
                 str(r.get('note') or ''),
                 str(r.get('external_ref') or ''),
                 str(r.get('source_filename') or ''),
@@ -420,6 +471,9 @@ def filter_and_summarize_unified_trades(
             'buy_amount': Decimal(0),
             'sell_amount': Decimal(0),
             'fee_sum': Decimal(0),
+            'dividend_sum': Decimal(0),
+            'standalone_fee_sum': Decimal(0),
+            'withholding_tax_sum': Decimal(0),
         })
         b['count'] += 1
         if r['is_record_only']:
@@ -443,6 +497,13 @@ def filter_and_summarize_unified_trades(
                 b['buy_amount'] += amt
             elif r['action'] == 'sell':
                 b['sell_amount'] += amt
+            elif r['action'] == 'dividend':
+                b['dividend_sum'] += _d(r.get('quantity'))
+            elif r['action'] == 'fee':
+                charge = _d(r.get('quantity'))
+                b['standalone_fee_sum'] += charge
+                if r.get('sub_kind') == 'withholding_tax':
+                    b['withholding_tax_sum'] += charge
             fc = str(r.get('fee_currency') or '').upper()
             # Only sum same-currency monetary fees (never mix e.g. SOL fee into USDT total!)
             if fc == c and _CUR_CODE_RE.fullmatch(fc):
@@ -460,6 +521,9 @@ def filter_and_summarize_unified_trades(
             'buy_amount': _fmt_exact(b['buy_amount']),
             'sell_amount': _fmt_exact(b['sell_amount']),
             'fee_sum': _fmt_exact(b['fee_sum']),
+            'dividend_sum': _fmt_exact(b['dividend_sum']),
+            'standalone_fee_sum': _fmt_exact(b['standalone_fee_sum']),
+            'withholding_tax_sum': _fmt_exact(b['withholding_tax_sum']),
         }
         for c, b in sorted(by_cur.items())
     }

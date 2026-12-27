@@ -99,25 +99,56 @@ def position_rows(s, a):
           for e in s.scalars(select(Event).where(Event.account_id==a.id, Event.active==1))]
     return compute(rows,{},a.currency)['positions']
 
+_EQUITY_BROKER_PLATFORMS = frozenset({
+    'moomoo', 'ibkr', 'interactive brokers', 'interactive brokers llc',
+    'futu', 'tiger', 'charles schwab', 'schwab', 'fidelity', 'robinhood', 'webull', 'firstrade',
+})
+
+
+def _infer_discovered_instrument(platform: str, currency: str, symbol: str) -> tuple[str, str, str, int]:
+    """Infer `(asset_type, market, provider_symbol, enabled)` for a ledger position."""
+    plat = str(platform or '').strip().lower()
+    cur = str(currency or '').strip().upper()
+    sym = str(symbol or '').strip().upper()
+    if plat == 'okx' and re.fullmatch(r'[A-Z0-9]{1,20}', sym) and cur in {'USDT', 'USDC', 'USD', 'BTC', 'ETH'}:
+        return 'crypto', 'CRYPTO', f'{sym}-{cur}', 1
+    if plat in _EQUITY_BROKER_PLATFORMS:
+        if cur == 'USD' and re.fullmatch(r'[A-Z][A-Z0-9.\- ]{0,19}', sym):
+            return 'stock', 'US', re.sub(r'[\s.]+', '-', sym), 1
+        if cur == 'HKD':
+            base = sym[:-3] if sym.endswith('.HK') else sym
+            if base.isdigit() and 0 < len(base) <= 5 and int(base) > 0:
+                return 'stock', 'HK', f'{int(base):04d}.HK', 1
+    if plat in {'alipay', '支付宝'} and cur == 'CNY' and re.fullmatch(r'\d{6}', sym):
+        return 'fund', 'FUND_CN', sym, 1
+    return 'stock', '', sym, 0
+
+
 def discover():
-    """Map confirmed user scope: OKX spot, moomoo US, Alipay daily NAV."""
+    """Map confirmed user scope: OKX spot, US/HK brokers (IBKR/moomoo), Alipay daily NAV."""
     with Session.begin() as s:
         s.scalar(select(Setting).where(Setting.key==ledger_key()).with_for_update())
-        existing={(i.account_id,i.symbol) for i in s.scalars(select(Instrument))}
+        existing_map={(i.account_id,i.symbol): i for i in s.scalars(select(Instrument))}
         for a in s.scalars(select(Account)):
             for p in position_rows(s,a):
                 symbol=p['symbol']
-                if (a.id,symbol) in existing: continue
-                kind='stock';market='';provider=symbol;enabled=0
-                if a.platform=='OKX' and re.fullmatch(r'[A-Z0-9]{1,20}',symbol) and a.currency in {'USDT','USDC','USD','BTC','ETH'}:
-                    kind='crypto';market='CRYPTO';provider=f'{symbol}-{a.currency}';enabled=1
-                elif a.platform=='moomoo' and a.currency=='USD' and re.fullmatch(r'[A-Z][A-Z0-9.-]{0,19}',symbol):
-                    market='US';provider=symbol.replace('.','-');enabled=1
-                elif a.platform=='Alipay' and a.currency=='CNY' and re.fullmatch(r'\d{6}',symbol):
-                    kind='fund';market='FUND_CN';enabled=1
-                s.add(Instrument(owner_id=a.owner_id,account_id=a.id,symbol=symbol,currency=a.currency,
-                                 asset_type=kind,market=market,provider_symbol=provider,enabled=enabled))
-                existing.add((a.id,symbol))
+                kind,market,provider,enabled=_infer_discovered_instrument(a.platform, a.currency, symbol)
+                cur_inst=existing_map.get((a.id,symbol))
+                if cur_inst is not None:
+                    # Self-heal previously unconfigured rows (e.g. IBKR added before broker auto-discovery)
+                    if cur_inst.enabled == 0 and not (cur_inst.market or '').strip() and enabled == 1 and market:
+                        cur_inst.asset_type=kind
+                        cur_inst.market=market
+                        cur_inst.provider_symbol=provider
+                        cur_inst.enabled=1
+                        cur_inst.error=None
+                        cur_inst.failures=0
+                        cur_inst.next_poll=now()
+                    continue
+                inst=Instrument(owner_id=a.owner_id,account_id=a.id,symbol=symbol,currency=a.currency,
+                                asset_type=kind,market=market,provider_symbol=provider,enabled=enabled)
+                s.add(inst)
+                existing_map[(a.id,symbol)]=inst
 
 def quote_status(i, q, stamp=None):
     stamp=stamp or now()

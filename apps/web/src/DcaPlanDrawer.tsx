@@ -148,7 +148,14 @@ export function DcaPlanDrawer({
   }, [])
 
   useEffect(() => {
-    void load()
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void load()
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [load])
 
   const pendingExecs = useMemo(

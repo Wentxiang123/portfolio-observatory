@@ -7,6 +7,7 @@ import {
   isValidRoute,
   parseHashRoute,
   parseHashState,
+  resolveAnalyticsTab,
   resolveNavRoute,
   resolveRouteTitle,
   resolveSettingsTab,
@@ -43,6 +44,14 @@ test('parseHashState, resolveNavRoute, resolveTradesTab and resolveSettingsTab s
   assert.equal(resolveSettingsTab(s4.query), 'diagnostics')
   assert.equal(resolveSettingsTab(new URLSearchParams('tab=audit')), 'audit')
   assert.equal(resolveSettingsTab(new URLSearchParams('tab=bogus')), 'general')
+
+  const s5 = parseHashState('#analytics?tab=review&month=2026-11&currency=USD')
+  assert.equal(s5.route, 'analytics')
+  assert.equal(resolveAnalyticsTab(s5.query), 'review')
+  assert.equal(resolveAnalyticsTab(new URLSearchParams('tab=ledger')), 'ledger')
+  assert.equal(resolveAnalyticsTab(new URLSearchParams('tab=unknown')), 'insights')
+  assert.match(resolveRouteTitle('analytics', s5.query), /区间复盘/)
+  assert.match(resolveRouteTitle('analytics', new URLSearchParams('tab=ledger')), /账本复盘/)
 
   assert.equal(buildHashUrl('trades', { tab: 'imports', batch_id: 'b1', empty: '' }), '#trades?tab=imports&batch_id=b1')
   assert.equal(buildHashUrl('trades'), '#trades')

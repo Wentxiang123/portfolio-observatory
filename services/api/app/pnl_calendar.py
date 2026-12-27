@@ -11,6 +11,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import calendar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from functools import lru_cache
@@ -179,7 +180,7 @@ def _resolve_yahoo_symbol(asset: dict[str, Any]) -> str | None:
     if not raw:
         return None
     if market == 'US':
-        return raw.replace('.', '-') if not raw.startswith('^') and '=' not in raw else raw
+        return re.sub(r'[\s.]+', '-', raw) if not raw.startswith('^') and '=' not in raw else raw
     if market == 'HK':
         if raw.startswith('^'):
             return raw
@@ -1621,6 +1622,41 @@ def _is_better_result(new_doc: dict[str, Any], old_doc: dict[str, Any] | None) -
     return True
 
 
+def _ledger_cash_change(ev, currency: str, *, include_opening: bool = False) -> Decimal:
+    """Match domain.compute. Opening cash belongs to the start of its first day."""
+    qty = _to_decimal(ev.quantity) or Decimal(0)
+    if ev.kind == 'OPENING':
+        return qty if include_opening and ev.symbol == currency else Decimal(0)
+    if ev.kind in {'DIVIDEND', 'DEPOSIT'}:
+        return qty
+    if ev.kind in {'FEE', 'WITHDRAWAL'}:
+        return -qty
+    if ev.kind in {'BUY', 'SELL'}:
+        fee = (_to_decimal(ev.fee) or Decimal(0)) if ev.fee_currency == currency else Decimal(0)
+        gross = qty * (_to_decimal(ev.price) or Decimal(0))
+        return (gross if ev.kind == 'SELL' else -gross) - fee
+    return Decimal(0)
+
+
+def _day_cash_components(session, owner, currency, start, end):
+    amounts = dict.fromkeys(('dividends', 'standalone_fees', 'withholding_tax', 'trade_fees', 'opening_cash'), Decimal(0))
+    for ev in session.scalars(select(Event).where(
+        Event.owner_id == owner, Event.active == 1, Event.currency == currency,
+        Event.occurred_at >= start, Event.occurred_at < end,
+    )):
+        if ev.kind == 'DIVIDEND':
+            amounts['dividends'] += ev.quantity
+        elif ev.kind == 'FEE':
+            amounts['standalone_fees'] += ev.quantity
+            if (ev.evidence or {}).get('sub_kind') == 'withholding_tax':
+                amounts['withholding_tax'] += ev.quantity
+        elif ev.kind == 'OPENING' and ev.symbol == currency:
+            amounts['opening_cash'] += ev.quantity
+        elif ev.kind in {'BUY', 'SELL'} and ev.fee_currency == currency:
+            amounts['trade_fees'] += ev.fee
+    return amounts
+
+
 def _collect_cash_delta_in_window(
     session,
     owner: str,
@@ -1643,26 +1679,15 @@ def _collect_cash_delta_in_window(
             Event.active == 1,
             Event.currency == cur,
             Event.occurred_at >= start_dt,
-            Event.kind.in_(['DEPOSIT', 'WITHDRAWAL', 'BUY', 'SELL']),
+            Event.owner_id == owner,
+            Event.kind.in_(['DEPOSIT', 'WITHDRAWAL', 'BUY', 'SELL', 'DIVIDEND', 'FEE', 'OPENING']),
         )
         .order_by(Event.occurred_at.asc())
     )
     if end_dt is not None:
         ev_query = ev_query.where(Event.occurred_at < end_dt)
     for ev in session.scalars(ev_query).all():
-        qty = _to_decimal(ev.quantity) or Decimal(0)
-        px = _to_decimal(ev.price) or Decimal(1)
-        fee = _to_decimal(ev.fee) or Decimal(0)
-        fee_in_cur = fee if str(ev.fee_currency or '').upper() == cur else Decimal(0)
-        amt = qty * px
-        if ev.kind == 'DEPOSIT':
-            delta += amt - fee_in_cur
-        elif ev.kind == 'WITHDRAWAL':
-            delta -= amt + fee_in_cur
-        elif ev.kind == 'BUY':
-            delta -= amt + fee_in_cur
-        elif ev.kind == 'SELL':
-            delta += amt - fee_in_cur
+        delta += _ledger_cash_change(ev, cur, include_opening=end_dt is None)
 
     for act in load_position_actions(session, owner):
         if act.get('reverted') or act.get('record_only'):
@@ -1948,6 +1973,26 @@ def compute_fund_cn_proxy_valuation(
     }
 
 
+def _extract_flow_fx_evidence(meta: Any, default_source: str) -> dict[str, str]:
+    """Extract optional evidenced per-flow FX fields (`fx_rate`, `fx_currency`, `fx_source`) without fabrication."""
+    if not isinstance(meta, dict):
+        return {}
+    raw_rate = _to_decimal(meta.get('fx_rate'))
+    raw_cur_val = meta.get('fx_currency')
+    raw_cur = raw_cur_val.strip().upper() if isinstance(raw_cur_val, str) else ''
+    if raw_rate is None or raw_rate <= 0 or not re.fullmatch(r'[A-Z]{2,10}', raw_cur):
+        return {}
+    out = {
+        'fx_rate': decimal_text(raw_rate.normalize()),
+        'fx_currency': raw_cur,
+    }
+    fx_src_val = meta.get('fx_source')
+    fx_src = (fx_src_val if isinstance(fx_src_val, str) else default_source or '').strip()
+    if fx_src:
+        out['fx_source'] = fx_src[:64]
+    return out
+
+
 def _collect_day_external_flows(
     session,
     owner: str,
@@ -1962,22 +2007,20 @@ def _collect_day_external_flows(
     ev_rows = session.scalars(
         select(Event)
         .where(
+            Event.owner_id == owner,
             Event.active == 1,
             Event.currency == cur,
             Event.occurred_at >= day_start,
             Event.occurred_at < day_end,
             Event.kind.in_(['DEPOSIT', 'WITHDRAWAL']),
         )
-        .order_by(Event.occurred_at.asc())
+        .order_by(Event.occurred_at.asc(), Event.id.asc())
     ).all()
     for ev in ev_rows:
-        qty = _to_decimal(ev.quantity) or Decimal(0)
-        px = _to_decimal(ev.price) or Decimal(1)
-        amt = qty * px
-        if ev.kind == 'WITHDRAWAL':
-            amt = -amt
+        amt = _ledger_cash_change(ev, cur)
         if amt == 0:
             continue
+        fx_ev = _extract_flow_fx_evidence(ev.evidence, 'ledger_evidence')
         flows.append({
             'occurred_at': ev.occurred_at.astimezone(BJ_TZ).isoformat(),
             't': ev.occurred_at.astimezone(BJ_TZ).strftime('%H:%M'),
@@ -1988,6 +2031,7 @@ def _collect_day_external_flows(
             'source': 'ledger',
             'note': '账本外部转入' if amt > 0 else '账本外部转出',
             'dca_plan_id': None,
+            **fx_ev,
         })
 
     for act in load_position_actions(session, owner):
@@ -2014,6 +2058,7 @@ def _collect_day_external_flows(
         anchor_dt = _action_flow_timestamp(act)
         if anchor_dt is None or not (day_start <= anchor_dt < day_end):
             continue
+        fx_ev = _extract_flow_fx_evidence(act, 'position_action')
         flows.append({
             'occurred_at': anchor_dt.isoformat(),
             't': anchor_dt.strftime('%H:%M'),
@@ -2024,6 +2069,7 @@ def _collect_day_external_flows(
             'source': 'dca' if act.get('dca_plan_id') else 'position_action',
             'note': act.get('note') or ('定投加仓' if act.get('dca_plan_id') else '仓位变动'),
             'dca_plan_id': act.get('dca_plan_id'),
+            **fx_ev,
         })
 
     # Explicitly-deducted external DCA executions (before confirmation into position_action).
@@ -2047,6 +2093,7 @@ def _collect_day_external_flows(
             ef = _to_decimal(ex.get('deducted_amount') or ex.get('amount')) or Decimal(0)
         if ef <= 0:
             continue
+        fx_ev = _extract_flow_fx_evidence(ex, 'dca_in_transit')
         flows.append({
             'occurred_at': ded_dt.isoformat(),
             't': ded_dt.strftime('%H:%M'),
@@ -2057,6 +2104,7 @@ def _collect_day_external_flows(
             'source': 'dca_in_transit',
             'note': ex.get('note') or '定投扣款在途（外部资金）',
             'dca_plan_id': ex.get('plan_id'),
+            **fx_ev,
         })
 
     flows.sort(key=lambda f: f['occurred_at'])
@@ -2139,6 +2187,7 @@ def compute_and_store_day(
     currency_filter: str | None = None,
     force: bool = False,
     okx_cache: dict[str, list[tuple[datetime, Decimal]] | Exception] | None = None,
+    rewritten_valid_by_cur: dict[str, set[date]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute and persist PnL calendar records for `target_day` across currencies.
 
@@ -2192,12 +2241,21 @@ def compute_and_store_day(
 
     results: dict[str, dict[str, Any]] = {}
 
+    from .analytics import backfill as _bf
+
     for cur, cur_assets in sorted(assets_by_currency.items()):
         skey = day_setting_key(owner, cur, day_str)
         existing_row = session.get(Setting, skey)
         existing_doc = existing_row.value if existing_row and isinstance(existing_row.value, dict) else None
 
-        if _should_skip_existing(existing_doc, target_day, today, force):
+        active_marks = _bf._active_recalc_marks(session, owner, cur)
+        earliest_mark_date = min((m.earliest_affected_date for m in active_marks), default=None)
+        invalidated_by_mark = earliest_mark_date is not None and target_day >= earliest_mark_date
+
+        revision = holding_view.get('ledger_version')
+        same_revision = bool(existing_doc and existing_doc.get('calculation_version') == 2
+                             and existing_doc.get('ledger_version') == revision)
+        if same_revision and not invalidated_by_mark and _should_skip_existing(existing_doc, target_day, today, force):
             results[cur] = existing_doc  # type: ignore[assignment]
             continue
 
@@ -2208,8 +2266,9 @@ def compute_and_store_day(
         net_flow_orig = sum((_to_decimal(f['amount']) or Decimal(0) for f in day_flows), Decimal(0))
         day_cash_delta = _collect_day_cash_delta(session, owner, cur, day_start, day_end)
         cash_after = _collect_cash_delta_after(session, owner, cur, day_end) if target_day < today else Decimal(0)
-        cash_close = max(Decimal(0), cur_cash - cash_after)
-        cash_open = max(Decimal(0), cash_close - day_cash_delta)
+        cash_close = cur_cash - cash_after
+        cash_open = cash_close - day_cash_delta
+        cash_parts = _day_cash_components(session, owner, cur, day_start, day_end)
 
         asset_entries: list[dict[str, Any]] = []
         total_pnl = Decimal(0)
@@ -2222,7 +2281,7 @@ def compute_and_store_day(
         any_proxy_estimated = False
         calendar_degraded = False
         effective_day_sell_proceeds: dict[str, Decimal] = {}
-        notes: list[str] = ['仅统计持仓价格变动，不含分红、交易费用或汇率损益。']
+        notes: list[str] = ['持仓损益按标的汇总。净损益按期末总值减期初总值及外部净流计算，已含账本分红和费用。']
 
         for asset in cur_assets:
             rows = asset.get('rows') or []
@@ -2426,6 +2485,7 @@ def compute_and_store_day(
                     'market': asset.get('market') or '',
                     'market_symbol': asset.get('market_symbol') or '',
                     'quantity': None,
+                    'market_value': None,
                     'quantity_basis': 'missing_quantity',
                     'is_estimated': False,
                     'ref_price': None,
@@ -2451,6 +2511,7 @@ def compute_and_store_day(
                     'market': asset.get('market') or '',
                     'market_symbol': asset.get('market_symbol') or '',
                     'quantity': decimal_text(start_qty),
+                    'market_value': None,
                     'quantity_basis': basis_str,
                     'is_estimated': asset_estimated,
                     'ref_price': None,
@@ -2486,6 +2547,7 @@ def compute_and_store_day(
                         'market': asset.get('market') or 'FUND_CN',
                         'market_symbol': asset.get('market_symbol') or fund_cn_code,
                         'quantity': decimal_text(start_qty),
+                        'market_value': _fmt_money(close_v, 6),
                         'quantity_basis': basis_str,
                         'is_estimated': asset_estimated,
                         'ref_price': decimal_text(prev_nav),
@@ -2503,6 +2565,7 @@ def compute_and_store_day(
                     # Weekend or official CN public holiday: CN mutual fund market closed
                     closed_count += 1
                     ref_nav = prev_hit[1] if prev_hit else None
+                    closed_mv: Decimal | None = None
                     if ref_nav is not None:
                         open_v, close_v, asset_pnl, _, sell_proc_map = _evaluate_fund_cn_day_position(
                             start_qty=start_qty, ref_nav=ref_nav, cur_nav=ref_nav, adj=fund_adj_combined
@@ -2510,6 +2573,7 @@ def compute_and_store_day(
                         effective_day_sell_proceeds.update(sell_proc_map)
                         opening_mkt_val += open_v
                         closing_mkt_val += close_v
+                        closed_mv = close_v
                         total_pnl += asset_pnl
                     asset_entries.append({
                         'asset_key': asset['key'],
@@ -2518,6 +2582,7 @@ def compute_and_store_day(
                         'market': asset.get('market') or 'FUND_CN',
                         'market_symbol': asset.get('market_symbol') or fund_cn_code,
                         'quantity': decimal_text(start_qty),
+                        'market_value': _fmt_money(closed_mv, 6) if closed_mv is not None else None,
                         'quantity_basis': basis_str,
                         'is_estimated': asset_estimated,
                         'ref_price': decimal_text(ref_nav) if ref_nav is not None else None,
@@ -2588,6 +2653,7 @@ def compute_and_store_day(
                                     'market': asset.get('market') or 'FUND_CN',
                                     'market_symbol': asset.get('market_symbol') or fund_cn_code,
                                     'quantity': decimal_text(start_qty),
+                                    'market_value': _fmt_money(close_v, 6),
                                     'quantity_basis': basis_str,
                                     'is_estimated': True,
                                     'is_proxy_estimate': True,
@@ -2627,6 +2693,7 @@ def compute_and_store_day(
                             'market': asset.get('market') or 'FUND_CN',
                             'market_symbol': asset.get('market_symbol') or fund_cn_code,
                             'quantity': decimal_text(start_qty),
+                            'market_value': None,
                             'quantity_basis': basis_str,
                             'is_estimated': asset_estimated,
                             'is_proxy_estimate': False,
@@ -2652,8 +2719,9 @@ def compute_and_store_day(
                 if yahoo_sym and ref_price is not None and (any(t >= day_end for t, _ in yahoo_bars) or target_day.weekday() == 6):
                     # Valid Yahoo symbol with 0 intraday bars on this Beijing day -> market closed / weekend / holiday
                     closed_count += 1
-                    opening_mkt_val += ref_price * start_qty
-                    closing_mkt_val += ref_price * start_qty
+                    closed_mv = ref_price * start_qty
+                    opening_mkt_val += closed_mv
+                    closing_mkt_val += closed_mv
                     asset_entries.append({
                         'asset_key': asset['key'],
                         'symbol': asset['symbol'],
@@ -2661,6 +2729,8 @@ def compute_and_store_day(
                         'market': asset.get('market') or '',
                         'market_symbol': asset.get('market_symbol') or '',
                         'quantity': decimal_text(start_qty),
+                        'closing_quantity': decimal_text(start_qty),
+                        'market_value': _fmt_money(closed_mv, 6),
                         'quantity_basis': basis_str,
                         'is_estimated': asset_estimated,
                         'ref_price': decimal_text(ref_price) if ref_price is not None else None,
@@ -2681,6 +2751,7 @@ def compute_and_store_day(
                         'market': asset.get('market') or '',
                         'market_symbol': asset.get('market_symbol') or '',
                         'quantity': decimal_text(start_qty),
+                        'market_value': None,
                         'quantity_basis': basis_str,
                         'is_estimated': asset_estimated,
                         'ref_price': None,
@@ -2698,8 +2769,9 @@ def compute_and_store_day(
                 ref_price, day_bars, start_qty, intraday_deltas
             )
             end_qty = max(Decimal(0), start_qty + sum((d[1] for d in intraday_deltas), Decimal(0)))
+            closing_asset_mv = end_price * end_qty
             opening_mkt_val += ref_price * start_qty
-            closing_mkt_val += end_price * end_qty
+            closing_mkt_val += closing_asset_mv
             total_pnl += asset_pnl
             covered_count += 1
             asset_entries.append({
@@ -2709,6 +2781,8 @@ def compute_and_store_day(
                 'market': asset.get('market') or '',
                 'market_symbol': asset.get('market_symbol') or '',
                 'quantity': decimal_text(start_qty),
+                'closing_quantity': decimal_text(end_qty),
+                'market_value': _fmt_money(closing_asset_mv, 6),
                 'quantity_basis': basis_str,
                 'is_estimated': asset_estimated,
                 'ref_price': decimal_text(ref_price),
@@ -2775,7 +2849,19 @@ def compute_and_store_day(
         opening_total = opening_mkt_val + cash_open + in_transit_open
         closing_total = closing_mkt_val + cash_close + in_transit_close
 
+        # Keep legacy asset-only pnl. Cash-based net includes trade fees exactly once.
+        net = closing_total - opening_total - net_flow_orig
+        income_after_cost = cash_parts['dividends'] - cash_parts['standalone_fees'] - cash_parts['trade_fees']
+        residual = net - total_pnl - income_after_cost
+        negative_cash = min(cash_open, cash_close) < 0
+        if negative_cash:
+            notes.append('反推现金为负，请核对期初、现金覆盖值和资金记录。')
+        incomplete = bool(missing_count or cur_pending_ver or negative_cash)
+        if day_status == 'empty' and any(cash_parts.values()):
+            day_status = 'provisional' if is_today else 'final'
         eff_status = 'provisional' if ((any_proxy_estimated or calendar_degraded) and day_status == 'final') else day_status
+        if incomplete and eff_status in {'final', 'closed', 'empty'}:
+            eff_status = 'partial'
         new_doc: dict[str, Any] = {
             'schema': 3,
             'date': day_str,
@@ -2786,8 +2872,14 @@ def compute_and_store_day(
             'is_estimated': any_estimated,
             'has_proxy_estimate': any_proxy_estimated,
             'calendar_degraded': calendar_degraded,
-            'settlement_allowed': not calendar_degraded,
+            'settlement_allowed': not (calendar_degraded or negative_cash),
             'pnl': day_pnl_str,
+            'calculation_version': 2,
+            'ledger_version': revision,
+            'net_pnl': None if incomplete else _fmt_money(net, 6),
+            'cash_conflict': negative_cash,
+            'unattributed_pnl': None if incomplete else _fmt_money(residual, 6),
+            'ledger_components': {k: _fmt_money(v, 6) for k, v in cash_parts.items()},
             'opening_market_value': _fmt_money(opening_mkt_val, 6),
             'closing_market_value': _fmt_money(closing_mkt_val, 6),
             'cash_open': _fmt_money(cash_open, 6),
@@ -2812,15 +2904,82 @@ def compute_and_store_day(
             'updated_at': updated_at,
         }
 
-        if _is_better_result(new_doc, existing_doc):
+        changed_ledger = (existing_doc is not None and revision is not None
+                          and existing_doc.get('ledger_version') is not None
+                          and existing_doc['ledger_version'] != revision)
+        if ((changed_ledger or invalidated_by_mark) and not incomplete) or _is_better_result(new_doc, existing_doc):
             _upsert_setting(session, skey, new_doc)
             from . import v3_relational as _v3r
-            _v3r.sync_daily_pnl_v3(session, owner, cur, day_str, new_doc)
+            _v3r.sync_daily_pnl_v3(session, owner, cur, day_str, new_doc, require_complete=True)
             results[cur] = new_doc
+            if (
+                rewritten_valid_by_cur is not None
+                and not incomplete
+                and eff_status in {'final', 'closed'}
+                and missing_count == 0
+                and not negative_cash
+                and not new_doc.get('is_provisional')
+                and new_doc.get('settlement_allowed') is not False
+            ):
+                rewritten_valid_by_cur.setdefault(cur, set()).add(target_day)
         else:
             results[cur] = existing_doc  # type: ignore[assignment]
 
     return results
+
+
+def write_daily_pnl_backfill_shard(
+    session,
+    owner: str,
+    items: list[tuple[str, date | str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Strictly dual-write a backfill shard of complete schema-3 daily PnL docs (`pnlcal:*` + v3).
+
+    Guarantees:
+    - Validates owner identity & active request_owner context (rejects wrong-owner writes).
+    - Only accepts complete schema-3 daily PnL documents (rejects missing/empty keys, invalid currency,
+      duplicate/truncated-colliding assets, total_count mismatch, and duplicate day keys before writing).
+    - Writes legacy `pnlcal:{owner}:{CUR}:{date}` and calls `sync_daily_pnl_v3(..., require_complete=True)`
+      inside the same savepoint transaction.
+    - Checks `sync_daily_pnl_v3` return value; if `False`, raises `DailyPnlSyncError` and rolls back
+      the entire shard so legacy and v3 never diverge.
+    """
+    from . import v3_relational as _v3r
+
+    if not isinstance(owner, str) or not owner.strip() or owner.strip() != owner or owner == '__no_owner__':
+        raise ValueError(f'回填分片归属无效：{owner!r}')
+    ctx_owner = request_owner.get()
+    if ctx_owner not in (None, '', '__no_owner__') and ctx_owner != owner:
+        raise ValueError(f'回填分片归属不匹配：目标为 {owner!r}，当前请求上下文为 {ctx_owner!r}。')
+
+    validated: list[tuple[str, str, dict[str, Any]]] = []
+    seen_day_keys: set[tuple[str, str]] = set()
+    for raw_cur, raw_day, doc in items:
+        _v3r.validate_complete_daily_pnl_doc(doc, owner=owner, currency=raw_cur, trading_date=raw_day)
+        cur = str(raw_cur)
+        day_str = raw_day.isoformat() if isinstance(raw_day, date) else str(raw_day)
+        day_key = (cur, day_str)
+        if day_key in seen_day_keys:
+            raise ValueError(f'回填分片包含重复日键：{cur}:{day_str}')
+        seen_day_keys.add(day_key)
+        validated.append((cur, day_str, doc))
+
+    written_keys: list[str] = []
+    if not validated:
+        return {'ok': True, 'written': 0, 'keys': written_keys}
+
+    with session.begin_nested():
+        for cur, day_str, doc in validated:
+            skey = day_setting_key(owner, cur, day_str)
+            _upsert_setting(session, skey, doc)
+            synced = _v3r.sync_daily_pnl_v3(session, owner, cur, day_str, doc, require_complete=True)
+            if synced is not True:
+                raise _v3r.DailyPnlSyncError(
+                    f'日历回填分片双写失败（sync_daily_pnl_v3 返回 False），已回滚分片：{owner}:{cur}:{day_str}'
+                )
+            written_keys.append(skey)
+
+    return {'ok': True, 'written': len(written_keys), 'keys': written_keys}
 
 
 def refresh_calendar_range(
@@ -2842,11 +3001,13 @@ def refresh_calendar_range(
 
     portfolio = _load_portfolio(session)
     holding_view = build_holding_view(session, portfolio)
+    holding_view['ledger_version'] = portfolio.get('ledger_version')
     manual_history = _manual_history(session)
     yahoo_cache: dict[str, tuple[list[tuple[datetime, Decimal]], Decimal | None] | Exception] = {}
     fund_cache: dict[str, list[tuple[date, Decimal]] | Exception] = {}
 
     updated_records = 0
+    rewritten_valid_by_cur: dict[str, set[date]] = {}
     for d in valid_dates:
         fx_mod.get_historical_fx_rates(session, d - timedelta(days=1), allow_fetch=True)
         fx_mod.get_historical_fx_rates(session, d, allow_fetch=True)
@@ -2860,8 +3021,15 @@ def refresh_calendar_range(
             fund_cache=fund_cache,
             currency_filter=currency,
             force=force,
+            rewritten_valid_by_cur=rewritten_valid_by_cur,
         )
         updated_records += len(res)
+
+    if rewritten_valid_by_cur:
+        from .analytics.backfill import advance_recalc_marks_after_write
+
+        for cur_code, clean_days in rewritten_valid_by_cur.items():
+            advance_recalc_marks_after_write(session, owner, cur_code, clean_days)
 
     meta = {
         'last_run_at': now().isoformat(),
@@ -2889,7 +3057,7 @@ def _available_currencies_for_owner(session, owner: str) -> list[str]:
 
 def _doc_opening_and_closing_orig(doc: dict[str, Any]) -> tuple[Decimal, Decimal, Decimal, Decimal, Decimal]:
     """Return (opening_total, closing_total, cash_open, cash_close, orig_pnl) for a stored single-currency day doc."""
-    orig_pnl = _to_decimal(doc.get('pnl')) or Decimal(0)
+    orig_pnl = _to_decimal(doc.get('net_pnl', doc.get('pnl'))) or Decimal(0)
     if doc.get('opening_total') is not None and doc.get('closing_total') is not None:
         opening_t = _to_decimal(doc.get('opening_total')) or Decimal(0)
         closing_t = _to_decimal(doc.get('closing_total')) or Decimal(0)
@@ -3218,6 +3386,8 @@ def build_portfolio_day_detail(
     fx_pnl_total = Decimal(0)
 
     missing_fx_currencies: list[str] = []
+    unverifiable_flow_currencies: list[str] = []
+    flow_fx_estimated_currencies: list[str] = []
     unvalued_items: list[dict[str, Any]] = []
     pending_verification: list[dict[str, Any]] = []
     in_transit_sub_total = Decimal(0)
@@ -3235,11 +3405,13 @@ def build_portfolio_day_detail(
     any_estimated = fx_estimated
     any_provisional = target_day == today
     calendar_degraded = False
+    cash_conflict = False
     latest_updated_at: str | None = None
 
     # Intraday multi-currency timelines:
-    # Each entry: {cur, r0, r1, open_orig, tmap, non_intraday_pnl, non_intraday_t}
+    # Each entry: {cur, r0, r1, open_orig, tmap, non_intraday_pnl, non_intraday_t, flow_fx_entries}
     intraday_parts: list[dict[str, Any]] = []
+    from . import valuation_core as _vc
 
     for cur, doc in sorted(docs_by_currency.items()):
         upd = doc.get('updated_at')
@@ -3249,7 +3421,10 @@ def build_portfolio_day_detail(
             any_estimated = True
         if doc.get('is_provisional'):
             any_provisional = True
-        if doc.get('calendar_degraded') or (doc.get('settlement_allowed') is False):
+        if doc.get('cash_conflict'):
+            cash_conflict = True
+            pending_verification.append({'currency': cur, 'reason': '反推现金为负，需核对账本和现金覆盖值。'})
+        if doc.get('calendar_degraded') or (doc.get('settlement_allowed') is False and not doc.get('cash_conflict')):
             calendar_degraded = True
             any_provisional = True
 
@@ -3263,8 +3438,28 @@ def build_portfolio_day_detail(
         total_count += c_tot
 
         open_orig, close_orig, cash_o, cash_c, orig_pnl = _doc_opening_and_closing_orig(doc)
-        doc_flows = doc.get('external_flows') or []
-        orig_net_flow = sum((_to_decimal(f.get('amount')) or Decimal(0) for f in doc_flows), Decimal(0))
+        has_raw_flows = 'external_flows' in doc and doc.get('external_flows') is not None
+        raw_flows_val = doc.get('external_flows') if has_raw_flows else None
+        raw_net_flow = doc.get('net_flow')
+        if raw_net_flow is not None:
+            orig_net_flow_opt = _to_decimal(raw_net_flow)
+        elif isinstance(raw_flows_val, (list, tuple)):
+            # Legacy record missing `net_flow` but having `external_flows`: sum original-currency amounts
+            sum_f = Decimal(0)
+            valid_sum = True
+            for f_it in raw_flows_val:
+                if not isinstance(f_it, dict):
+                    valid_sum = False
+                    break
+                amt_it = _to_decimal(f_it.get('amount'))
+                if amt_it is None:
+                    valid_sum = False
+                    break
+                sum_f += amt_it
+            orig_net_flow_opt = sum_f if valid_sum else None
+        else:
+            orig_net_flow_opt = Decimal(0)
+
         for pv_item in doc.get('pending_verification') or []:
             if isinstance(pv_item, dict):
                 pending_verification.append(pv_item)
@@ -3297,21 +3492,71 @@ def build_portfolio_day_detail(
                 'opening_orig': _fmt_money(open_orig, 6),
                 'closing_orig': _fmt_money(close_orig, 6),
                 'cash_close_orig': _fmt_money(cash_c, 6),
-                'orig_pnl': doc.get('pnl'),
+                'orig_pnl': doc.get('net_pnl', doc.get('pnl')),
                 'price_pnl': None,
                 'fx_pnl': None,
                 'total_contrib': None,
             })
             continue
 
+        cur_tol = Decimal('1') if cur == 'JPY' else (
+            Decimal('0.02') if cur in {'USD', 'CNY', 'HKD', 'MYR', 'EUR', 'GBP', 'SGD', 'USDT', 'USDC'} else Decimal('0.01')
+        )
+        flow_res = _vc.resolve_day_external_flows_in_display(
+            raw_flows=raw_flows_val,
+            net_flow_orig=orig_net_flow_opt,  # type: ignore[arg-type]
+            src_currency=cur,
+            dst_currency=disp,
+            rate_close=r1,
+            tolerance=cur_tol,
+        )
+        if not flow_res['ok']:
+            unverifiable_flow_currencies.append(cur)
+            if flow_res['reason_code'] == 'multi_flow_fx_unverifiable':
+                pending_verification.append({
+                    'currency': cur,
+                    'reason': f'{cur} 当日存在多笔外部资金流但缺少逐笔折算至 {disp} 的汇率，无法核实汇兑影响，已隐藏不可靠显示币种合计（原币不受影响）。',
+                })
+            else:
+                pending_verification.append({
+                    'currency': cur,
+                    'reason': f'{cur} 当日外部资金流明细与原币净流不符或含异常条目，已隐藏不可靠显示币种合计（原币不受影响）。',
+                })
+            currency_rows.append({
+                'currency': cur,
+                'status': doc.get('status') or 'partial',
+                'missing_fx': False,
+                'flow_fx_unverifiable': True,
+                'flow_fx_reason': flow_res['reason_code'],
+                'fx_rate_open': _fmt_money(r0, 6),
+                'fx_rate_close': _fmt_money(r1, 6),
+                'opening_orig': _fmt_money(open_orig, 6),
+                'closing_orig': _fmt_money(close_orig, 6),
+                'cash_close_orig': _fmt_money(cash_c, 6),
+                'orig_pnl': doc.get('net_pnl', doc.get('pnl')),
+                'price_pnl': None,
+                'fx_pnl': None,
+                'total_contrib': None,
+            })
+            continue
+
+        if flow_res['is_estimated']:
+            any_estimated = True
+            flow_fx_estimated_currencies.append(cur)
+
+        assert orig_net_flow_opt is not None and flow_res['flow_disp'] is not None
         with localcontext() as ctx:
             ctx.prec = 48
             v_open_c = open_orig * r0
             v_close_c = close_orig * r1
-            f_c = orig_net_flow * r1
+            f_c = flow_res['flow_disp']
             price_pnl_c = orig_pnl * r1
-            fx_pnl_c = open_orig * (r1 - r0)
             total_contrib_c = v_close_c - v_open_c - f_c
+            flow_fx_adj = sum(
+                (cf['amount'] * (r1 - cf['eff_fx_rate']) for cf in flow_res['converted_flows']),
+                Decimal(0),
+            )
+            fx_pnl_c = (total_contrib_c - price_pnl_c) if flow_fx_adj != 0 else (open_orig * (r1 - r0))
 
         opening_total += v_open_c
         closing_total += v_close_c
@@ -3342,20 +3587,25 @@ def build_portfolio_day_detail(
             'opening_converted': _fmt_money(v_open_c, 6),
             'closing_converted': _fmt_money(v_close_c, 6),
             'cash_close_orig': _fmt_money(cash_c, 6),
-            'orig_pnl': doc.get('pnl'),
+            'orig_pnl': doc.get('net_pnl', doc.get('pnl')),
             'price_pnl': _fmt_money(price_pnl_c, 6),
             'fx_pnl': _fmt_money(fx_pnl_c, 6),
             'total_contrib': _fmt_money(total_contrib_c, 6),
         })
 
-        for f in doc_flows:
-            f_orig = _to_decimal(f.get('amount')) or Decimal(0)
+        flow_fx_entries: list[tuple[str | None, Decimal, Decimal]] = []
+        for cf in flow_res['converted_flows']:
+            f_item = dict(cf['item'])
             all_flows.append({
-                **f,
-                'converted_amount': _fmt_money(f_orig * r1, 6),
-                'fx_rate': _fmt_money(r1, 6),
+                **f_item,
+                'converted_amount': _fmt_money(cf['converted_amount'], 6),
+                'fx_rate': _fmt_money(cf['eff_fx_rate'], 6),
+                'fx_evidenced': bool(cf['fx_evidenced']),
                 'display_currency': disp,
             })
+            if cf['eff_fx_rate'] != r1:
+                ft_str = str(f_item.get('t') or '').strip() or None
+                flow_fx_entries.append((ft_str, cf['amount'], cf['eff_fx_rate']))
 
         # Per-asset converted rows & capture settled/proxy non-intraday asset PnL (e.g. FUND_CN with points=[])
         non_intraday_pnl = Decimal(0)
@@ -3381,8 +3631,9 @@ def build_portfolio_day_detail(
                 'display_currency': disp,
             })
 
-        # Cash row if currency holds cash
-        if cash_o > 0 or cash_c > 0:
+        # Show the non-asset contribution once, including any unresolved residual.
+        cash_income = orig_pnl - (_to_decimal(doc.get('pnl')) or Decimal(0)) if doc.get('net_pnl') is not None else Decimal(0)
+        if cash_o > 0 or cash_c > 0 or cash_income:
             cash_fx = cash_o * (r1 - r0)
             asset_rows.append({
                 'asset_key': f'cash:{cur}',
@@ -3396,10 +3647,12 @@ def build_portfolio_day_detail(
                 'is_estimated': False,
                 'ref_price': '1',
                 'end_price': '1',
-                'pnl': '0',
-                'converted_price_pnl': '0',
+                'pnl': _fmt_money(cash_income, 6) if cash_income else '0',
+                'ledger_components': doc.get('ledger_components'),
+                'unattributed_pnl': doc.get('unattributed_pnl'),
+                'converted_price_pnl': _fmt_money(cash_income * r1, 6) if cash_income else '0',
                 'fx_pnl': _fmt_money(cash_fx, 6),
-                'total_contrib': _fmt_money(cash_fx, 6),
+                'total_contrib': _fmt_money(cash_fx + cash_income * r1, 6),
                 'display_currency': disp,
                 'status': 'ok',
                 'source': '现金余额',
@@ -3418,7 +3671,7 @@ def build_portfolio_day_detail(
         residual_non_intraday = orig_pnl - last_tmap_val
         if abs(residual_non_intraday) < Decimal('0.000001'):
             residual_non_intraday = non_intraday_pnl
-        if tmap or residual_non_intraday != 0 or (r1 != r0 and open_orig > 0):
+        if tmap or residual_non_intraday != 0 or (r1 != r0 and open_orig > 0) or flow_fx_entries:
             settle_t = '15:00' if has_proxy_fund else ('20:00' if not is_today_flag else bj_now().strftime('%H:%M')) if (is_today_flag := (target_day == today)) else '20:00'
             intraday_parts.append({
                 'cur': cur,
@@ -3428,11 +3681,12 @@ def build_portfolio_day_detail(
                 'tmap': tmap,
                 'non_intraday_pnl': residual_non_intraday,
                 'non_intraday_t': settle_t,
+                'flow_fx_entries': flow_fx_entries,
             })
 
     # Build combined multi-currency intraday timeline using per-point available FX (NEVER stamping EOD r1/fx_c on 00:00!)
-    # and including settled/estimated FUND_CN contributions so timeline[-1]['pnl'] == net_pnl exactly.
-    has_complete_fx = len(missing_fx_currencies) == 0
+    # and including settled/estimated FUND_CN & per-flow FX contributions so timeline[-1]['pnl'] == net_pnl exactly.
+    has_complete_fx = len(missing_fx_currencies) == 0 and len(unverifiable_flow_currencies) == 0
     has_unvalued = len(unvalued_items) > 0
     has_pending_ver = len(pending_verification) > 0
     asset_change = closing_total - opening_total
@@ -3502,6 +3756,9 @@ def build_portfolio_day_detail(
                     else:
                         r_t = part['r0']
                     fx_c_t = part['open_orig'] * (r_t - part['r0'])
+                    for ft_str, f_orig_amt, eff_r_f in part.get('flow_fx_entries') or ():
+                        if is_last or (not is_start and ft_str and ft_str <= t):
+                            fx_c_t += f_orig_amt * (r_t - eff_r_f)
                     p_sum += cur_orig_pnl * r_t + fx_c_t
 
                 flow_so_far = sum(
@@ -3527,6 +3784,14 @@ def build_portfolio_day_detail(
 
     if missing_fx_currencies:
         notes.append(f'缺少 {", ".join(missing_fx_currencies)} 折算至 {disp} 的历史汇率，完整合计暂不可用。')
+    if unverifiable_flow_currencies:
+        notes.append(
+            f'{", ".join(unverifiable_flow_currencies)} 存在无法核实的同日多笔外部资金流汇率或原币净流对账异常，已隐藏不可靠显示币种合计（原币不受影响）。'
+        )
+    if flow_fx_estimated_currencies:
+        notes.append(
+            f'{", ".join(flow_fx_estimated_currencies)} 外部资金流缺少逐笔汇率或为旧版单日净流记录，已按当日收盘汇率估算折算。'
+        )
     if has_unvalued:
         bad_syms = '、'.join(sorted({u['symbol'] for u in unvalued_items if u.get('symbol')}))
         notes.append(f'存在行情超时或未计价标的（{bad_syms}），暂不显示全组合总额与完整净收益，仅展示已覆盖资产部分损益。')
@@ -3552,7 +3817,7 @@ def build_portfolio_day_detail(
             live_dt = _parse_iso_bj(live_view.get('updated_at'))
             cal_dt = _parse_iso_bj(latest_updated_at)
             live_is_newer = (cal_dt is None) or (live_dt is not None and live_dt >= cal_dt)
-            if (not can_show_full) or live_is_newer:
+            if not cash_conflict and ((not can_show_full) or live_is_newer):
                 return _build_today_live_preferred_result(
                     live_view,
                     day_str=day_str,
@@ -3623,6 +3888,35 @@ def build_portfolio_day_detail(
         'notes': notes,
         'updated_at': latest_updated_at,
     }
+
+
+def _load_calendar_contemporaneous_events(
+    session,
+    owner: str,
+    *,
+    currency: str | None,
+    date_from: date,
+    date_to: date,
+    max_events: int = 40,
+) -> tuple[dict[str, list[dict[str, Any]]], str, int, bool]:
+    """Read-only N3 contemporaneous event markers grouped by BJ date (strictly non-causal)."""
+    from . import news_exposure as _ne
+
+    try:
+        res = _ne.collect_contemporaneous_event_markers_paged(
+            session,
+            owner,
+            currency=currency,
+            date_from=date_from,
+            date_to=date_to,
+            max_events=max_events,
+        )
+    except Exception:
+        return {}, _ne.CONTEMPORANEOUS_DISCLAIMER, 0, False
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for m in res.items:
+        grouped.setdefault(m.date_bj, []).append(m.model_dump())
+    return grouped, res.disclaimer, res.total_matched, res.has_more
 
 
 @router.get('/api/calendar/month')
@@ -3730,6 +4024,13 @@ def get_calendar_month(
 
         display_options = list(dict.fromkeys(['CNY', 'USD', 'USDT', 'MYR', 'HKD', 'EUR', 'JPY', 'GBP', *available]))
         calendar_alerts = market_sessions.get_calendar_coverage_alerts(today)
+        m_y, m_m = map(int, month_str.split('-'))
+        m_first = date(m_y, m_m, 1)
+        m_last = date(m_y, m_m, calendar.monthrange(m_y, m_m)[1])
+        with Session() as s_ev:
+            ev_by_date, ev_disc, ev_total, ev_has_more = _load_calendar_contemporaneous_events(
+                s_ev, owner, currency=None, date_from=m_first, date_to=m_last
+            )
         return {
             'scope': 'portfolio',
             'month': month_str,
@@ -3754,6 +4055,10 @@ def get_calendar_month(
             'negative_days': negative_days,
             'flat_days': flat_days,
             'days': days_out,
+            'contemporaneous_events_by_date': ev_by_date,
+            'contemporaneous_events_total': ev_total,
+            'contemporaneous_events_has_more': ev_has_more,
+            'contemporaneous_events_disclaimer': ev_disc,
             'last_job_run': meta,
         }
 
@@ -3771,6 +4076,9 @@ def get_calendar_month(
     days: list[dict[str, Any]] = []
     month_total = Decimal(0)
     has_any_pnl = False
+    monthly_net = Decimal(0)
+    net_available = False
+    net_incomplete = False
     covered_days = 0
     positive_days = 0
     negative_days = 0
@@ -3782,6 +4090,12 @@ def get_calendar_month(
         # Never expose future dates
         if doc['date'] > today.isoformat():
             continue
+        net_dec = _to_decimal(doc.get('net_pnl'))
+        if net_dec is not None:
+            monthly_net += net_dec
+            net_available = True
+        elif doc.get('status') != 'empty':
+            net_incomplete = True
         pnl_dec = _to_decimal(doc.get('pnl'))
         if pnl_dec is not None:
             month_total += pnl_dec
@@ -3799,6 +4113,9 @@ def get_calendar_month(
             'is_provisional': bool(doc.get('is_provisional')),
             'is_estimated': bool(doc.get('is_estimated')),
             'pnl': doc.get('pnl'),
+            'net_pnl': doc.get('net_pnl'),
+            'calculation_version': doc.get('calculation_version', 1),
+            'cash_conflict': bool(doc.get('cash_conflict')),
             'covered_count': int(doc.get('covered_count') or 0),
             'closed_count': int(doc.get('closed_count') or 0),
             'missing_count': int(doc.get('missing_count') or 0),
@@ -3807,6 +4124,13 @@ def get_calendar_month(
         })
 
     calendar_alerts = market_sessions.get_calendar_coverage_alerts(today)
+    m_y, m_m = map(int, month_str.split('-'))
+    m_first = date(m_y, m_m, 1)
+    m_last = date(m_y, m_m, calendar.monthrange(m_y, m_m)[1])
+    with Session() as s_ev:
+        ev_by_date, ev_disc, ev_total, ev_has_more = _load_calendar_contemporaneous_events(
+            s_ev, owner, currency=selected_cur, date_from=m_first, date_to=m_last
+        )
     return {
         'month': month_str,
         'currency': selected_cur,
@@ -3816,10 +4140,15 @@ def get_calendar_month(
         'calendar_alerts': calendar_alerts,
         'calendar_degraded': any(bool(a.get('degraded')) for a in calendar_alerts),
         'month_total_pnl': _fmt_money(month_total, 6) if has_any_pnl else None,
+        'month_net_pnl': _fmt_money(monthly_net, 6) if net_available and not net_incomplete else None,
         'covered_days': covered_days,
         'positive_days': positive_days,
         'negative_days': negative_days,
         'days': days,
+        'contemporaneous_events_by_date': ev_by_date,
+        'contemporaneous_events_total': ev_total,
+        'contemporaneous_events_has_more': ev_has_more,
+        'contemporaneous_events_disclaimer': ev_disc,
         'last_job_run': meta,
     }
 
@@ -3838,11 +4167,23 @@ def get_calendar_day(
     if scope == 'portfolio':
         disp = (display_currency or currency or 'CNY').strip().upper()
         with Session() as s:
-            return build_portfolio_day_detail(s, owner, target_day, disp)
+            detail = build_portfolio_day_detail(s, owner, target_day, disp)
+            ev_by_date, ev_disc, ev_total, ev_has_more = _load_calendar_contemporaneous_events(
+                s, owner, currency=None, date_from=target_day, date_to=target_day
+            )
+            detail['contemporaneous_events'] = ev_by_date.get(date_str, [])
+            detail['contemporaneous_events_total'] = ev_total
+            detail['contemporaneous_events_has_more'] = ev_has_more
+            detail['contemporaneous_events_disclaimer'] = ev_disc
+            return detail
 
     cur = (currency or 'USD').strip().upper()
 
     if target_day > today:
+        with Session() as s_ev:
+            ev_by_date, ev_disc, ev_total, ev_has_more = _load_calendar_contemporaneous_events(
+                s_ev, owner, currency=cur, date_from=target_day, date_to=target_day
+            )
         return {
             'date': date_str,
             'currency': cur,
@@ -3858,17 +4199,28 @@ def get_calendar_day(
             'timeline': [],
             'assets': [],
             'notes': ['未来日期暂无数据。'],
+            'contemporaneous_events': ev_by_date.get(date_str, []),
+            'contemporaneous_events_total': ev_total,
+            'contemporaneous_events_has_more': ev_has_more,
+            'contemporaneous_events_disclaimer': ev_disc,
             'updated_at': None,
         }
 
     with Session() as s:
         row = s.get(Setting, day_setting_key(owner, cur, date_str))
+        ev_by_date, ev_disc, ev_total, ev_has_more = _load_calendar_contemporaneous_events(
+            s, owner, currency=cur, date_from=target_day, date_to=target_day
+        )
         if row and isinstance(row.value, dict):
             cal_alerts = market_sessions.get_calendar_coverage_alerts(today)
             return {
                 **row.value,
                 'calendar_alerts': cal_alerts,
                 'calendar_degraded': bool(row.value.get('calendar_degraded')) or any(bool(a.get('degraded')) for a in cal_alerts),
+                'contemporaneous_events': ev_by_date.get(date_str, []),
+                'contemporaneous_events_total': ev_total,
+                'contemporaneous_events_has_more': ev_has_more,
+                'contemporaneous_events_disclaimer': ev_disc,
             }
 
     return {
@@ -3886,6 +4238,10 @@ def get_calendar_day(
         'timeline': [],
         'assets': [],
         'notes': ['该日期尚未计算或暂无记录，可点击「刷新 / 补算」获取近几日行情。'],
+        'contemporaneous_events': ev_by_date.get(date_str, []),
+        'contemporaneous_events_total': ev_total,
+        'contemporaneous_events_has_more': ev_has_more,
+        'contemporaneous_events_disclaimer': ev_disc,
         'updated_at': None,
     }
 

@@ -1,7 +1,7 @@
 """B3 Read-Only Query Boundary, Independent v3 Trades Reader, Shadow Comparison & Fault Injection Tests."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import sys
 from pathlib import Path
@@ -59,7 +59,7 @@ def test_readonly_ledger_and_fx_zero_writes_zero_network(monkeypatch):
         request_owner.reset(tok)
 
 
-def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback():
+def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback(monkeypatch):
     """Verify independent v3 trades reader matches legacy across ledger, pos_actions, record_only,
     reverted rows, and standalone DCA; detects injected v3 amount tampering; and supports
     legacy -> shadow -> v3 -> legacy switching with persistent observation ledger & audit log.
@@ -80,7 +80,11 @@ def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback():
                 version=1,
                 payload={},
             )
-            s.add_all([acct, batch])
+            other_batch = Batch(
+                id='b3_batch_2', owner_id=owner, account_id=acct.id, filename='second.csv',
+                sha256='b3sha2', storage_key='b3_second.csv', status='done', version=1, payload={},
+            )
+            s.add_all([acct, batch, other_batch])
             s.flush()
 
             ev_active = Event(
@@ -104,11 +108,11 @@ def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback():
                 id='b3_ev_2',
                 owner_id=owner,
                 account_id=acct.id,
-                batch_id=batch.id,
+                batch_id=other_batch.id,
                 source_id='ext-buy-2',
                 occurred_at=datetime(2026, 12, 19, 14, 30, 0, tzinfo=timezone.utc),
                 kind='BUY',
-                symbol='MSFT',
+                symbol='AAPL',
                 currency='USD',
                 quantity=Decimal('1'),
                 price=Decimal('400'),
@@ -195,13 +199,32 @@ def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback():
 
         assert b3.run_readonly_trades_shadow_check(app_db.engine, owner)['ok'] is True
 
+        # A mismatched or missing key on the same symbol must not match the other batch.
+        for bad_batch in ('b3_batch_2', None):
+            with Session.begin() as s:
+                tx = s.scalar(select(TransactionRow).where(TransactionRow.external_ref == 'ext-buy-1'))
+                tx.source_batch_id = bad_batch
+            assert not b3.run_readonly_trades_shadow_check(app_db.engine, owner)['ok']
+        with Session.begin() as s:
+            tx = s.scalar(select(TransactionRow).where(TransactionRow.external_ref == 'ext-buy-1'))
+            tx.source_batch_id = batch.id
+
         # 3. HTTP endpoints: switch legacy -> shadow -> v3 -> legacy + audit log
+        monkeypatch.setenv('LOCAL_OWNER', owner)
         app_main.app.dependency_overrides[app_main.require_active_owner] = lambda: owner
         try:
             client = TestClient(app_main.app, client=('127.0.0.1', 50000))
             r_sw1 = client.put('/api/system/b3-read-switch', json={'domain': 'trades', 'mode': 'shadow'})
             assert r_sw1.status_code == 200
             assert r_sw1.json()['switches']['trades'] == 'shadow'
+
+            clock = datetime(2026, 12, 1, 17, tzinfo=timezone.utc)
+            monkeypatch.setattr(b3, 'now', lambda: clock)
+            cutover = {'domain': 'trades', 'mode': 'v3'}
+            for _ in range(7):
+                clock += timedelta(days=1)
+                assert client.get('/api/trades/unified?currency=USD').status_code == 200
+            assert client.put('/api/system/b3-read-switch', json=cutover).status_code in (409, 422)
 
             r_trades_shadow = client.get('/api/trades/unified')
             assert r_trades_shadow.status_code == 200
@@ -214,6 +237,17 @@ def test_b3_trades_shadow_parity_fault_injection_and_switch_rollback():
             assert dom_st['total_checks'] >= 2
             assert dom_st['diff_count'] == 0
             assert dom_st['observed_days_count'] >= 1
+            for _ in range(5):
+                clock += timedelta(days=1)
+                assert client.post('/api/system/b3-shadow-check').json()['ok']
+            assert not client.post('/api/system/b3-shadow-check').json()['shadow_status']['domains']['trades']['ready_for_cutover']
+            assert client.put('/api/system/b3-read-switch', json=cutover).status_code in (409, 422)
+            clock += timedelta(days=1)
+            ready = client.post('/api/system/b3-shadow-check').json()['shadow_status']['domains']
+            assert ready['trades']['ready_for_cutover']
+            assert ready['trades']['legacy_p95_ms'] is not None
+            assert ready['trades']['v3_p95_ms'] is not None
+            assert not ready['daily_pnl']['ready_for_cutover']
 
             # Cutover to v3 read & compare exact response + CSV export
             assert client.put('/api/system/b3-read-switch', json={'domain': 'trades', 'mode': 'v3'}).status_code == 200

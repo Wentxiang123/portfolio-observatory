@@ -97,6 +97,50 @@ def test_mapping_change_retires_old_quotes_and_other_owner_cannot_change_it(clie
     assert c.get('/api/instruments').json() == []
     assert c.put('/api/instruments/' + iid, json=mapping).status_code == 404
 
+
+def test_ibkr_auto_discovery_space_ticker_normalization_and_self_heal(client):
+    """IBKR USD holdings (including space-separated share classes like BRK B) auto-discover & self-heal to US Yahoo symbols."""
+    from app import pnl_calendar
+
+    assert pnl_calendar.resolve_yahoo_symbol({'market': 'US', 'symbol': 'BRK B'}) == 'BRK-B'
+    assert pnl_calendar.resolve_yahoo_symbol({'market': 'US', 'symbol': 'BRK.B'}) == 'BRK-B'
+
+    c = client
+    from app.db import Event
+    with Session.begin() as s:
+        acct = s.get(Account, 'test')
+        acct.platform = 'IBKR'
+        t0 = datetime.fromisoformat('2026-10-01T14:00:00+00:00')
+        s.add(Event(
+            owner_id=acct.owner_id, account_id=acct.id, batch_id='b-ibkr', source_id='ib-dep',
+            occurred_at=t0, kind='DEPOSIT', symbol='USD', currency='USD',
+            quantity=number('5000'), price=number('1'), fee=number('0'), fee_currency='USD', active=1,
+        ))
+        s.add(Event(
+            owner_id=acct.owner_id, account_id=acct.id, batch_id='b-ibkr', source_id='ib-1',
+            occurred_at=t0 + timedelta(minutes=1), kind='BUY', symbol='BRK B', currency='USD',
+            quantity=number('1'), price=number('500'), fee=number('1'), fee_currency='USD', active=1,
+        ))
+        s.add(Event(
+            owner_id=acct.owner_id, account_id=acct.id, batch_id='b-ibkr', source_id='ib-2',
+            occurred_at=t0 + timedelta(minutes=2), kind='BUY', symbol='SGOV', currency='USD',
+            quantity=number('5'), price=number('100'), fee=number('0'), fee_currency='USD', active=1,
+        ))
+        # Simulate pre-existing unconfigured IBKR row (market='', enabled=0) before self-heal
+        s.add(Instrument(
+            owner_id=acct.owner_id, account_id=acct.id, symbol='BRK B', currency='USD',
+            asset_type='stock', market='', provider_symbol='BRK B', enabled=0,
+        ))
+
+    market.discover()
+    items = {it['symbol']: it for it in c.get('/api/instruments').json()}
+    assert items['BRK B']['market'] == 'US'
+    assert items['BRK B']['provider_symbol'] == 'BRK-B'
+    assert items['BRK B']['enabled'] == 1
+    assert items['SGOV']['market'] == 'US'
+    assert items['SGOV']['provider_symbol'] == 'SGOV'
+    assert items['SGOV']['enabled'] == 1
+
 def test_closed_weekend_quote_not_stale_but_old_session_is():
     i = SimpleNamespace(asset_type='stock', market='US', error=None)
     sunday = datetime.fromisoformat('2026-10-25T12:00:00+00:00')

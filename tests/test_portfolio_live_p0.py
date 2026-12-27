@@ -74,12 +74,13 @@ def client(_base_client):
 
 
 def _seed_fx(day_open: date, day_close: date, cny_open: str, cny_close: str, myr_open: str = '4.40', myr_close: str = '4.45'):
+    open_ts = datetime(day_open.year, day_open.month, day_open.day, 12, 0, tzinfo=BJ_TZ).astimezone(timezone.utc)
     ts = datetime(day_close.year, day_close.month, day_close.day, 12, 0, tzinfo=BJ_TZ).astimezone(timezone.utc)
     with Session.begin() as s:
         fx_mod.save_historical_fx_day(s, day_open, {
             'date': day_open.isoformat(), 'fx_as_of_date': day_open.isoformat(), 'base': 'USD',
             'rates': {'USD': '1', 'USDT': '1', 'CNY': cny_open, 'MYR': myr_open},
-            'source': 'TestFX', 'as_of': ts.isoformat(), 'fetched_at': ts.isoformat(),
+            'source': 'TestFX', 'as_of': open_ts.isoformat(), 'fetched_at': ts.isoformat(),
             'is_estimated': False, 'estimated_currencies': [],
         })
         fx_mod.save_historical_fx_day(s, day_close, {
@@ -319,7 +320,6 @@ def test_p0_6_evening_nav_settlement_cross_day_idempotency_and_sse_reconnect(cli
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day17_afternoon)
     monkeypatch.setattr(fx_mod, 'now', lambda: day17_afternoon)
     _seed_fx(date(2026, 12, 16), date(2026, 12, 17), '7.00', '7.00')
-    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
 
     assert client.post('/api/manual-holdings/batch', json={
         'request_id': str(uuid4()),
@@ -403,6 +403,8 @@ def test_p0_6_evening_nav_settlement_cross_day_idempotency_and_sse_reconnect(cli
     # then 007169's Dec 17 official NAV (1.005 -> +5 CNY) arrives late!
     day18_morning = datetime(2026, 12, 18, 9, 15, tzinfo=BJ_TZ).astimezone(timezone.utc)
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day18_morning)
+    monkeypatch.setattr(fx_mod, 'now', lambda: day18_morning)
+    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
     r_18_before = client.post('/api/portfolio/live-pnl/refresh?display_currency=CNY').json()
     assert Decimal(r_18_before['opening_total']) == Decimal('2020')  # 007466 (1020) + 007169 (1000)
     assert Decimal(r_18_before['net_pnl']) == Decimal('0')
@@ -759,7 +761,6 @@ def test_perf_settlement_no_duplicate_fetch_live_okx_spot_and_midnight_seq_reset
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day17_t1)
     monkeypatch.setattr(fx_mod, 'now', lambda: day17_t1)
     _seed_fx(date(2026, 12, 16), date(2026, 12, 17), '7.00', '7.00')
-    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
 
     assert client.post('/api/manual-holdings/batch', json={
         'request_id': str(uuid4()),
@@ -826,6 +827,7 @@ def test_perf_settlement_no_duplicate_fetch_live_okx_spot_and_midnight_seq_reset
     day18_t0 = datetime(2026, 12, 18, 0, 2, tzinfo=BJ_TZ).astimezone(timezone.utc)
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day18_t0)
     monkeypatch.setattr(fx_mod, 'now', lambda: day18_t0)
+    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
     r_day2 = client.post('/api/portfolio/live-pnl/refresh?display_currency=CNY').json()
     assert r_day2['date'] == '2026-12-18'
     assert r_day2['seq'] >= 1 and r_day2['seq'] <= 5
@@ -1546,7 +1548,6 @@ def test_p0_dca_in_transit_cash_and_external_single_flow_exclusion_and_no_premat
     monkeypatch.setattr(fx_mod, 'now', lambda: day17_now)
     monkeypatch.setattr(position_events, 'now', lambda: day17_now)
     _seed_fx(date(2026, 12, 16), date(2026, 12, 17), '7.00', '7.00')
-    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
 
     assert client.post('/api/manual-holdings/batch', json={
         'request_id': str(uuid4()),
@@ -1628,6 +1629,7 @@ def test_p0_dca_in_transit_cash_and_external_single_flow_exclusion_and_no_premat
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day18_now)
     monkeypatch.setattr(fx_mod, 'now', lambda: day18_now)
     monkeypatch.setattr(position_events, 'now', lambda: day18_now)
+    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
     navs.extend([(date(2026, 12, 17), Decimal('2.04')), (date(2026, 12, 18), Decimal('2.08'))])
 
     # Confirm BOTH cash DCA (500 @ 2.04) and external in-transit subscription (600 @ 2.04) on Dec 18!
@@ -1684,8 +1686,6 @@ def test_p0_redemption_full_liquidation_stops_exposure_receivable_and_arrival_no
     monkeypatch.setattr(fx_mod, 'now', lambda: day17_now)
     monkeypatch.setattr(position_events, 'now', lambda: day17_now)
     _seed_fx(date(2026, 12, 16), date(2026, 12, 17), '7.00', '7.00')
-    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
-    _seed_fx(date(2026, 12, 18), date(2026, 12, 19), '7.00', '7.00')
 
     # Single holding: 500 shares of 007466, 0 cash
     assert client.post('/api/manual-holdings/batch', json={
@@ -1737,6 +1737,7 @@ def test_p0_redemption_full_liquidation_stops_exposure_receivable_and_arrival_no
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day18_now)
     monkeypatch.setattr(fx_mod, 'now', lambda: day18_now)
     monkeypatch.setattr(position_events, 'now', lambda: day18_now)
+    _seed_fx(date(2026, 12, 17), date(2026, 12, 18), '7.00', '7.00')
 
     assert client.post('/api/calendar/refresh', json={'date': '2026-12-18', 'force': True}).status_code == 200
     cal_18 = client.get('/api/calendar/day?scope=portfolio&date=2026-12-18&display_currency=CNY').json()
@@ -1753,6 +1754,7 @@ def test_p0_redemption_full_liquidation_stops_exposure_receivable_and_arrival_no
     monkeypatch.setattr(pnl_calendar, 'now', lambda: day19_now)
     monkeypatch.setattr(fx_mod, 'now', lambda: day19_now)
     monkeypatch.setattr(position_events, 'now', lambda: day19_now)
+    _seed_fx(date(2026, 12, 18), date(2026, 12, 19), '7.00', '7.00')
 
     r_arr = client.post(f'/api/position-actions/{red_id}/settle', json={'settled_at': '2026-12-19T10:00:00+08:00'})
     assert r_arr.status_code == 200, r_arr.text

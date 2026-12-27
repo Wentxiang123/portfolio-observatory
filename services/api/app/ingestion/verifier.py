@@ -84,6 +84,11 @@ def compute_preview_digest(
                 'gross': str(r.get('gross_amount')) if r.get('gross_amount') is not None else None,
                 'net': str(r.get('net_amount')) if r.get('net_amount') is not None else None,
                 'fee': str(r.get('fee')) if r.get('fee') is not None else None,
+                'fee_currency': str(r.get('fee_currency') or '').strip().upper(),
+                'attribution': {
+                    key: str((r.get('raw_data') or {}).get(key) or '').strip()
+                    for key in ('related_symbol', 'sub_kind', 'intent_tag')
+                },
                 'fee_missing': bool(r.get('fee_missing')),
                 'utc': r['occurred_at_utc'].isoformat() if hasattr(r.get('occurred_at_utc'), 'isoformat') else (r.get('occurred_at_utc') or None),
                 'prec': r.get('time_precision') or 'unknown',
@@ -117,6 +122,7 @@ def verify_parse_version(
     has_manual_edits: bool = False,
     selected_account_currency: str | None = None,
     existing_account_cash: Decimal | None = None,
+    has_existing_ledger_events: bool = False,
     ambiguous_columns: list[dict[str, Any]] | None = None,
     extractor_hard_blocks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -153,6 +159,7 @@ def verify_parse_version(
     seen_batch_refs: dict[tuple[str, str], int] = {}
     fx_pairs: dict[str, list[dict[str, Any]]] = defaultdict(list)
     cash_delta_by_cur: dict[str, Decimal] = defaultdict(Decimal)
+    opening_seed_by_cur: dict[str, Decimal] = defaultdict(Decimal)
     external_flow_by_cur: dict[str, Decimal] = defaultdict(Decimal)
     qty_delta_by_sym: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     trade_currencies: set[str] = set()
@@ -362,7 +369,18 @@ def verify_parse_version(
                 hard_blocks.append({'code': 'invalid_amount', 'row_index': row_idx, 'message': msg})
             sign = Decimal(-1) if kind == 'WITHDRAWAL' else Decimal(1)
             if cur and is_cash_event:
-                cash_delta_by_cur[cur] += sign * eff_amt
+                if kind == 'OPENING':
+                    if cur in opening_seed_by_cur:
+                        msg = f'{cur} 同一批次只能有一条期初现金基线。'
+                        row_issues.append(msg)
+                        hard_blocks.append({'code': 'duplicate_opening_cash', 'row_index': row_idx, 'message': msg})
+                    opening_seed_by_cur[cur] += eff_amt
+                    if has_existing_ledger_events:
+                        dup_op_msg = f'第 {row_idx} 行：目标账户已有历史账本流水，禁止重复写入期初现金（OPENING）基线。'
+                        row_issues.append(dup_op_msg)
+                        hard_blocks.append({'code': 'duplicate_opening_cash', 'row_index': row_idx, 'message': dup_op_msg})
+                else:
+                    cash_delta_by_cur[cur] += sign * eff_amt
         elif kind == 'FEE':
             if px is not None and px != Decimal(1):
                 msg = f'第 {row_idx} 行（FEE）单价={px.normalize():f} 不为 1，domain.compute 按 quantity 记账。'
@@ -487,6 +505,7 @@ def verify_parse_version(
                 'opening': str(op_v),
                 'delta': str(delta_v),
                 'closing': str(cl_v),
+                'expected_closing': str(op_v + delta_v),
                 'diff': str(diff),
             }
         balance_checks['status'] = 'reconciled' if all_ok else 'mismatch'
@@ -512,10 +531,17 @@ def verify_parse_version(
         elif existing_account_cash is not None and selected_account_currency:
             acct_cur_u = selected_account_currency.strip().upper()
             op_chk = _d((opening_balances or {}).get(acct_cur_u))
-            if op_chk is not None and abs(op_chk - existing_account_cash) > _currency_tolerance(acct_cur_u):
+            seeded_op = opening_seed_by_cur.get(acct_cur_u, Decimal(0))
+            eff_existing_cash = existing_account_cash + seeded_op
+            if op_chk is not None and abs(op_chk - eff_existing_cash) > _currency_tolerance(acct_cur_u):
+                seed_hint = (
+                    '（空账户/新建账户可在核对中启用 seed_opening_cash 一键建立期初现金基线）'
+                    if (not has_existing_ledger_events and existing_account_cash == 0 and seeded_op == 0 and op_chk > 0)
+                    else ''
+                )
                 hard_blocks.append({
                     'code': 'strict_opening_mismatch',
-                    'message': f'严格账本阻断：期初余额 {op_chk.normalize():f} 与账户当前账本现金 {existing_account_cash.normalize():f} {acct_cur_u} 不衔接。',
+                    'message': f'严格账本阻断：期初余额 {op_chk.normalize():f} 与账户当前账本现金 {eff_existing_cash.normalize():f} {acct_cur_u} 不衔接{seed_hint}。',
                 })
 
     if ambiguous_columns:
@@ -556,8 +582,13 @@ def verify_parse_version(
         'impact_preview': {
             'mode': eff_mode,
             'included_trade_count': len(included_trades),
+            'opening_seed_by_currency': {c: str(v) for c, v in opening_seed_by_cur.items()} if eff_mode == 'ledger' else {},
+            'period_cash_delta_by_currency': {c: str(v) for c, v in cash_delta_by_cur.items()} if eff_mode == 'ledger' else {},
             'cash_delta_by_currency': (
-                {c: str(v.normalize()) for c, v in sorted(cash_delta_by_cur.items())}
+                {
+                    c: str((cash_delta_by_cur.get(c, Decimal(0)) + opening_seed_by_cur.get(c, Decimal(0))).normalize())
+                    for c in sorted(set(cash_delta_by_cur.keys()) | set(opening_seed_by_cur.keys()))
+                }
                 if eff_mode == 'ledger'
                 else {}
             ),

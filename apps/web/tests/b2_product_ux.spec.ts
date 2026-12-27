@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import path from 'node:path'
 
 const FORBIDDEN_PORTS = new Set(['8000', '5173', '55432', '56329'])
 
@@ -20,6 +22,19 @@ function csvBuffer(rows: string[][]): Buffer {
   const header = 'source_id,occurred_at,kind,symbol,currency,quantity,price,fee,fee_currency'
   return Buffer.from([header, ...rows.map((r) => r.join(','))].join('\n'), 'utf-8')
 }
+
+test('H3 calendar shares the coverage snapshot with attribution', async ({ page }) => {
+  await page.goto('/#calendar')
+  const coverageResponse = page.waitForResponse('**/api/analytics/coverage?**')
+  const attributionResponse = page.waitForResponse('**/api/analytics/attribution?**')
+  await page.getByRole('button', { name: '查询原币对账' }).click()
+  const coverage = await (await coverageResponse).json()
+  const attribution = await attributionResponse
+  expect(coverage.snapshot_id).toBeTruthy()
+  expect(new URL(attribution.url()).searchParams.get('snapshot_id')).toBe(coverage.snapshot_id)
+  expect((await attribution.json()).snapshot_id).toBe(coverage.snapshot_id)
+  await expect(page.getByText(`覆盖 ${coverage.coverage.covered_days}/${coverage.coverage.expected_days} 天`)).toBeVisible()
+})
 
 test('B2 UX: overview convergence, unified trades nav/deep-links/back-forward, actions/in-transit/revert, bidirectional batch trace, DCA, on-demand settings, Escape, calendar, slow req & 390px', async ({
   page,
@@ -297,7 +312,7 @@ test('B2 UX: overview convergence, unified trades nav/deep-links/back-forward, a
 
   // 9. 390px narrow screen horizontal overflow check across every primary page
   await page.setViewportSize({ width: 390, height: 844 })
-  for (const route of ['#overview', '#positions', '#trades', '#trades?tab=imports', '#trades?tab=dca', '#calendar', '#settings']) {
+  for (const route of ['#overview', '#positions', '#trades', '#trades?tab=imports', '#trades?tab=dca', '#analytics', '#analytics?tab=review', '#news', '#calendar', '#settings']) {
     await page.goto(`/${route}`)
     await page.waitForTimeout(300)
     const overflow = await page.evaluate(() => ({
@@ -309,7 +324,419 @@ test('B2 UX: overview convergence, unified trades nav/deep-links/back-forward, a
     )
   }
 
+  // 9b. A5 Look-through, Multi-Asset Scenario & 250-day Volatility panels visible in `#analytics` (组合透视)
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.goto('/#analytics')
+  await expect(page.getByRole('region', { name: '成分穿透与代理关联' })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByRole('region', { name: '多资产情景模拟' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '波动背景' })).toBeVisible()
+  await page.getByRole('button', { name: '运行多资产情景测算' }).click()
+  await expect(page.getByText('组合预计变动金额')).toBeVisible()
+
   // 10. Confirm zero requests ever touched forbidden daily ports & zero unexpected 4xx/5xx API responses!
   expect(forbiddenHits, `Forbidden daily ports hit: ${forbiddenHits.join(', ')}`).toEqual([])
   expect(badApiResponses, `Unexpected >=400 API responses: ${badApiResponses.join(', ')}`).toEqual([])
+})
+
+test('A1 period review: SGOV 2.57 drill-down, missing day price gap, revoked batch invalidation & zero dashboard calls', async ({
+  page,
+}) => {
+  const dbUrl = process.env.B2_DB_URL?.trim()
+  const pyBin = process.env.B2_PY?.trim()
+  if (!dbUrl || !pyBin) {
+    throw new Error('[A1-E2E] Missing isolated B2_DB_URL / B2_PY from run_b2_playwright.py')
+  }
+  const apiDir = path.resolve(process.cwd(), '../../services/api')
+
+  const runDbHelper = (mode: 'seed' | 'drop_day15' | 'revoke_batch' | 'foreign_fee') => {
+    const script = `
+import os, sys
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import uuid4
+from app import db, pnl_calendar
+
+owner = 'b2_e2e_owner'
+mode = sys.argv[1]
+if mode == 'seed':
+    total = Decimal('1000')
+    with db.Session.begin() as s:
+        lv = s.get(db.Setting, f'ledger:{owner}')
+        cur_v = int((lv.value or {}).get('n', 0)) + 1 if lv and isinstance(lv.value, dict) else 7
+        if lv:
+            lv.value = {'n': cur_v}
+        else:
+            s.add(db.Setting(key=f'ledger:{owner}', value={'n': cur_v}))
+        acct_id = 'a1_sgov_acct'
+        batch_id = 'a1_sgov_batch'
+        if not s.get(db.Account, acct_id):
+            s.add(db.Account(id=acct_id, owner_id=owner, name='IBKR USD', platform='IBKR', currency='USD'))
+        if not s.get(db.Batch, batch_id):
+            s.add(db.Batch(id=batch_id, owner_id=owner, account_id=acct_id, filename='sgov_nov_2026.csv',
+                           sha256='a1_' + uuid4().hex, storage_key='sgov_nov_2026.csv', status='committed', version=1, payload={}))
+        for sid, dt, kind, sym, qty, px, fee, ev in [
+            ('a1-sgov-open', datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc), 'OPENING', 'USD', Decimal('1000'), Decimal('1'), Decimal('0'), {}),
+            ('a1-sgov-buy', datetime(2026, 11, 3, 2, 0, tzinfo=timezone.utc), 'BUY', 'SGOV', Decimal('5'), Decimal('100'), Decimal('1'), {}),
+            ('a1-sgov-div', datetime(2026, 11, 15, 2, 0, tzinfo=timezone.utc), 'DIVIDEND', 'USD', Decimal('4.20'), Decimal('1'), Decimal('0'), {'related_symbol': 'SGOV', 'sub_kind': 'dividend'}),
+            ('a1-sgov-tax', datetime(2026, 11, 16, 2, 0, tzinfo=timezone.utc), 'FEE', 'USD', Decimal('0.63'), Decimal('1'), Decimal('0'), {'related_symbol': 'SGOV', 'sub_kind': 'withholding_tax'}),
+        ]:
+            s.add(db.Event(id=str(uuid4()), owner_id=owner, account_id=acct_id, batch_id=batch_id, source_id=sid,
+                           occurred_at=dt, kind=kind, symbol=sym, currency='USD', quantity=qty, price=px,
+                           fee=fee, fee_currency='USD', active=1, evidence=ev))
+        for idx in range(30):
+            d = date(2026, 11, 1) + timedelta(days=idx)
+            net = Decimal({3: '-1', 15: '4.20', 16: '-0.63'}.get(d.day, '0'))
+            doc = {
+                'schema': 3, 'currency': 'USD', 'date': d.isoformat(), 'timezone': 'Asia/Shanghai',
+                'status': 'final', 'calculation_version': 2, 'ledger_version': cur_v,
+                'is_estimated': False, 'is_provisional': False, 'missing_count': 0,
+                'cash_conflict': False, 'settlement_allowed': True,
+                'opening_total': str(total), 'closing_total': str(total + net),
+                'net_flow': '0', 'net_pnl': str(net), 'pnl': '0', 'unattributed_pnl': '0',
+                'ledger_components': {
+                    'trade_fees': '1' if d.day == 3 else '0',
+                    'dividends': '4.20' if d.day == 15 else '0',
+                    'standalone_fees': '0.63' if d.day == 16 else '0',
+                    'withholding_tax': '0.63' if d.day == 16 else '0',
+                    'opening_cash': '0',
+                },
+                'assets': [{'asset_key': 'stock:US:USD:SGOV', 'symbol': 'SGOV', 'status': 'ok', 'pnl': '0'}],
+            }
+            k = pnl_calendar.day_setting_key(owner, 'USD', d.isoformat())
+            row = s.get(db.Setting, k)
+            if row:
+                row.value = doc
+            else:
+                s.add(db.Setting(key=k, value=doc))
+            total += net
+elif mode == 'drop_day15':
+    k = pnl_calendar.day_setting_key(owner, 'USD', '2026-11-15')
+    with db.Session.begin() as s:
+        row = s.get(db.Setting, k)
+        row.value = {
+            **row.value,
+            'status': 'missing', 'missing_count': 1, 'net_pnl': None,
+            'assets': [{'asset_key': 'stock:US:USD:SGOV', 'symbol': 'SGOV', 'status': 'missing', 'error': '缺价'}],
+        }
+elif mode == 'revoke_batch':
+    k = pnl_calendar.day_setting_key(owner, 'USD', '2026-11-15')
+    with db.Session.begin() as s:
+        lv = s.get(db.Setting, f'ledger:{owner}')
+        cur_v = int((lv.value or {}).get('n', 7))
+        # Restore day 15 at old version, then bump ledger_version to simulate batch retraction!
+        row = s.get(db.Setting, k)
+        row.value = {
+            **row.value,
+            'status': 'final', 'missing_count': 0, 'net_pnl': '4.20', 'ledger_version': cur_v,
+            'assets': [{'asset_key': 'stock:US:USD:SGOV', 'symbol': 'SGOV', 'status': 'ok', 'pnl': '0'}],
+        }
+        lv.value = {'n': cur_v + 1}
+elif mode == 'foreign_fee':
+    with db.Session.begin() as s:
+        trade = s.query(db.Event).filter_by(owner_id=owner, source_id='a1-sgov-buy').one()
+        trade.fee = Decimal('80')
+        trade.fee_currency = 'HKD'
+        lv = s.get(db.Setting, f'ledger:{owner}')
+        lv.value = {'n': lv.value['n'] + 1}
+`
+    execFileSync(pyBin, ['-c', script, mode], {
+      cwd: apiDir,
+      env: { ...process.env, DATABASE_URL: dbUrl, PYTHONPATH: apiDir },
+      stdio: 'pipe',
+    })
+  }
+
+  runDbHelper('seed')
+
+  let dashboardRequests = 0
+  page.on('request', (req) => {
+    try {
+      const u = new URL(req.url())
+      if (u.pathname.startsWith('/api/dashboard/')) dashboardRequests += 1
+    } catch {
+      // ignore
+    }
+  })
+
+  // 1. Open `#analytics?tab=review&month=2026-11&currency=USD` directly (0 dashboard requests!)
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.goto('/#analytics?tab=review&month=2026-11&currency=USD')
+  await expect(page.getByRole('heading', { name: '单币种月度区间复盘' })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText(/统计范围：全组合/)).toBeVisible()
+  await expect(page.getByText('覆盖 30/30 天', { exact: true })).toBeVisible()
+  await expect(page.getByText('完整对平')).toBeVisible()
+  await expect(page.getByRole('region', { name: '区间绩效与回撤' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '周期复盘摘要' })).toBeVisible()
+  const behaviorSection = page.getByRole('region', { name: '账单行为体检' })
+  await expect(behaviorSection).toBeVisible()
+  await expect(behaviorSection).toContainText('FIFO')
+  await expect(behaviorSection).toContainText('已执行 1 笔')
+  await expect(behaviorSection).toContainText('手动 1 / 定投 0')
+  expect(dashboardRequests).toBe(0)
+
+  // 2. Click 区间净损益 (+2.57) -> inspect commission, dividend, withholding tax & SGOV trade evidence
+  const pnlBtn = page.getByRole('button', { name: /区间净损益 \+2\.57/ })
+  await expect(pnlBtn).toBeVisible()
+  await pnlBtn.click()
+  const drillPanel = page.getByRole('region', { name: '净损益与交易证据下钻' })
+  await expect(drillPanel).toBeVisible()
+  await expect(drillPanel.getByText('交易费用 1', { exact: true })).toBeVisible()
+  await expect(drillPanel.getByText('分红', { exact: true }).first()).toBeVisible()
+  await expect(drillPanel.getByText('withholding_tax')).toBeVisible()
+  await expect(drillPanel.locator('tbody tr', { hasText: 'SGOV' }).first()).toBeVisible()
+
+  // 2b. Natural week picker: connects to selected month (2026-11 -> 2026-11-23..2026-11-29), prev/next, cross-year & 390px
+  await page.getByRole('button', { name: '按周', exact: true }).click()
+  await expect(page.getByText(/2026-11-23 至 2026-11-29/)).toBeVisible()
+  await expect(page.getByText('覆盖 7/7 天', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '上周' }).click()
+  await expect(page.getByText(/2026-11-16 至 2026-11-22/)).toBeVisible()
+  await page.getByRole('button', { name: '下周' }).click()
+  await expect(page.getByText(/2026-11-23 至 2026-11-29/)).toBeVisible()
+  await page.getByLabel('选择周', { exact: true }).fill('2026-01-01')
+  await expect(page.getByText(/2025-12-29 至 2026-01-04/)).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(150)
+  const weekOverflow = await page.evaluate(() => ({
+    sw: document.documentElement.scrollWidth,
+    iw: window.innerWidth,
+  }))
+  expect(weekOverflow.sw, `Week view 390px overflow: ${weekOverflow.sw} > ${weekOverflow.iw}`).toBeLessThanOrEqual(
+    weekOverflow.iw + 1,
+  )
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.getByRole('button', { name: '本周' }).click()
+  await expect(page.getByRole('button', { name: '下周' })).toBeDisabled()
+  await page.getByRole('button', { name: '按月', exact: true }).click()
+  await page.getByLabel('复盘月份', { exact: true }).fill('2026-11')
+  await expect(page.getByText('覆盖 30/30 天', { exact: true })).toBeVisible()
+
+  // 3. Delete one day's price -> refresh snapshot -> shows gap (29/30), missing date, missing symbol, contiguous segments & repair links!
+  runDbHelper('drop_day15')
+  await page.getByRole('button', { name: '刷新快照' }).click()
+  await expect(page.getByText('覆盖 29/30 天', { exact: true })).toBeVisible()
+  const gapPanel = page.getByRole('region', { name: '数据缺口与补数入口' })
+  await expect(gapPanel).toBeVisible()
+  await expect(gapPanel).toContainText('2026-11-15')
+  await expect(gapPanel).toContainText('SGOV')
+  await expect(gapPanel.getByRole('button', { name: '前往收益日历重算' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /区间净损益 —/ })).toBeVisible()
+
+  // 3a. Contiguous available date segments exclude day 15 and can be clicked to review cleanly; invalid custom range blocked
+  const segBox = page.getByLabel('可用连续日期段')
+  await expect(segBox).toBeVisible()
+  const segFirstHalf = segBox.getByRole('button', { name: '2026-11-01 ~ 2026-11-14（14 天）' })
+  await expect(segFirstHalf).toBeVisible()
+  await expect(segBox.getByRole('button', { name: '2026-11-16 ~ 2026-11-30（15 天）' })).toBeVisible()
+  await segFirstHalf.click()
+  await expect(page.getByText(/2026-11-01 至 2026-11-14/)).toBeVisible()
+  await expect(page.getByText('覆盖 14/14 天', { exact: true })).toBeVisible()
+  await expect(page.getByText('完整对平')).toBeVisible()
+  await page.getByLabel('自定义开始日期', { exact: true }).fill('2026-11-20')
+  await page.getByLabel('自定义结束日期', { exact: true }).fill('2026-11-10')
+  await expect(page.getByText(/开始日期不能晚于结束日期/)).toBeVisible()
+  await page.getByRole('button', { name: '按月', exact: true }).click()
+  await page.getByLabel('复盘月份', { exact: true }).fill('2026-11')
+  await expect(page.getByText('覆盖 29/30 天', { exact: true })).toBeVisible()
+
+  // 3b. A2 dry-run backfill preview inside gap panel (read-only, zero writes!)
+  await gapPanel.getByRole('button', { name: '试算日线回填' }).click()
+  const previewBox = page.getByLabel('日线回填试算预览')
+  await expect(previewBox).toBeVisible()
+  await expect(previewBox).toContainText('只读试算（未写入）')
+  await expect(previewBox).toContainText('受影响')
+
+  // 4. Retract batch (bump ledger_version) -> refresh snapshot -> old 2.57 summary invalidated!
+  runDbHelper('revoke_batch')
+  await page.getByRole('button', { name: '刷新快照' }).click()
+  await expect(page.getByText('版本滞后', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /区间净损益 —/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /区间净损益 \+2\.57/ })).toHaveCount(0)
+  // A stale month must never opt in to replacing fine settlements by itself.
+  // Capture the payload without starting a real price-fetching job.
+  const consents: boolean[] = []
+  await page.route('**/api/analytics/backfills', async (route) => {
+    consents.push(route.request().postDataJSON().allow_overwrite_invalidated_fine)
+    await route.fulfill({ status: 409, json: { detail: '测试拦截，未提交' } })
+  })
+  const preview = gapPanel.getByRole('button', { name: '试算日线回填' })
+  await preview.click()
+  const consent = previewBox.getByRole('checkbox')
+  await expect(consent).toBeVisible()
+  await expect(consent).not.toBeChecked()
+  const submit = previewBox.getByRole('button', { name: /确认启动日线回填/ })
+  await submit.click()
+  await expect.poll(() => consents.slice()).toEqual([false])
+  await consent.check()
+  await preview.click()
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await submit.click()
+  await expect.poll(() => consents.slice()).toEqual([false, true])
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await page.getByRole('button', { name: '上一周期' }).click()
+  await expect(page.getByLabel('复盘月份', { exact: true })).toHaveValue('2026-10')
+  await page.getByRole('button', { name: '下一周期' }).click()
+  await expect(page.getByText('版本滞后', { exact: true })).toBeVisible()
+  if (await previewBox.isVisible()) await expect(consent).not.toBeChecked()
+  await preview.click()
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await page.getByRole('button', { name: '刷新快照', exact: true }).first().click()
+  await expect(page.getByText('版本滞后', { exact: true })).toBeVisible()
+  await expect(previewBox).toHaveCount(0)
+  runDbHelper('foreign_fee')
+  await page.getByRole('button', { name: '刷新快照', exact: true }).first().click()
+  await expect(behaviorSection.getByRole('status')).toContainText('HKD 80')
+  await expect(behaviorSection.getByRole('status')).toContainText('无法可靠折算')
+  await expect(behaviorSection.locator('.period-metric-tile', { hasText: '区间交易费用' }).locator('b')).toHaveText('—')
+  expect(dashboardRequests).toBe(0)
+})
+
+test('N1 news events: read-only event list, traceable evidence detail, safe link & 390px', async ({ page }) => {
+  const dbUrl = process.env.B2_DB_URL?.trim()
+  const pyBin = process.env.B2_PY?.trim()
+  if (!dbUrl || !pyBin) {
+    throw new Error('[N1-E2E] Missing isolated B2_DB_URL / B2_PY from run_b2_playwright.py')
+  }
+  const apiDir = path.resolve(process.cwd(), '../../services/api')
+
+  const seedScript = `
+from datetime import datetime, timezone
+from decimal import Decimal
+from uuid import uuid4
+from app import db, news_events as ne
+
+owner = 'b2_e2e_owner'
+t1 = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
+t2 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
+with db.Session.begin() as s:
+    ni1, _ = ne.ingest_public_news_evidence(
+        s,
+        source='sec_edgar',
+        external_id='0000320193-26-n1e2e',
+        canonical_url='https://www.sec.gov/Archives/edgar/data/320193/aapl-10q-v1.htm',
+        title='Apple Inc. Form 10-Q (Original)',
+        summary='Original quarterly report summary.',
+        published_at=t1,
+        evidence_locator={'form': '10-Q', 'section': 'Item 2'},
+        entity_key='stock:US:USD:AAPL',
+        entity_name='Apple Inc.',
+    )
+    ni2, _ = ne.ingest_public_news_evidence(
+        s,
+        source='sec_edgar',
+        external_id='0000320193-26-n1e2e',
+        canonical_url='https://www.sec.gov/Archives/edgar/data/320193/aapl-10qa-v2.htm',
+        title='Apple Inc. Form 10-Q/A (Amended)',
+        summary='Amended footnote disclosure.',
+        published_at=t2,
+        evidence_locator={'form': '10-Q/A', 'section': 'Note 4'},
+        entity_key='stock:US:USD:AAPL',
+        entity_name='Apple Inc.',
+        correction_status='amended',
+    )
+    ne.upsert_research_event(
+        s,
+        event_key='sec:aapl:10q:n1e2e',
+        subject_key='stock:US:USD:AAPL',
+        subject_name='Apple Inc.',
+        market='US',
+        currency='USD',
+        event_type='filing',
+        title='Apple Inc. Q3 10-Q 季报公告',
+        summary='Original quarterly report summary.',
+        occurred_at=t1,
+        evidence_links=[(ni1.id, 'primary', True)],
+    )
+    ne.upsert_research_event(
+        s,
+        event_key='sec:aapl:10q:n1e2e',
+        subject_key='stock:US:USD:AAPL',
+        subject_name='Apple Inc.',
+        market='US',
+        currency='USD',
+        event_type='filing',
+        title='Apple Inc. Q3 10-Q/A 季报修订公告',
+        summary='Amended footnote disclosure.',
+        occurred_at=t2,
+        evidence_links=[(ni2.id, 'amendment', False)],
+    )
+`
+  execFileSync(pyBin, ['-c', seedScript], {
+    cwd: apiDir,
+    env: { ...process.env, DATABASE_URL: dbUrl, PYTHONPATH: apiDir },
+    stdio: 'pipe',
+  })
+
+  // Track all requests to prove opening `#news`, switching tabs & viewing cached evidence make 0 external requests!
+  const externalHosts: string[] = []
+  page.on('request', (req) => {
+    try {
+      const u = new URL(req.url())
+      if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') {
+        externalHosts.push(u.href)
+      }
+    } catch {
+      // ignore non-http schemes
+    }
+  })
+
+  await page.setViewportSize({ width: 1280, height: 844 })
+  await page.goto('/#news')
+  await expect(page.getByRole('tab', { name: /事件观察/ })).toBeVisible({ timeout: 20_000 })
+  await page.getByRole('tab', { name: /事件观察/ }).click()
+  await expect(page.getByRole('heading', { name: '事件列表与可追溯证据' })).toBeVisible()
+  await expect(page.getByLabel('事件覆盖状态')).toContainText('自动联网抓取：已关闭')
+  await expect(page.getByLabel('SEC 公告手动刷新')).toBeVisible()
+  const evCard = page.locator('.news-event-card', { hasText: 'Apple Inc. Q3 10-Q/A 季报修订公告' }).first()
+  await expect(evCard).toBeVisible()
+  await expect(evCard).toContainText('已修订 1 次')
+  await expect(evCard).toContainText('2 条证据')
+
+  // Open event detail -> verify traceable v2 & v1 evidence + N3 exposure & observation window + safe external HTTPS link + zero unsafe script/img!
+  await evCard.getByRole('button', { name: '查看事件详情与证据' }).click()
+  const detailRegion = evCard.getByRole('region', { name: '研究事件详情' })
+  await expect(detailRegion).toBeVisible()
+  await expect(detailRegion.getByLabel('观察窗口与核验状态')).toBeVisible()
+  await expect(detailRegion.getByLabel('持仓关联与去重暴露')).toBeVisible()
+  await expect(detailRegion.getByLabel('持仓关联与去重暴露')).toContainText('不能解释为预期损失')
+  await expect(detailRegion).toContainText('Apple Inc. Form 10-Q/A (Amended)')
+  await expect(detailRegion).toContainText('Apple Inc. Form 10-Q (Original)')
+  await expect(detailRegion).toContainText('替代前序证据')
+  const safeLink = detailRegion.getByRole('link', { name: /核验原始公开链接/ }).first()
+  await expect(safeLink).toHaveAttribute('href', /^https:\/\/www\.sec\.gov\//)
+  await expect(safeLink).toHaveAttribute('rel', /noopener/)
+  expect(await detailRegion.locator('script, img, iframe').count()).toBe(0)
+
+  // Switch to N4「信源与宏观」tab -> verify macro indicators, local macro calendar, CN funds & crypto boundaries (0 external requests!)
+  await page.getByRole('tab', { name: /信源与宏观/ }).click()
+  await expect(page.getByRole('heading', { name: /宏观波动与利率分位/ })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /宏观日程/ })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /国内公募基金披露与底层穿透关联/ })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /加密资产官方入口与波动背景/ })).toBeVisible()
+
+  // Confirm ZERO external requests were made while browsing `#news`, viewing cached evidence & N4 sources
+  expect(externalHosts, `Unexpected external requests: ${externalHosts.join(', ')}`).toEqual([])
+
+  // 390px narrow screen check on N4 sources tab & N1/N2/N3 events tab
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(200)
+  const overflowSources = await page.evaluate(() => ({
+    sw: document.documentElement.scrollWidth,
+    iw: window.innerWidth,
+  }))
+  expect(overflowSources.sw, `N4 sources 390px overflow: ${overflowSources.sw} > ${overflowSources.iw}`).toBeLessThanOrEqual(
+    overflowSources.iw + 1,
+  )
+  await page.getByRole('tab', { name: /事件观察/ }).click()
+  await page.waitForTimeout(200)
+  const overflow = await page.evaluate(() => ({
+    sw: document.documentElement.scrollWidth,
+    iw: window.innerWidth,
+  }))
+  expect(overflow.sw, `N1/N2/N3 events 390px overflow: ${overflow.sw} > ${overflow.iw}`).toBeLessThanOrEqual(
+    overflow.iw + 1,
+  )
 })

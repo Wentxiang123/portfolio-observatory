@@ -592,6 +592,9 @@ def validate_items(session, items, load_rows):
 
 
 def save_batch(session, body, load_rows):
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, request_owner.get() or 'legacy')
     request_id = str(body.request_id)
     digest = hashlib.sha256(body.model_dump_json(exclude={'request_id'}).encode()).hexdigest()
     prior = session.scalar(select(ManualSubmission).where(ManualSubmission.request_id == request_id))
@@ -600,6 +603,13 @@ def save_batch(session, body, load_rows):
             raise HTTPException(409, detail={'message': '该请求编号已用于不同的内容。', 'issues': []})
         return {'saved': prior.saved, 'replayed': True}
     ledger_symbols, resolved_ids = validate_items(session, body.items, load_rows)
+    acct_cur_map = {
+        a.id: a.currency
+        for a in session.scalars(
+            select(Account).where(Account.id.in_({rid for rid in resolved_ids if rid and parse_unassigned_currency(rid) is None}))
+        )
+    } if resolved_ids else {}
+    earliest_by_cur: dict[str, datetime] = {}
     for item, resolved_id in zip(body.items, resolved_ids):
         fields = item.model_dump(exclude={'expected_id', 'source_choice', 'currency', 'unit_cost'})
         if not item.archived:
@@ -612,11 +622,30 @@ def save_batch(session, body, load_rows):
         session.flush()
         from . import v3_relational as _v3r
         _v3r.sync_position_baseline_v3(session, snap_row, currency=item.currency)
+        eff_cur = (
+            acct_cur_map.get(resolved_id)
+            or parse_unassigned_currency(resolved_id)
+            or item.currency
+            or ''
+        ).strip().upper()
+        if eff_cur and snap_row.as_of is not None:
+            prev_dt = earliest_by_cur.get(eff_cur)
+            if prev_dt is None or snap_row.as_of < prev_dt:
+                earliest_by_cur[eff_cur] = snap_row.as_of
     session.add(ManualSubmission(request_id=request_id, digest=digest, saved=len(body.items)))
+    if earliest_by_cur:
+        from .analytics.backfill import try_record_recalc_invalidation
+
+        eff_owner = request_owner.get() or 'legacy'
+        for eff_cur, min_dt in earliest_by_cur.items():
+            try_record_recalc_invalidation(session, eff_owner, eff_cur, min_dt, 'manual_holding_update')
     return {'saved': len(body.items), 'replayed': False}
 
 
 def delete_manual_holding(session, body: ManualDeleteInput, load_rows):
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, request_owner.get() or 'legacy')
     req_id = str(body.request_id) if body.request_id else None
     digest = hashlib.sha256(('delete:' + body.model_dump_json(exclude={'request_id'})).encode()).hexdigest()
     if req_id is not None:
@@ -645,10 +674,22 @@ def delete_manual_holding(session, body: ManualDeleteInput, load_rows):
         ManualSnapshot.symbol == body.symbol,
     )))
     deleted_ids = [row.id for row in rows]
+    deleted_dts = [row.as_of for row in rows if row.as_of is not None]
     for row in rows:
         session.delete(row)
     from . import v3_relational as _v3r
     _v3r.delete_position_baselines_v3(session, deleted_ids)
+    eff_cur = (acc.currency if acc is not None else unassigned_cur) or ''
+    if eff_cur and deleted_dts:
+        from .analytics.backfill import try_record_recalc_invalidation
+
+        try_record_recalc_invalidation(
+            session,
+            request_owner.get() or 'legacy',
+            eff_cur,
+            min(deleted_dts),
+            'manual_holding_delete',
+        )
 
     has_ledger = bool(
         acc is not None
@@ -1319,7 +1360,7 @@ def canonical_instrument(asset_type, market, market_symbol, symbol, currency):
         if '/' in raw or raw.endswith(STOCK_TOKEN_SUFFIXES):
             return None
         if mkt == 'US':
-            code = raw.replace('.', '-')
+            code = re.sub(r'[\s.]+', '-', raw)
             if not re.fullmatch(r'[A-Z][A-Z0-9-]{0,19}', code) or code.endswith(STOCK_TOKEN_SUFFIXES):
                 return None
             return f'stock:US:{cur}:{code}', code
@@ -1590,6 +1631,9 @@ def cash_key():
 
 def save_cash_balance(session, body: CashBalanceInput):
     key = cash_key()
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, key[len('portfolio_cash:'):])
     session.execute(insert(Setting).values(key=key, value={}).on_conflict_do_nothing(index_elements=['key']))
     record = session.scalar(select(Setting).where(Setting.key == key).with_for_update())
     values = dict(record.value)
@@ -1602,6 +1646,8 @@ def save_cash_balance(session, body: CashBalanceInput):
     record.value = values
     from . import v3_relational as _v3r
     _v3r.sync_cash_balance_v3(session, key[len('portfolio_cash:'):], body.currency, values.get(body.currency))
+    from .analytics.backfill import try_record_recalc_invalidation
+    try_record_recalc_invalidation(session, key[len('portfolio_cash:'):], body.currency, now(), 'manual_cash_update')
     return {'currency': body.currency, 'amount': values.get(body.currency)}
 
 
@@ -1627,22 +1673,63 @@ def build_holding_view(session, portfolio):
         ctx.prec = 192
         for group in portfolio['groups']:
             groups[group['currency']]['cash'] = Decimal(group['cash'])
+        # Pair same-account manual/ledger rows that represent the same confirmed canonical instrument
+        # (e.g., manual `BRK-B` vs IBKR ledger `BRK B` both resolving to `stock:US:USD:BRK-B`)
+        # so they trigger source-conflict arbitration instead of silently double-counting!
+        ledger_by_acct_canon: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        for lkey in sorted(effective_ledger.keys()):
+            l_acct = accounts.get(lkey[0])
+            l_cur = l_acct.currency if l_acct is not None else parse_unassigned_currency(lkey[0])
+            if not l_cur:
+                continue
+            l_inst = instruments.get(lkey)
+            l_atype, l_mkt, l_msym = _resolve_metadata(None, l_inst, False)
+            l_canon = canonical_instrument(l_atype, l_mkt, l_msym, lkey[1], l_cur)
+            if l_canon is not None:
+                ledger_by_acct_canon[(lkey[0], l_canon[0])].append(lkey)
+
+        alias_manual_to_ledger: dict[tuple[str, str], tuple[str, str]] = {}
+        alias_ledger_to_manual: dict[tuple[str, str], tuple[str, str]] = {}
+        for mkey in sorted(active.keys()):
+            if mkey in effective_ledger:
+                continue
+            m_acct = accounts.get(mkey[0])
+            m_cur = m_acct.currency if m_acct is not None else parse_unassigned_currency(mkey[0])
+            if not m_cur:
+                continue
+            m_row = active[mkey]
+            m_inst = instruments.get(mkey)
+            m_atype, m_mkt, m_msym = _resolve_metadata(m_row, m_inst, True)
+            m_canon = canonical_instrument(m_atype, m_mkt, m_msym, mkey[1], m_cur)
+            if m_canon is None:
+                continue
+            cands = ledger_by_acct_canon.get((mkey[0], m_canon[0])) or []
+            if len(cands) == 1 and cands[0] not in active and cands[0] not in alias_ledger_to_manual:
+                alias_manual_to_ledger[mkey] = cands[0]
+                alias_ledger_to_manual[cands[0]] = mkey
+
         for key in sorted(effective_ledger.keys() | active.keys()):
+            if key in alias_manual_to_ledger:
+                continue
             account = accounts.get(key[0])
             currency = account.currency if account is not None else parse_unassigned_currency(key[0])
             if not currency:
                 continue
-            manual, imported, instrument = active.get(key), effective_ledger.get(key), instruments.get(key)
+            paired_mkey = alias_ledger_to_manual.get(key)
+            manual = active.get(paired_mkey) if paired_mkey is not None else active.get(key)
+            imported = effective_ledger.get(key)
+            instrument = instruments.get(key) or (instruments.get(paired_mkey) if paired_mkey is not None else None)
             conflict = manual is not None and imported is not None
             choice = manual.source_choice if conflict else None
             use_manual = manual is not None and (imported is None or choice == 'manual')
+            eff_sym = (paired_mkey[1] if (use_manual and paired_mkey is not None) else key[1])
             asset_type, market, market_symbol = _resolve_metadata(manual, instrument, use_manual)
-            canonical = canonical_instrument(asset_type, market, market_symbol, key[1], currency)
+            canonical = canonical_instrument(asset_type, market, market_symbol, eff_sym, currency)
             if canonical is not None:
                 instrument_key, canonical_code = canonical
                 instrument_confirmed = True
             else:
-                instrument_key = f'unconfirmed:{key[0]}:{key[1]}'
+                instrument_key = f'unconfirmed:{key[0]}:{eff_sym}'
                 canonical_code = None
                 instrument_confirmed = False
 
@@ -1703,12 +1790,12 @@ def build_holding_view(session, portfolio):
                 }
 
             positions.append({
-                **account_fields(account, account_id=key[0], currency=currency), **values, 'symbol': key[1],
+                **account_fields(account, account_id=key[0], currency=currency), **values, 'symbol': eff_sym,
                 'source': 'manual' if use_manual else 'ledger', 'manual_id': manual.id if manual else None,
                 'source_choice': choice, 'conflict': conflict, 'needs_choice': conflict and choice is None,
                 'asset_type': asset_type, 'display_category': _display_category(asset_type),
                 'market': market, 'market_symbol': market_symbol,
-                'market_url': links.get(key),
+                'market_url': links.get(key) or (links.get(paired_mkey) if paired_mkey is not None else None),
                 'instrument_key': instrument_key,
                 'instrument_confirmed': instrument_confirmed,
                 'canonical_code': canonical_code,

@@ -45,6 +45,9 @@ type SourceSummary = {
   impact_preview?: {
     mode?: string
     included_trade_count?: number
+    seed_currency?: string
+    opening_seed_by_currency?: Record<string, string>
+    period_cash_delta_by_currency?: Record<string, string>
     cash_delta_by_currency?: Record<string, string>
     external_flow_by_currency?: Record<string, string>
     quantity_delta_by_symbol?: Record<string, string>
@@ -60,6 +63,7 @@ type SourceRow = {
   section_name: string
   locator: Record<string, unknown>
   raw_text: string
+  raw_data?: { related_symbol?: string; intent_tag?: string }
   role: 'trade' | 'verification' | 'excluded' | 'unresolved'
   role_reason: string
   included: boolean
@@ -122,6 +126,8 @@ type SourceDetail = SourceSummary & {
     timezone_hint?: string | null
     timezone_hint_iana?: string | null
     timezone_hint_evidence?: string | null
+    timezone_detection?: { iana?: string | null; offset?: string | null; reasons?: string[] } | null
+    detected_platform?: string | null
     experimental_adapter?: boolean
     [key: string]: unknown
   }
@@ -129,7 +135,9 @@ type SourceDetail = SourceSummary & {
   warnings: Array<{ code: string; row_index?: number; message: string }>
   account_candidates: AccountCandidate[]
   all_accounts?: AccountCandidate[]
-  balance_checks: { status?: string; reconciled?: boolean; reason?: string; currencies?: Record<string, { status: string; diff: string | null }> }
+  balance_checks: { status?: string; reconciled?: boolean; reason?: string; currencies?: Record<string, {
+    status: string; opening?: string; delta?: string; expected_closing?: string; closing?: string; diff: string | null
+  }> }
   rows: SourceRow[]
 }
 
@@ -196,7 +204,8 @@ export function IngestionWorkbench({
   const [uploading, setUploading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [detail, setDetail] = useState<SourceDetail | null>(null)
-  const [evidenceFilter, setEvidenceFilter] = useState<'all' | 'trade' | 'verification' | 'excluded' | 'unresolved'>('all')
+  const [evidenceFilter, setEvidenceFilter] = useState<'actionable' | 'all' | 'trade' | 'verification' | 'excluded' | 'unresolved'>('actionable')
+  const [showAllBlocks, setShowAllBlocks] = useState(false)
   const [localError, setLocalError] = useState('')
 
   // Review draft state
@@ -208,6 +217,7 @@ export function IngestionWorkbench({
   const [revTzMode, setRevTzMode] = useState<'auto' | 'manual_override'>('auto')
   const [revTzSpec, setRevTzSpec] = useState('Asia/Shanghai')
   const [revTzConfirmed, setRevTzConfirmed] = useState(false)
+  const [metaEdits, setMetaEdits] = useState<Record<number, { related_symbol?: string; intent_tag?: string }>>({})
   const [feeEdits, setFeeEdits] = useState<Record<number, string>>({})
   const [timeEdits, setTimeEdits] = useState<Record<number, string>>({})
   const [includeEdits, setIncludeEdits] = useState<Record<number, boolean>>({})
@@ -249,9 +259,15 @@ export function IngestionWorkbench({
     setRevNewCurrency(d.new_account_spec?.currency || d.currency_hint || 'USD')
     setRevMode(d.selected_mode || 'record_only')
     setRevTzMode(d.timezone_mode || 'auto')
-    setRevTzSpec(d.timezone_spec || d.metadata_summary?.timezone_hint_iana || 'Asia/Shanghai')
+    setRevTzSpec(
+      d.timezone_spec
+      || d.metadata_summary?.timezone_hint_iana
+      || d.metadata_summary?.timezone_detection?.iana
+      || 'Asia/Shanghai',
+    )
     setRevTzConfirmed(Boolean(d.timezone_confirmed))
     setFeeEdits({})
+    setMetaEdits({})
     setTimeEdits({})
     setIncludeEdits({})
     setRoleEdits({})
@@ -270,7 +286,10 @@ export function IngestionWorkbench({
     setSectionMaps(initMaps)
     setSectionSkips(initSkips)
     setShowMapping(shouldOpenMap)
+    setShowAllBlocks(false)
     setLocalError('')
+    const hasActionable = d.rows.some((r) => r.role === 'trade' || r.role === 'unresolved')
+    setEvidenceFilter(hasActionable ? 'actionable' : 'all')
   }, [])
 
   const openSource = useCallback(async (sourceId: string) => {
@@ -389,6 +408,13 @@ export function IngestionWorkbench({
   }
 
   async function handleSaveReview(extraOpts?: {
+    mode?: 'record_only' | 'position_action' | 'ledger'
+    tzMode?: 'auto' | 'manual_override'
+    tzSpec?: string
+    tzConfirmed?: boolean
+    createNewAccount?: boolean
+    accountId?: string
+    seedOpeningCash?: boolean
     confirmDateOnlyCashflows?: boolean
     excludeNonTradeCashflows?: boolean
   }) {
@@ -398,13 +424,14 @@ export function IngestionWorkbench({
     try {
       const rowEdits: Array<Record<string, unknown>> = []
       const touched = new Set<number>([
+        ...Object.keys(metaEdits).map(Number),
         ...Object.keys(feeEdits).map(Number),
         ...Object.keys(timeEdits).map(Number),
         ...Object.keys(includeEdits).map(Number),
         ...Object.keys(roleEdits).map(Number),
       ])
       for (const idx of touched) {
-        const patch: Record<string, unknown> = { row_index: idx }
+        const patch: Record<string, unknown> = { row_index: idx, ...metaEdits[idx] }
         if (idx in feeEdits) patch.fee = feeEdits[idx]
         if (idx in timeEdits) patch.occurred_at = timeEdits[idx]
         if (idx in includeEdits) patch.included = includeEdits[idx]
@@ -415,24 +442,31 @@ export function IngestionWorkbench({
         }
         rowEdits.push(patch)
       }
+      const effMode = extraOpts?.mode ?? revMode
+      const effTzMode = extraOpts?.tzMode ?? revTzMode
+      const effTzSpec = extraOpts?.tzSpec ?? revTzSpec
+      const effTzConfirmed = extraOpts?.tzConfirmed ?? revTzConfirmed
+      const effCreateNew = extraOpts?.createNewAccount ?? revCreateNew
+      const effAccountId = extraOpts?.accountId !== undefined ? extraOpts.accountId : revAccountId
       const body: Record<string, unknown> = {
-        selected_mode: revMode,
-        timezone_mode: revTzMode,
-        timezone_spec: revTzMode === 'manual_override' ? revTzSpec : null,
-        timezone_confirmed: revTzConfirmed,
+        selected_mode: effMode,
+        timezone_mode: effTzMode,
+        timezone_spec: effTzMode === 'manual_override' ? effTzSpec : null,
+        timezone_confirmed: effTzConfirmed,
         confirm_date_only_cashflows: Boolean(extraOpts?.confirmDateOnlyCashflows),
         exclude_non_trade_cashflows: Boolean(extraOpts?.excludeNonTradeCashflows),
+        seed_opening_cash: Boolean(extraOpts?.seedOpeningCash),
         row_edits: rowEdits,
       }
-      if (revCreateNew) {
+      if (effCreateNew) {
         body.new_account_spec = {
           name: revNewName.trim() || `${detail.platform_display || '自定义'} · ${revNewCurrency}`,
           platform: detail.platform_display || 'Custom',
           currency: revNewCurrency.trim().toUpperCase(),
           confirm_create: true,
         }
-      } else if (revAccountId) {
-        body.selected_account_id = revAccountId
+      } else if (effAccountId) {
+        body.selected_account_id = effAccountId
       } else {
         body.clear_account = true
       }
@@ -443,9 +477,91 @@ export function IngestionWorkbench({
       )
       await sourcesQuery.refetch()
       applyDetail(updated)
-      onNotice('已保存核对并重新执行服务端核验。')
+      if (updated.hard_blocks.length === 0) {
+        onNotice('核验已全部通过，核对无误后点击「确认提交」即可入账。')
+      } else {
+        onNotice('已保存核对并重新执行服务端核验。')
+      }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '保存核对失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleOneClickCommit(preset: 'recommended' | 'equity_only') {
+    if (!detail) return
+    setBusy(true)
+    setLocalError('')
+    try {
+      const useExistingId = revAccountId || (!revCreateNew && uniqueAccountCandidate ? uniqueAccountCandidate.id : '')
+      const shouldCreateNew = !useExistingId
+      const targetMode = preset === 'equity_only'
+        ? 'record_only'
+        : (hasReconciledLedger || hasNonEquityTradeRows ? 'ledger' : revMode)
+      const body: Record<string, unknown> = {
+        selected_mode: targetMode,
+        timezone_mode: 'manual_override',
+        timezone_spec: recommendedTz,
+        timezone_confirmed: true,
+        confirm_date_only_cashflows: preset === 'recommended' && dateOnlyCashflowCount > 0,
+        exclude_non_trade_cashflows: preset === 'equity_only' && hasNonEquityTradeRows,
+        seed_opening_cash: preset === 'recommended' && (Boolean(seedCurrency) || hasReconciledLedger),
+        row_edits: [],
+      }
+      if (shouldCreateNew) {
+        const fallbackPlatform = detail.platform_display || detail.metadata_summary?.detected_platform || '自定义'
+        body.new_account_spec = {
+          name: revNewName.trim() || `${fallbackPlatform} · ${revNewCurrency}`,
+          platform: fallbackPlatform,
+          currency: revNewCurrency.trim().toUpperCase(),
+          confirm_create: true,
+        }
+      } else {
+        body.selected_account_id = useExistingId
+      }
+      let updated = await api<SourceDetail>(
+        `/ingestion/sources/${encodeURIComponent(detail.id)}/review`,
+        body,
+        'PUT',
+      )
+      if (
+        preset === 'recommended'
+        && updated.hard_blocks.length > 0
+        && updated.hard_blocks.every((b) => b.code === 'opening_cash_unseeded')
+      ) {
+        updated = await api<SourceDetail>(
+          `/ingestion/sources/${encodeURIComponent(detail.id)}/review`,
+          { ...body, seed_opening_cash: true },
+          'PUT',
+        )
+      }
+      await sourcesQuery.refetch()
+      applyDetail(updated)
+      if (updated.hard_blocks.length > 0 || !updated.preview_digest) {
+        onNotice('已应用推荐配置，请处理剩余核对项后再提交。')
+        return
+      }
+      const idem = `ing_${updated.id}_v${updated.latest_version_no}_${updated.preview_digest.slice(-10)}`
+      const res = await api<{ ok: boolean; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
+        `/ingestion/sources/${encodeURIComponent(updated.id)}/commit`,
+        {
+          version_no: updated.latest_version_no,
+          preview_digest: updated.preview_digest,
+          idempotency_key: idem,
+          mode: updated.selected_mode,
+        },
+      )
+      closeModal(!res.batch_id || !onInspectBatchTrades)
+      await sourcesQuery.refetch()
+      await invalidatePortfolioQueries(ownerKey)
+      await onChanged?.()
+      onNotice(res.already_committed ? '该草稿此前已提交，未重复写入。' : `一键入账成功（新增 ${res.committed_count ?? 0} 条记录）。`)
+      if (res.batch_id && onInspectBatchTrades) {
+        onInspectBatchTrades(res.batch_id)
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : '一键核验并提交失败')
     } finally {
       setBusy(false)
     }
@@ -522,9 +638,9 @@ export function IngestionWorkbench({
     (s) => s.section_id && s.headers?.length && s.extraction_mode !== 'ibkr_activity_csv',
   )
   const isIbkrExperimental = Boolean(detail?.extractor_name?.startsWith('ibkr_activity_csv'))
-  const tzHintIana = detail?.metadata_summary?.timezone_hint_iana || null
-  const tzHintRaw = detail?.metadata_summary?.timezone_hint || null
-  const tzHintEvidence = detail?.metadata_summary?.timezone_hint_evidence || null
+  const tzHintIana = detail?.metadata_summary?.timezone_hint_iana || detail?.metadata_summary?.timezone_detection?.iana || null
+  const tzHintRaw = detail?.metadata_summary?.timezone_hint || detail?.metadata_summary?.timezone_detection?.offset || null
+  const tzHintEvidence = detail?.metadata_summary?.timezone_hint_evidence || detail?.metadata_summary?.timezone_detection?.reasons?.[0] || null
   const hasNonEquityTradeRows = Boolean(
     detail?.rows.some((r) => r.role === 'trade' && !['BUY', 'SELL'].includes(r.kind)),
   )
@@ -539,8 +655,46 @@ export function IngestionWorkbench({
       r.time_precision === 'date' &&
       !r.occurred_at_utc,
   ).length
-  const filteredRows = (detail?.rows ?? []).filter((r) => evidenceFilter === 'all' || r.role === evidenceFilter)
+  const filteredRows = (detail?.rows ?? []).filter((r) => {
+    if (evidenceFilter === 'all') return true
+    if (evidenceFilter === 'actionable') return r.role === 'trade' || r.role === 'unresolved'
+    return r.role === evidenceFilter
+  })
+  const roleCounts = {
+    actionable: (detail?.rows ?? []).filter((r) => r.role === 'trade' || r.role === 'unresolved').length,
+    trade: (detail?.rows ?? []).filter((r) => r.role === 'trade').length,
+    unresolved: (detail?.rows ?? []).filter((r) => r.role === 'unresolved').length,
+    verification: (detail?.rows ?? []).filter((r) => r.role === 'verification').length,
+    excluded: (detail?.rows ?? []).filter((r) => r.role === 'excluded').length,
+    all: (detail?.rows ?? []).length,
+  }
+  const recommendedTz = tzHintIana && TZ_CHOICES.includes(tzHintIana) ? tzHintIana : revTzSpec
+  const hasReconciledLedger = detail?.balance_checks?.status === 'reconciled'
+  const uniqueAccountCandidate = detail?.account_candidates?.length === 1 ? detail.account_candidates[0] : null
+  const groupedHardBlocks = (() => {
+    const map = new Map<string, { code: string; count: number; sample: string }>()
+    for (const b of detail?.hard_blocks ?? []) {
+      const prev = map.get(b.code)
+      if (prev) prev.count += 1
+      else map.set(b.code, { code: b.code, count: 1, sample: b.message })
+    }
+    return Array.from(map.values())
+  })()
+  const canOneClickSetup = Boolean(
+    detail &&
+    !['committed', 'retracted', 'cancelled'].includes(detail.status) &&
+    detail.hard_blocks.length > 0 &&
+    detail.hard_blocks.every((b) =>
+      ['account_unbound', 'missing_timezone', 'timezone_unconfirmed', 'date_only_time', 'mode_kind_mismatch', 'opening_cash_unseeded'].includes(b.code),
+    ),
+  )
+  const seedCurrency = detail?.impact_preview?.seed_currency
+  const sameAccount = revCreateNew
+    ? Boolean(detail?.new_account_spec && detail.new_account_spec.currency === revNewCurrency && detail.new_account_spec.name === revNewName.trim())
+    : Boolean(revAccountId && detail?.selected_account_id === revAccountId)
   const canCommit = Boolean(
+    [metaEdits, feeEdits, timeEdits, includeEdits, roleEdits].every(edits => Object.keys(edits).length === 0) &&
+    sameAccount && revMode === detail?.selected_mode &&
     detail &&
     ['review', 'draft'].includes(detail.status) &&
     detail.hard_blocks.length === 0 &&
@@ -652,6 +806,62 @@ export function IngestionWorkbench({
 
             <div className="modal-body ingestion-modal-body">
               {localError && <div className="error" role="alert">{localError}</div>}
+
+              {canOneClickSetup && (
+                <div
+                  className="info-note"
+                  role="region"
+                  aria-label="一键快速核对向导"
+                  style={{
+                    border: '1px solid var(--accent, #2563eb)',
+                    background: 'var(--bg-soft, #f8fafc)',
+                    padding: '12px 14px',
+                    borderRadius: 10,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div>
+                      <b>丝滑入账（已自动识别全部标准配置）</b>
+                      <small style={{ display: 'block', marginTop: 2 }}>
+                        已识别 {roleCounts.trade} 条有效经济记录
+                        {hasReconciledLedger ? ' · 账单现金余额已严格平账' : ''}
+                        {tzHintIana ? ` · 原文时区 ${tzHintIana}` : ''}
+                        {dateOnlyCashflowCount > 0 ? ` · ${dateOnlyCashflowCount} 条存款/股息/税费按结算日归属` : ''}
+                        {revAccountId
+                          ? ' · 已选定目标账户'
+                          : revCreateNew
+                            ? ` · 将新建账户「${revNewName.trim() || `${detail.platform_display || '自定义'} · ${revNewCurrency}`}」`
+                            : uniqueAccountCandidate
+                              ? ` · 自动匹配唯一账户「${uniqueAccountCandidate.name}」`
+                              : ` · 将新建账户「${revNewName.trim() || `${detail.platform_display || 'IBKR'} · ${revNewCurrency}`}」`}
+                      </small>
+                    </div>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={busy}
+                        onClick={() => void handleOneClickCommit('recommended')}
+                      >
+                        一键核验并提交入账
+                      </button>
+                      {hasNonEquityTradeRows && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={busy}
+                          onClick={() => void handleOneClickCommit('equity_only')}
+                        >
+                          仅导入股票/ETF 买卖（不动现金）
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="ingestion-controls-grid">
                 <label>
@@ -778,10 +988,27 @@ export function IngestionWorkbench({
               </div>
 
               {detail.hard_blocks.length > 0 && (
-                <div className="error" role="alert">
-                  <b>硬阻断错误（不可覆盖，共 {detail.hard_blocks.length} 项）</b>
+                <div className={canOneClickSetup ? 'info-note' : 'error'} role="alert">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <b>
+                      {canOneClickSetup
+                        ? `标准待确认项（共 ${detail.hard_blocks.length} 条，分属 ${groupedHardBlocks.length} 类 · 点「一键核验并提交入账」可一次完成）`
+                        : `硬阻断错误（不可覆盖，共 ${detail.hard_blocks.length} 条，分属 ${groupedHardBlocks.length} 类）`}
+                    </b>
+                    {detail.hard_blocks.length > groupedHardBlocks.length && (
+                      <button type="button" className="text-button" onClick={() => setShowAllBlocks((v) => !v)}>
+                        {showAllBlocks ? '收起逐行详情' : `展开全部 ${detail.hard_blocks.length} 条明细`}
+                      </button>
+                    )}
+                  </div>
                   <ul className="quality-list" style={{ marginTop: 4 }}>
-                    {detail.hard_blocks.map((b, i) => <li key={`${b.code}-${i}`}>{b.message}</li>)}
+                    {showAllBlocks
+                      ? detail.hard_blocks.map((b, i) => <li key={`${b.code}-${i}`}>{b.message}</li>)
+                      : groupedHardBlocks.map((g) => (
+                          <li key={g.code}>
+                            {g.count > 1 ? `【共 ${g.count} 条】${g.sample}` : g.sample}
+                          </li>
+                        ))}
                   </ul>
                   {detail.status !== 'committed' && (
                     <div className="action-group" style={{ marginTop: 8 }}>
@@ -799,11 +1026,17 @@ export function IngestionWorkbench({
                         <button
                           type="button"
                           className="secondary small"
-                          disabled={busy || !revTzConfirmed || revTzMode !== 'manual_override'}
-                          title={!revTzConfirmed || revTzMode !== 'manual_override' ? '请先在上方选择 IANA 时区并勾选确认原时区' : ''}
-                          onClick={() => void handleSaveReview({ confirmDateOnlyCashflows: true })}
+                          disabled={busy}
+                          onClick={() =>
+                            void handleSaveReview({
+                              tzMode: 'manual_override',
+                              tzSpec: recommendedTz,
+                              tzConfirmed: true,
+                              confirmDateOnlyCashflows: true,
+                            })
+                          }
                         >
-                          确认 {dateOnlyCashflowCount} 条纯日期现金流按结算日（00:00）归属入账
+                          一键确认 {recommendedTz} 时区及 {dateOnlyCashflowCount} 条纯日期现金流按结算日归属
                         </button>
                       )}
                     </div>
@@ -893,18 +1126,22 @@ export function IngestionWorkbench({
               <div className="ingestion-panes">
                 <div className="ingestion-evidence-pane">
                   <div className="section-heading wrap-heading">
-                    <h3>原文证据（覆盖 {detail.rows.length} 行）</h3>
+                    <h3>原文证据（显示 {filteredRows.length} / 共 {detail.rows.length} 行）</h3>
                     <div className="action-group">
-                      {(['all', 'trade', 'verification', 'excluded', 'unresolved'] as const).map((rk) => (
-                        <button
-                          key={rk}
-                          type="button"
-                          className={`preset-btn ${evidenceFilter === rk ? 'active' : ''}`}
-                          onClick={() => setEvidenceFilter(rk)}
-                        >
-                          {rk === 'all' ? '全部' : ROLE_LABELS[rk]}
-                        </button>
-                      ))}
+                      {(['actionable', 'trade', 'unresolved', 'verification', 'excluded', 'all'] as const).map((rk) => {
+                        const label = rk === 'actionable' ? '待入账' : rk === 'all' ? '全部' : ROLE_LABELS[rk]
+                        return (
+                          <button
+                            key={rk}
+                            type="button"
+                            aria-label={label}
+                            className={`preset-btn ${evidenceFilter === rk ? 'active' : ''}`}
+                            onClick={() => setEvidenceFilter(rk)}
+                          >
+                            {label} ({roleCounts[rk]})
+                          </button>
+                        )
+                      })}
                     </div>
                   </div>
                   <div className="ingestion-scroll-list">
@@ -958,7 +1195,24 @@ export function IngestionWorkbench({
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredRows.map((r) => (
+                        {filteredRows.map((r) =>
+                          r.role !== 'trade' && r.role !== 'unresolved' ? (
+                            <tr key={r.id}>
+                              <td>
+                                <span className="pill">{ROLE_LABELS[r.role] ?? r.role}</span>
+                              </td>
+                              <td>
+                                <b>{r.section_name}</b>
+                                <small className="mono">#{r.row_index}{r.kind ? ` · ${r.kind}` : ''}</small>
+                              </td>
+                              <td colSpan={3}>
+                                <small className="muted">{r.role_reason}</small>
+                              </td>
+                              <td>
+                                <small className="muted">不计入成交</small>
+                              </td>
+                            </tr>
+                          ) : (
                           <tr key={r.id}>
                             <td>
                               <input
@@ -976,7 +1230,9 @@ export function IngestionWorkbench({
                             </td>
                             <td>
                               <small className="mono">{r.raw_occurred_at || '—'}</small>
-                              {r.time_precision === 'date' ? (
+                              {r.role !== 'trade' ? (
+                                <small className="muted">{r.role_reason}</small>
+                              ) : r.time_precision === 'date' ? (
                                 <small className="negative">纯日期（未编 15:00）</small>
                               ) : r.occurred_at_utc ? (
                                 <small className="mono">{r.occurred_at_utc}</small>
@@ -993,7 +1249,21 @@ export function IngestionWorkbench({
                                 />
                               )}
                             </td>
-                            <td className="mono">{r.quantity ?? '—'} × {r.price ?? '—'}</td>
+                            <td className="mono">{r.quantity ?? '—'} × {r.price ?? '—'}
+                              {r.role === 'trade' && ['BUY', 'SELL', 'DIVIDEND', 'FEE'].includes(r.kind) && (() => {
+                                const linked = ['DIVIDEND', 'FEE'].includes(r.kind)
+                                const field = linked ? 'related_symbol' : 'intent_tag'
+                                const label = linked ? '关联代码' : '交易动机'
+                                return <input aria-label={`第 ${r.row_index} 行${label}`} placeholder={label}
+                                  style={{ width: 106, display: 'block' }} maxLength={linked ? 40 : 32}
+                                  disabled={busy || ['committed', 'retracted', 'cancelled'].includes(detail.status)}
+                                  value={metaEdits[r.row_index]?.[field] ?? r.raw_data?.[field] ?? ''}
+                                  onChange={(e) => {
+                                    const value = e.target.value
+                                    setMetaEdits(prev => ({ ...prev, [r.row_index]: { ...prev[r.row_index], [field]: value } }))
+                                  }} />
+                              })()}
+                            </td>
                             <td>
                               {detail.status !== 'committed' && r.role === 'trade' ? (
                                 <input
@@ -1054,7 +1324,8 @@ export function IngestionWorkbench({
                               )}
                             </td>
                           </tr>
-                        ))}
+                          ),
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -1065,6 +1336,9 @@ export function IngestionWorkbench({
             <div className="modal-footer">
               <div style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
                 <small>
+                  {revMode === 'ledger' && Object.entries(detail.balance_checks?.currencies ?? {}).map(([cur, b]) => (
+                    <span key={cur} style={{ display: 'block' }}>{cur} 期初 {b.opening ?? '—'} · 期内净变动 {b.delta ?? '—'} · 预计期末 {b.expected_closing ?? '—'} · 账单期末 {b.closing ?? '—'} · 差额 {b.diff ?? '—'}</span>
+                  ))}
                   余额核验：{detail.balance_checks?.status === 'reconciled'
                     ? '已平账'
                     : detail.balance_checks?.status === 'mismatch'
@@ -1098,10 +1372,21 @@ export function IngestionWorkbench({
                     <button type="button" className="text-button" disabled={busy} onClick={() => void handleCancel(detail.id)}>
                       取消草稿
                     </button>
+                    {revMode === 'ledger' && sameAccount && seedCurrency && revTzConfirmed && (
+                      <button type="button" className="secondary" disabled={busy}
+                        onClick={() => void handleSaveReview({ seedOpeningCash: true })}>
+                        确认建立期初现金 {detail.balance_checks?.currencies?.[seedCurrency]?.opening} {seedCurrency} 并重算
+                      </button>
+                    )}
                     <button type="button" className="secondary" disabled={busy} onClick={() => void handleSaveReview()}>
                       保存并重算
                     </button>
-                    <button type="button" className="primary" disabled={busy || !canCommit} onClick={() => void handleCommit()}>
+                    {canOneClickSetup && (
+                      <button type="button" className="primary" disabled={busy} onClick={() => void handleOneClickCommit('recommended')}>
+                        一键核验并提交入账
+                      </button>
+                    )}
+                    <button type="button" className={canOneClickSetup ? 'secondary' : 'primary'} disabled={busy || !canCommit} onClick={() => void handleCommit()}>
                       确认提交
                     </button>
                   </>
