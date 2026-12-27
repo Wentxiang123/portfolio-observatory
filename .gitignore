@@ -6,6 +6,9 @@ coverage/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/apps/web/test-results/
+/apps/web/playwright-report/
+/apps/web/blob-report/
 .mypy_cache/
 .ruff_cache/
 .env
@@ -47,6 +50,9 @@ tmp/
 /scripts/analyze_okx_*.py
 /*.md
 !/README.md
+!/AGENTS.md
+!/GEMINI.md
+!/ENVIRONMENT.md
 !/VERSIONING.md
 !/CHANGELOG.md
 *.pdf

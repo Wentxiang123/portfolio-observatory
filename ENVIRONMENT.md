@@ -1,0 +1,34 @@
+# 本机开发环境
+
+在 Windows 项目根目录运行以下命令。API 使用 services/api/.venv 下的 Python 3.12。OCR 在 services/ocr/.venv 独立运行，依赖文件在各自服务目录内。无需执行 Activate.ps1。历史检查报告只代表当时机器的状态。
+
+## 数据库和启动
+
+项目使用 PostgreSQL 17 独立集群，地址为 127.0.0.1:55432，目录为 var/private/postgres。系统服务的 5432 不用于本项目。不要覆盖 .env 或提交连接串。脚本的执行策略只对当前子进程有效。
+
+首次安装或准备升级时，先确认目标、备份和恢复方案。单独执行以下命令会初始化或升级数据库并运行种子逻辑。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+```
+
+日常使用 VS Code 的“平台：启动全部”或下列快捷入口，二选一。两者先以 -StartOnly 启动并核对已有数据库，不运行迁移或种子逻辑。校验不通过时先查目标库、凭据和迁移版本。不要直接换库或执行升级。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_platform.ps1
+```
+
+单独调试前先启动并核对已有数据库。API 使用 8000，前端使用 5173，不要在同一端口重复启动。独立 Worker 仅按需使用。
+
+## 测试
+
+```powershell
+services\api\.venv\Scripts\python.exe scripts\run_isolated_tests.py -- tests -q --tb=short
+services\api\.venv\Scripts\python.exe scripts\check_openapi_sync.py --check
+npm.cmd --prefix apps/web run lint
+npm.cmd --prefix apps/web run test:unit
+npm.cmd --prefix apps/web run build
+services\api\.venv\Scripts\python.exe scripts\run_m1b_playwright.py
+```
+
+浏览器测试按内容选择 b0、b2、m1a 或 m1b 的运行脚本。默认使用 Edge，也可用 PLAYWRIGHT_CHANNEL 指定 chrome。每次只运行一套，避免共享结果目录。详见[独立测试说明](docs/独立测试数据库使用说明.md)。
