@@ -634,6 +634,19 @@ export function sumExactDecimalStrings(values: (string | null | undefined)[]): s
   return formatExactDecimal(acc)
 }
 
+export function subtractExactDecimalStrings(
+  left: string | number | null | undefined,
+  right: string | number | null | undefined,
+): string | null {
+  if (left == null || right == null) return null
+  if (typeof left === 'string' && left.trim() === '') return null
+  if (typeof right === 'string' && right.trim() === '') return null
+  const a = parseExactDecimal(left)
+  const b = parseExactDecimal(right)
+  if (!a || !b) return null
+  return formatExactDecimal(addExact(a, { unscaled: -b.unscaled, scale: b.scale }))
+}
+
 export function divideExactDecimalStrings(numStr: string, denStr: string): string | null {
   const num = parseExactDecimal(numStr)
   const den = parseExactDecimal(denStr)

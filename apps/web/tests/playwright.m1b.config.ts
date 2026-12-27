@@ -25,7 +25,7 @@ requireIsolatedUrl('M1B_API_URL')
 
 export default defineConfig({
   testDir: '.',
-  testMatch: /m1b_ingestion\.spec\.ts/,
+  testMatch: /(?:m1b_ingestion|m2_packages)\.spec\.ts/,
   timeout: 120_000,
   retries: 0,
   workers: 1,

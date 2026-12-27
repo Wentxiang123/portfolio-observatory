@@ -21,6 +21,36 @@ MAX_XLSX_RATIO = 120                      # max uncompressed / compressed ratio
 MAX_XLSX_ENTRIES = 500
 MAX_PDF_PAGES = 40
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_PACKAGE_ATTACHMENTS = 10
+MAX_PACKAGE_BYTES = 50 * 1024 * 1024      # 50 MiB total per package
+MAX_PACKAGE_PAGES = 40
+
+INLINE_IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+}
+DOWNLOAD_ONLY_MIME_BY_SUFFIX: dict[str, str] = {
+    '.pdf': 'application/pdf',
+}
+
+
+def detect_verified_media_mime(suffix: str, blob: bytes) -> str:
+    """Strictly validate actual file magic bytes and reject SVG or forged image/PDF types."""
+    sfx = str(suffix or '').strip().lower()
+    head = blob[:512].lstrip().lower()
+    if sfx == '.svg' or head.startswith(b'<svg') or (head.startswith(b'<?xml') and b'<svg' in head):
+        raise L0Error('出于安全策略，拒绝上传或内联 SVG 矢量文件（image/svg+xml）。', code='l0_svg_refused')
+    if sfx == '.png' and blob.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if sfx in {'.jpg', '.jpeg'} and blob.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if sfx == '.webp' and len(blob) >= 12 and blob.startswith(b'RIFF') and blob[8:12] == b'WEBP':
+        return 'image/webp'
+    if sfx == '.pdf' and blob.lstrip().startswith(b'%PDF-'):
+        return 'application/pdf'
+    raise L0Error(f'文件头与声明类型 {sfx or "(无后缀)"} 不符，已拒绝伪装文件。', code='l0_magic_mismatch')
 
 
 class L0Error(ValueError):

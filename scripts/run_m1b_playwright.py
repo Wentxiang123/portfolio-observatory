@@ -119,6 +119,7 @@ def main() -> int:
         api_env['M1B_PRIVATE_DIR'] = str(private_dir)
         api_env['M1B_API_PORT'] = str(api_port)
         api_env['IMPORT_AUTO_WORKER'] = 'false'
+        api_env['M2_OCR_AUTO_WORKER'] = 'true'
         api_env['CALENDAR_AUTO_REFRESH'] = 'false'
         api_env['LOCAL_OWNER'] = OWNER
         api_env['ALLOWED_ORIGINS'] = f'{web_base},{api_base}'
@@ -126,11 +127,11 @@ def main() -> int:
         api_boot = (
             'import os, pathlib, uvicorn\n'
             'from decimal import Decimal\n'
-            'from app import config, db, main, import_jobs, v3_models\n'
-            'from app.ingestion import routes as ing_routes\n'
+            'from app import config\n'
             'p = pathlib.Path(os.environ["M1B_PRIVATE_DIR"])\n'
             'p.mkdir(parents=True, exist_ok=True)\n'
-            'config.PRIVATE = p; main.PRIVATE = p; import_jobs.PRIVATE = p; ing_routes.PRIVATE = p\n'
+            'config.PRIVATE = p\n'
+            'from app import db, main, v3_models\n'
             'db.Base.metadata.create_all(db.engine)\n'
             'with db.Session.begin() as s:\n'
             '    o = os.environ["LOCAL_OWNER"]\n'

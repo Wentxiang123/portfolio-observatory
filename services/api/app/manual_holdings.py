@@ -591,18 +591,18 @@ def validate_items(session, items, load_rows):
     return ledger_symbols, resolved_ids
 
 
-def save_batch(session, body, load_rows):
-    from .analytics.backfill import acquire_owner_input_lock
+def commit_manual_snapshots_in_tx(session, items: list[ManualInput], load_rows) -> list[str]:
+    """Shared in-transaction validation & write for manual snapshots (caller manages tx & idempotency).
 
-    acquire_owner_input_lock(session, request_owner.get() or 'legacy')
-    request_id = str(body.request_id)
-    digest = hashlib.sha256(body.model_dump_json(exclude={'request_id'}).encode()).hexdigest()
-    prior = session.scalar(select(ManualSubmission).where(ManualSubmission.request_id == request_id))
-    if prior:
-        if prior.digest != digest:
-            raise HTTPException(409, detail={'message': '该请求编号已用于不同的内容。', 'issues': []})
-        return {'saved': prior.saved, 'replayed': True}
-    ledger_symbols, resolved_ids = validate_items(session, body.items, load_rows)
+    Preserves owner input lock, expected_id & ledger conflict validation, v3 sync, and recalc invalidation.
+    Flushes each inserted `ManualSnapshot` and returns the ordered list of created snapshot IDs.
+    """
+    from .analytics.backfill import acquire_owner_input_lock, try_record_recalc_invalidation
+    from . import v3_relational as _v3r
+
+    eff_owner = request_owner.get() or 'legacy'
+    acquire_owner_input_lock(session, eff_owner)
+    ledger_symbols, resolved_ids = validate_items(session, items, load_rows)
     acct_cur_map = {
         a.id: a.currency
         for a in session.scalars(
@@ -610,7 +610,8 @@ def save_batch(session, body, load_rows):
         )
     } if resolved_ids else {}
     earliest_by_cur: dict[str, datetime] = {}
-    for item, resolved_id in zip(body.items, resolved_ids):
+    created_ids: list[str] = []
+    for item, resolved_id in zip(items, resolved_ids):
         fields = item.model_dump(exclude={'expected_id', 'source_choice', 'currency', 'unit_cost'})
         if not item.archived:
             effective_input_cost, _, _ = _resolve_input_cost(item)
@@ -620,7 +621,7 @@ def save_batch(session, body, load_rows):
         snap_row = ManualSnapshot(**fields, source_choice=choice)
         session.add(snap_row)
         session.flush()
-        from . import v3_relational as _v3r
+        created_ids.append(snap_row.id)
         _v3r.sync_position_baseline_v3(session, snap_row, currency=item.currency)
         eff_cur = (
             acct_cur_map.get(resolved_id)
@@ -632,13 +633,25 @@ def save_batch(session, body, load_rows):
             prev_dt = earliest_by_cur.get(eff_cur)
             if prev_dt is None or snap_row.as_of < prev_dt:
                 earliest_by_cur[eff_cur] = snap_row.as_of
-    session.add(ManualSubmission(request_id=request_id, digest=digest, saved=len(body.items)))
     if earliest_by_cur:
-        from .analytics.backfill import try_record_recalc_invalidation
-
-        eff_owner = request_owner.get() or 'legacy'
         for eff_cur, min_dt in earliest_by_cur.items():
             try_record_recalc_invalidation(session, eff_owner, eff_cur, min_dt, 'manual_holding_update')
+    return created_ids
+
+
+def save_batch(session, body, load_rows):
+    from .analytics.backfill import acquire_owner_input_lock
+
+    acquire_owner_input_lock(session, request_owner.get() or 'legacy')
+    request_id = str(body.request_id)
+    digest = hashlib.sha256(body.model_dump_json(exclude={'request_id'}).encode()).hexdigest()
+    prior = session.scalar(select(ManualSubmission).where(ManualSubmission.request_id == request_id))
+    if prior:
+        if prior.digest != digest:
+            raise HTTPException(409, detail={'message': '该请求编号已用于不同的内容。', 'issues': []})
+        return {'saved': prior.saved, 'replayed': True}
+    commit_manual_snapshots_in_tx(session, body.items, load_rows)
+    session.add(ManualSubmission(request_id=request_id, digest=digest, saved=len(body.items)))
     return {'saved': len(body.items), 'replayed': False}
 
 

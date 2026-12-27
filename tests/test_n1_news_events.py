@@ -53,7 +53,8 @@ def test_n1_migration_0010_matches_orm_and_enforces_composite_fk(fresh):
     scripts = ScriptDirectory.from_config(Config(str(ROOT / 'migrations' / 'alembic.ini')))
     rev10 = scripts.get_revision('0010')
     assert rev10.down_revision == '0009'
-    assert scripts.get_current_head() == '0010'
+    assert scripts.get_current_head() == '0011'
+    assert scripts.get_revision('0011').down_revision == '0010'
     for tbl in N1_TABLES:
         assert tbl in db.Base.metadata.tables
 

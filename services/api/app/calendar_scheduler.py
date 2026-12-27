@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+import sys
 from threading import Event, Lock, Thread
 from zoneinfo import ZoneInfo
 
@@ -130,7 +131,13 @@ async def calendar_lifespan(app):
     auto_import = os.environ.get('IMPORT_AUTO_WORKER', 'true').lower() != 'false'
     auto_quotes = os.environ.get('AUTO_QUOTES', 'true').lower() != 'false'
     auto_research = os.environ.get('RESEARCH_JOBS_AUTO_WORKER', 'true').lower() != 'false'
-    if not auto_calendar and not auto_import and not auto_quotes and not auto_research:
+    ocr_env = os.environ.get('M2_OCR_AUTO_WORKER')
+    if ocr_env is not None:
+        auto_ocr = ocr_env.strip().lower() in {'1', 'true', 'yes', 'on'}
+    else:
+        in_test_env = bool(os.environ.get('TEST_DATABASE_URL') or os.environ.get('PYTEST_CURRENT_TEST') or 'pytest' in sys.modules)
+        auto_ocr = not in_test_env
+    if not auto_calendar and not auto_import and not auto_quotes and not auto_research and not auto_ocr:
         yield
         return
     with _LIFESPAN_LOCK:
@@ -148,6 +155,7 @@ async def calendar_lifespan(app):
         run_import_loop,
         run_legacy_quote_takeover_loop,
     )
+    from .ingestion.ocr_slot import run_ocr_slot_loop, signal_ocr_slot_ready
     from .research_jobs import run_research_job_loop, signal_research_job_ready
     from .portfolio_live import (
         HISTORY_INTEGRITY_DAYS,
@@ -159,6 +167,7 @@ async def calendar_lifespan(app):
     worker = Thread(target=run_loop, args=(stop,), daemon=True, name='portfolio-calendar') if auto_calendar else None
     import_worker = Thread(target=run_import_loop, args=(stop,), daemon=True, name='import-jobs') if auto_import else None
     research_worker = Thread(target=run_research_job_loop, args=(stop,), daemon=True, name='research-jobs') if auto_research else None
+    ocr_worker = Thread(target=run_ocr_slot_loop, args=(stop,), daemon=True, name='m2-ocr-slot') if auto_ocr else None
     quote_worker = (
         Thread(target=run_legacy_quote_takeover_loop, args=(stop,), daemon=True, name='quote-legacy-takeover')
         if (auto_calendar or auto_quotes)
@@ -172,6 +181,8 @@ async def calendar_lifespan(app):
             import_worker.start()
         if research_worker is not None:
             research_worker.start()
+        if ocr_worker is not None:
+            ocr_worker.start()
         if quote_worker is not None:
             quote_worker.start()
         if auto_calendar:
@@ -186,8 +197,9 @@ async def calendar_lifespan(app):
     except Exception:
         stop.set()
         signal_research_job_ready()
+        signal_ocr_slot_ready()
         live_eng.stop_live_engine(timeout=1.0)
-        for t in (quote_worker, research_worker, import_worker, worker):
+        for t in (quote_worker, ocr_worker, research_worker, import_worker, worker):
             if t is not None and t.is_alive():
                 t.join(timeout=1.0)
         with _LIFESPAN_LOCK:
@@ -198,6 +210,7 @@ async def calendar_lifespan(app):
     finally:
         stop.set()
         signal_research_job_ready()
+        signal_ocr_slot_ready()
         live_eng.stop_live_engine(timeout=1.5)
         for t in (quote_worker, research_worker, import_worker, worker):
             if t is not None and t.is_alive():

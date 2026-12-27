@@ -783,6 +783,38 @@ def _persist_parse_version(
         sel_acct_cur = str(src.new_account_spec['currency']).upper()
         existing_cash = _Dec(0)
 
+    meta_in = dict(extracted.get('metadata_summary') or {})
+    review_snap_cur = str(meta_in.get('review_snapshot_currency') or '').strip().upper() or None
+    if src.selected_mode == 'manual_snapshot' and not review_snap_cur and sel_acct_cur:
+        review_snap_cur = str(sel_acct_cur).strip().upper() or None
+    review_excl_raw = meta_in.get('review_excluded_row_indices')
+    review_excl = sorted({int(i) for i in review_excl_raw}) if isinstance(review_excl_raw, list) else []
+
+    expected_snap_ids: dict[str, str | None] | None = None
+    if src.selected_mode == 'manual_snapshot' and src.selected_account_id:
+        from ..manual_holdings import latest_snapshots as _latest_snaps
+
+        latest_by_key = _latest_snaps(session)
+        excl_set_v = set(review_excl)
+        expected_snap_ids = {}
+        for r in rows:
+            if int(r.get('row_index', -1)) in excl_set_v:
+                continue
+            if not r.get('included') or r.get('role') != 'trade':
+                continue
+            if str(r.get('kind') or '').strip().upper() != 'HOLDING_SNAPSHOT':
+                continue
+            sym_u = str(r.get('symbol') or '').strip().upper()
+            if not sym_u:
+                continue
+            prev_s = latest_by_key.get((src.selected_account_id, sym_u))
+            expected_snap_ids[sym_u] = prev_s.id if prev_s is not None else None
+
+    overlap_res_map: dict[str, str] = {}
+    for oc in (meta_in.get('overlap_candidates') or []):
+        if isinstance(oc, dict) and oc.get('id'):
+            overlap_res_map[str(oc['id'])] = str(oc.get('resolution') or 'pending')
+
     verdict_info = verify_parse_version(
         source_id=src.id,
         version_no=next_ver,
@@ -804,8 +836,15 @@ def _persist_parse_version(
         selected_account_currency=sel_acct_cur,
         existing_account_cash=existing_cash,
         has_existing_ledger_events=has_existing_evs,
-        ambiguous_columns=(extracted.get('metadata_summary') or {}).get('ambiguous_columns'),
-        extractor_hard_blocks=(extracted.get('metadata_summary') or {}).get('extractor_hard_blocks'),
+        ambiguous_columns=meta_in.get('ambiguous_columns'),
+        extractor_hard_blocks=meta_in.get('extractor_hard_blocks'),
+        manifest_version=int(src.package_manifest_version or 0),
+        package_fingerprint=src.package_fingerprint,
+        extract_generation=int(src.extract_generation or 0),
+        overlap_resolutions=overlap_res_map or None,
+        snapshot_currency=review_snap_cur if src.selected_mode == 'manual_snapshot' else None,
+        excluded_row_indices=review_excl if (src.selected_mode == 'manual_snapshot' and review_excl) else None,
+        expected_manual_snapshot_ids=expected_snap_ids,
     )
 
     if src.selected_mode == 'ledger' and sel_acct_cur and not has_existing_evs:
@@ -839,7 +878,10 @@ def _persist_parse_version(
         balance_checks=verdict_info['balance_checks'],
         manual_edits=list(manual_edits or []),
         metadata_summary={
-            **(extracted.get('metadata_summary') or {}),
+            **meta_in,
+            'review_snapshot_currency': review_snap_cur if src.selected_mode == 'manual_snapshot' else None,
+            'review_excluded_row_indices': review_excl if src.selected_mode == 'manual_snapshot' else [],
+            'review_expected_manual_snapshot_ids': expected_snap_ids,
             'opening_balances': extracted.get('opening_balances'),
             'closing_balances': extracted.get('closing_balances'),
             'impact_preview': verdict_info['impact_preview'],
@@ -1120,8 +1162,22 @@ def get_source_detail(session, source_id: str) -> dict[str, Any]:
         for a in session.scalars(select(Account).where(Account.owner_id == owner).order_by(Account.name, Account.id))
     ]
     base = _source_summary_dict(src, pv)
+    attachments: list[dict[str, Any]] = []
+    if src.source_kind in {'package', 'derived_snapshot'}:
+        from .packages import list_source_attachments
+
+        attachments = list_source_attachments(session, src.id)
+    meta_sum = (pv.metadata_summary if pv else {}) or {}
     return {
         **base,
+        'source_kind': src.source_kind,
+        'package_manifest_version': int(src.package_manifest_version or 0),
+        'package_fingerprint': src.package_fingerprint,
+        'extract_generation': int(src.extract_generation or 0),
+        'parent_source_id': src.parent_source_id,
+        'parent_commit_group_id': src.parent_commit_group_id,
+        'attachments': attachments,
+        'overlap_candidates': list(meta_sum.get('overlap_candidates') or []),
         'rule_version': pv.rule_version if pv else RULE_VERSION,
         'sections': (pv.sections if pv else []) or [],
         'notes': (pv.notes if pv else []) or [],
@@ -1131,7 +1187,7 @@ def get_source_detail(session, source_id: str) -> dict[str, Any]:
         'all_accounts': all_accounts,
         'balance_checks': (pv.balance_checks if pv else {}) or {},
         'manual_edits': (pv.manual_edits if pv else []) or [],
-        'metadata_summary': (pv.metadata_summary if pv else {}) or {},
+        'metadata_summary': meta_sum,
         'rows': [_row_to_dict(r) for r in rows],
     }
 
@@ -1152,6 +1208,12 @@ def reparse_source_draft(session, source_id: str, *, private_dir: Path | None = 
     src = session.scalar(select(ImportSource).where(ImportSource.id == source_id, ImportSource.owner_id == owner).with_for_update())
     if src is None:
         raise KeyError('未找到该导入草稿。')
+    if src.source_kind in {'package', 'derived_snapshot'}:
+        raise ValueError('图片/扫描导入包及派生快照草稿不支持普通文件重解析，请使用包识别入口。')
+    if src.status == 'extracting':
+        from .committer import CommitConflictError
+
+        raise CommitConflictError('当前包正在识别中，禁止重解析。')
     if src.status in {'committed', 'cancelled', 'retracted'}:
         raise ValueError('已提交、已撤销或已取消的来源不能直接重解析。')
     base_dir = (private_dir or PRIVATE) / 'ingestion'
@@ -1190,6 +1252,12 @@ def apply_source_mapping(
     src = session.scalar(select(ImportSource).where(ImportSource.id == source_id, ImportSource.owner_id == owner).with_for_update())
     if src is None:
         raise KeyError('未找到该导入草稿。')
+    if src.source_kind in {'package', 'derived_snapshot'}:
+        raise ValueError('图片/扫描导入包及派生快照草稿不支持通用表格列映射。')
+    if src.status == 'extracting':
+        from .committer import CommitConflictError
+
+        raise CommitConflictError('当前包正在识别中，禁止重解析。')
     if src.status in {'committed', 'cancelled', 'retracted'}:
         raise ValueError('已提交、已撤销或已取消的来源不可修改列映射。')
     if src.suffix not in {'.csv', '.tsv', '.txt', '.xlsx'}:
@@ -1248,6 +1316,8 @@ def update_source_review(
     confirm_date_only_cashflows: bool = False,
     exclude_non_trade_cashflows: bool = False,
     seed_opening_cash: bool = False,
+    snapshot_currency: str | None = None,
+    excluded_row_indices: list[int] | None = None,
     row_edits: list[dict[str, Any]] | None = None,
     edit_reason: str = '',
 ) -> dict[str, Any]:
@@ -1256,6 +1326,10 @@ def update_source_review(
     src = session.scalar(select(ImportSource).where(ImportSource.id == source_id, ImportSource.owner_id == owner).with_for_update())
     if src is None:
         raise KeyError('未找到该导入草稿。')
+    if src.status == 'extracting':
+        from .committer import CommitConflictError
+
+        raise CommitConflictError('当前包正在识别中，禁止修改或保存核对状态。')
     if src.status in {'committed', 'cancelled'}:
         raise ValueError('已提交或已取消的来源不可修改。')
 
@@ -1288,8 +1362,8 @@ def update_source_review(
 
     if selected_mode is not None:
         m_low = selected_mode.strip().lower()
-        if m_low not in {'record_only', 'position_action', 'ledger'}:
-            raise ValueError('写入模式仅支持 record_only、position_action 或 ledger。')
+        if m_low not in {'record_only', 'position_action', 'ledger', 'manual_snapshot'}:
+            raise ValueError('写入模式仅支持 record_only、position_action、ledger 或 manual_snapshot。')
         src.selected_mode = m_low
 
     if timezone_mode is not None:
@@ -1309,6 +1383,32 @@ def update_source_review(
     )
     if prev_pv is None:
         raise ValueError('缺少解析版本，请先重新解析。')
+
+    if src.source_kind == 'package':
+        from .committer import CommitConflictError
+        from .models import ImportExtractionJob
+
+        prev_meta_chk = prev_pv.metadata_summary if isinstance(prev_pv.metadata_summary, dict) else {}
+        if (
+            src.status == 'failed'
+            or prev_meta_chk.get('extract_generation') is None
+            or int(prev_meta_chk['extract_generation']) != int(src.extract_generation or 0)
+            or prev_meta_chk.get('manifest_version') is None
+            or int(prev_meta_chk['manifest_version']) != int(src.package_manifest_version or 0)
+            or (src.package_fingerprint and prev_meta_chk.get('manifest_fingerprint') != src.package_fingerprint)
+        ):
+            raise CommitConflictError('导入包识别代次或附件清单已失效（可能已改包或重识别失败/取消），禁止沿用旧解析版本保存核对，请重新识别。')
+        latest_job = session.scalar(
+            select(ImportExtractionJob)
+            .where(
+                ImportExtractionJob.owner_id == owner,
+                ImportExtractionJob.source_id == src.id,
+                ImportExtractionJob.generation == int(src.extract_generation or 0),
+            )
+            .limit(1)
+        )
+        if latest_job is not None and latest_job.status in {'failed', 'cancelled'}:
+            raise CommitConflictError('最近一次识别已失败或取消，旧解析版本已失效，禁止通过保存核对生成新版本，请重新完成识别。')
     prev_rows = list(
         session.scalars(
             select(ImportSourceRow)
@@ -1438,6 +1538,9 @@ def update_source_review(
                     before_vals[fld] = str(d[fld]) if d[fld] is not None else None
                     d[fld] = parse_decimal_opt(patch[fld])
                     after_vals[fld] = str(d[fld]) if d[fld] is not None else None
+                    if fld == 'gross_amount' and str(d.get('kind') or '').upper() == 'HOLDING_SNAPSHOT':
+                        d['net_amount'] = d['gross_amount']
+                        d['raw_data']['snapshot_value'] = str(d['gross_amount']) if d['gross_amount'] is not None else None
                 elif fld == 'fee':
                     before_vals['fee'] = str(d['fee']) if d['fee'] is not None else None
                     fi = parse_canonical_fee(patch[fld], source_if_present='manual')
@@ -1463,7 +1566,22 @@ def update_source_review(
                     d['dst_issue'] = ts_m['dst_issue']
                     d['field_sources']['occurred_at'] = 'manual'
                     d['field_sources']['manual_explicit_tz'] = bool(ts_m['has_explicit_tz'])
+                    if str(d.get('kind') or '').upper() == 'HOLDING_SNAPSHOT':
+                        d['raw_data']['snapshot_as_of'] = str(patch[fld] or '').strip()
+                        if ts_m['has_explicit_tz']:
+                            d['has_explicit_tz'] = True
                     after_vals['occurred_at_utc'] = d['occurred_at_utc'].isoformat() if d['occurred_at_utc'] else None
+            if 'source_choice' in patch and patch['source_choice'] is not None:
+                sc_val = str(patch['source_choice']).strip().lower()
+                if sc_val not in {'', 'manual', 'ledger'}:
+                    raise ValueError('来源选择 source_choice 仅支持 manual、ledger 或留空。')
+                before_vals['source_choice'] = d['raw_data'].get('source_choice')
+                if sc_val:
+                    d['raw_data']['source_choice'] = sc_val
+                else:
+                    d['raw_data'].pop('source_choice', None)
+                d['field_sources']['source_choice'] = 'manual'
+                after_vals['source_choice'] = sc_val or None
             for meta_fld in ('related_symbol', 'intent_tag'):
                 if meta_fld in patch and patch[meta_fld] is not None:
                     before_vals[meta_fld] = d['raw_data'].get(meta_fld)
@@ -1502,6 +1620,13 @@ def update_source_review(
             'reason': str(edit_reason or '用户显式确认纯日期现金流按结算日 00:00 归属入账')[:200],
         })
     prev_meta = dict(prev_pv.metadata_summary or {})
+    if snapshot_currency is not None:
+        prev_meta['review_snapshot_currency'] = str(snapshot_currency).strip().upper() or None
+    if excluded_row_indices is not None:
+        prev_meta['review_excluded_row_indices'] = sorted({int(i) for i in excluded_row_indices})
+    elif src.selected_mode == 'manual_snapshot':
+        # Keep review_excluded_row_indices in sync if not explicitly passed
+        prev_meta.setdefault('review_excluded_row_indices', [])
     # Confirmation belongs to one account only. A different target must opt in again.
     if previous_target != (src.selected_account_id, src.new_account_spec):
         cloned_rows = [r for r in cloned_rows if not r['raw_data'].get('_opening_cash_seeded')]

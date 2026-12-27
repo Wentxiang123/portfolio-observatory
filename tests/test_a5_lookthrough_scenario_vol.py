@@ -141,7 +141,8 @@ def test_a5_migration_0009_matches_orm(fresh):
     scripts = ScriptDirectory.from_config(Config(str(ROOT / 'migrations' / 'alembic.ini')))
     rev09 = scripts.get_revision('0009')
     assert rev09.down_revision == '0008'
-    assert scripts.get_current_head() == '0010'
+    assert scripts.get_current_head() == '0011'
+    assert scripts.get_revision('0011').down_revision == '0010'
     assert 'instrument_constituents' in db.Base.metadata.tables
 
     schema = 'a5_mig_' + uuid4().hex

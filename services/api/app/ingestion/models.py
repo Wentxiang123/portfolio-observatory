@@ -12,6 +12,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     JSON,
@@ -26,13 +27,18 @@ from ..db import Base, Owned, now, uid
 
 
 class ImportSource(Owned, Base):
-    """Account-independent uploaded bill/statement source draft."""
+    """Account-independent uploaded bill/statement source draft (single file, package, or derived snapshot)."""
     __tablename__ = 'import_sources'
     __table_args__ = (
+        UniqueConstraint('owner_id', 'id', name='uq_import_sources_owner_id'),
         Index('ix_import_sources_owner_sha', 'owner_id', 'sha256'),
         Index('ix_import_sources_owner_status', 'owner_id', 'status'),
+        Index('ix_import_sources_pkg_fp', 'owner_id', 'package_fingerprint'),
+        Index('ix_import_sources_parent_src', 'owner_id', 'parent_source_id'),
+        Index('ix_import_sources_parent_grp', 'owner_id', 'parent_commit_group_id'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    source_kind: Mapped[str] = mapped_column(String(24), default='file')  # file | package | derived_snapshot
     filename: Mapped[str] = mapped_column(String(255))
     suffix: Mapped[str] = mapped_column(String(16), default='')
     mime_hint: Mapped[str] = mapped_column(String(120), default='')
@@ -40,12 +46,18 @@ class ImportSource(Owned, Base):
     byte_size: Mapped[int] = mapped_column(Integer, default=0)
     storage_key: Mapped[str] = mapped_column(String(300))
     storage_available: Mapped[bool] = mapped_column(Boolean, default=True)
+    package_manifest_version: Mapped[int] = mapped_column(Integer, default=0)
+    package_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    parent_parse_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    parent_commit_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    extract_generation: Mapped[int] = mapped_column(Integer, default=0)
     # Open platform display name (user hint only, NEVER truncated to 30 chars or used to bypass L1!)
     platform_hint_display: Mapped[str] = mapped_column(String(120), default='')
     platform_id: Mapped[str] = mapped_column(String(64), default='custom')
     platform_display: Mapped[str] = mapped_column(String(120), default='')
     currency_hint: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    # Lifecycle: draft | review | blocked | committed | retracted | cancelled | failed
+    # Lifecycle: draft | extracting | review | blocked | committed | retracted | cancelled | failed
     status: Mapped[str] = mapped_column(String(24), default='draft')
     latest_version_no: Mapped[int] = mapped_column(Integer, default=0)
     active_commit_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -57,6 +69,73 @@ class ImportSource(Owned, Base):
     timezone_spec: Mapped[str | None] = mapped_column(String(64), nullable=True)
     timezone_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class ImportSourceAttachment(Owned, Base):
+    """Per-attachment evidence file inside a package source (composite owner FK)."""
+    __tablename__ = 'import_source_attachments'
+    __table_args__ = (
+        UniqueConstraint('owner_id', 'id', name='uq_import_att_owner_id'),
+        ForeignKeyConstraint(
+            ['owner_id', 'source_id'],
+            ['import_sources.owner_id', 'import_sources.id'],
+            name='fk_import_att_owner_source',
+            ondelete='CASCADE',
+        ),
+        Index('ix_import_att_owner_source_order', 'owner_id', 'source_id', 'sort_order'),
+        Index('ix_import_att_owner_sha', 'owner_id', 'sha256'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255))
+    suffix: Mapped[str] = mapped_column(String(16), default='')
+    mime_type: Mapped[str] = mapped_column(String(120), default='')
+    byte_size: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64))
+    storage_key: Mapped[str] = mapped_column(String(300))
+    archived_storage_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    storage_status: Mapped[str] = mapped_column(String(24), default='active')  # active | archived | expired | missing
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    active_in_manifest: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ImportExtractionJob(Owned, Base):
+    """Dedicated M2 single-concurrency OCR extraction slot progress & lease record."""
+    __tablename__ = 'import_extraction_jobs'
+    __table_args__ = (
+        UniqueConstraint('owner_id', 'source_id', 'generation', name='uq_import_extract_owner_src_gen'),
+        ForeignKeyConstraint(
+            ['owner_id', 'source_id'],
+            ['import_sources.owner_id', 'import_sources.id'],
+            name='fk_import_extract_owner_source',
+            ondelete='CASCADE',
+        ),
+        Index('ix_import_extract_status_created', 'status', 'created_at'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    source_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    manifest_version: Mapped[int] = mapped_column(Integer, default=0)
+    manifest_fingerprint: Mapped[str] = mapped_column(String(64), default='')
+    status: Mapped[str] = mapped_column(String(24), default='queued')
+    completed_pages: Mapped[int] = mapped_column(Integer, default=0)
+    total_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    failed_pages: Mapped[list] = mapped_column(JSON, default=list)
+    page_results: Mapped[list] = mapped_column(JSON, default=list)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 
@@ -146,24 +225,28 @@ class ImportCommitGroup(Owned, Base):
     __table_args__ = (
         UniqueConstraint('owner_id', 'idempotency_key', name='uq_import_commit_owner_idem'),
         Index('ix_import_commit_owner_source', 'owner_id', 'source_id'),
+        Index('ix_import_commit_groups_parent', 'owner_id', 'parent_commit_group_id'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     source_id: Mapped[str] = mapped_column(String(36), ForeignKey('import_sources.id', ondelete='RESTRICT'), index=True)
     parse_version_id: Mapped[str] = mapped_column(String(36), ForeignKey('import_parse_versions.id', ondelete='RESTRICT'))
     account_id: Mapped[str] = mapped_column(String(36), index=True)
     batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
-    write_mode: Mapped[str] = mapped_column(String(24))  # record_only | position_action | ledger
+    write_mode: Mapped[str] = mapped_column(String(24))  # record_only | position_action | ledger | manual_snapshot
     status: Mapped[str] = mapped_column(String(24), default='committed')  # committed | retracted
     idempotency_key: Mapped[str] = mapped_column(String(120))
     preview_digest: Mapped[str] = mapped_column(String(64), default='')
     created_account: Mapped[bool] = mapped_column(Boolean, default=False)
+    archived_manifest_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    archived_attachments: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    parent_commit_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     summary: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ImportCommitItem(Owned, Base):
-    """Traceability link from each committed candidate row to the target Event / pos_action ID."""
+    """Traceability link from each committed candidate row to the target Event / pos_action / manual_snapshot ID."""
     __tablename__ = 'import_commit_items'
     __table_args__ = (
         Index('ix_import_commit_items_group', 'commit_group_id'),
@@ -173,6 +256,10 @@ class ImportCommitItem(Owned, Base):
     commit_group_id: Mapped[str] = mapped_column(String(36), ForeignKey('import_commit_groups.id', ondelete='CASCADE'))
     source_row_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     external_ref: Mapped[str] = mapped_column(String(200), default='')
-    target_kind: Mapped[str] = mapped_column(String(24))  # event | pos_action | record_only
+    target_kind: Mapped[str] = mapped_column(String(24))  # event | pos_action | record_only | manual_snapshot
     target_id: Mapped[str] = mapped_column(String(80))
+    before_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    after_snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    prior_source_choice: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    symbol: Mapped[str | None] = mapped_column(String(60), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default='active')  # active | reverted

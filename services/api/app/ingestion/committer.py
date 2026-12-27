@@ -94,8 +94,10 @@ def _request_fingerprint(
     mode: str | None,
     account_id: str | None,
     create_account: dict[str, Any] | None,
+    snapshot_currency: str | None = None,
+    excluded_row_indices: list[int] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         'source_id': str(source_id),
         'version_no': int(version_no),
         'preview_digest': str(preview_digest or '').strip(),
@@ -103,6 +105,9 @@ def _request_fingerprint(
         'account_id': (account_id.strip() if account_id is not None else None),
         'create_account': _norm_new_account_spec(create_account),
     }
+    if snapshot_currency is not None or excluded_row_indices is not None:
+        payload['snapshot_currency'] = str(snapshot_currency or '').strip().upper() or None
+        payload['excluded_row_indices'] = sorted(int(i) for i in (excluded_row_indices or []))
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
@@ -127,8 +132,10 @@ def preview_source_draft(session, source_id: str) -> dict[str, Any]:
     }
 
 
-def cancel_source_draft(session, source_id: str) -> dict[str, Any]:
+def cancel_source_draft(session, source_id: str, *, private_dir: Path | None = None) -> dict[str, Any]:
     """Cancel an uncommitted draft cleanly with ZERO financial writes or orphan accounts."""
+    from .packages import cleanup_expired_draft_attachments
+
     owner = request_owner.get() or 'legacy'
     src = session.scalar(
         select(ImportSource)
@@ -139,8 +146,12 @@ def cancel_source_draft(session, source_id: str) -> dict[str, Any]:
         raise KeyError('未找到该导入草稿。')
     if src.status == 'committed':
         raise CommitConflictError('已提交的来源不能取消，请使用撤销提交组。')
+    if src.status == 'extracting':
+        raise CommitConflictError('当前包正在识别中，请先取消识别后再取消草稿。')
     src.status = 'cancelled'
     session.add(Audit(owner_id=owner, action='ingestion_cancel', target=src.id, details={'filename': src.filename}))
+    if private_dir is not None and src.source_kind == 'package':
+        cleanup_expired_draft_attachments(session, src.id, private_dir=private_dir)
     return {'ok': True, 'source_id': src.id, 'status': src.status}
 
 
@@ -178,6 +189,8 @@ def commit_source_draft(
     mode: str | None = None,
     account_id: str | None = None,
     create_account: dict[str, Any] | None = None,
+    snapshot_currency: str | None = None,
+    excluded_row_indices: list[int] | None = None,
     private_dir: Path,
     rollback_files: ExitStack,
 ) -> dict[str, Any]:
@@ -207,6 +220,8 @@ def commit_source_draft(
             mode=mode,
             account_id=account_id,
             create_account=create_account,
+            snapshot_currency=snapshot_currency,
+            excluded_row_indices=excluded_row_indices,
         )
         same_source = existing_grp.source_id == source_id
         same_digest = existing_grp.preview_digest == digest_clean
@@ -235,6 +250,8 @@ def commit_source_draft(
         raise KeyError('未找到该导入草稿。')
     if src.status == 'committed':
         raise CommitConflictError('该来源已通过其他请求提交，请勿重复操作。')
+    if src.status == 'extracting':
+        raise CommitConflictError('当前包正在识别中，禁止提交。')
     if src.status == 'cancelled':
         raise CommitConflictError('已取消的草稿不可提交。')
 
@@ -251,12 +268,39 @@ def commit_source_draft(
     if not digest_clean or digest_clean != pv.preview_digest:
         raise CommitConflictError('预览摘要（preview_digest）已过期或不匹配，请重新预览核对后再提交。')
 
+    # Check package manifest version, extract_generation & latest extraction job status
+    pv_meta = pv.metadata_summary if isinstance(pv.metadata_summary, dict) else {}
+    if src.source_kind == 'package':
+        from .models import ImportExtractionJob
+
+        if src.status == 'failed':
+            raise CommitConflictError('导入包最近一次识别失败，旧解析版本已失效，禁止提交，请重新识别。')
+        if (
+            pv_meta.get('manifest_version') is None
+            or int(pv_meta['manifest_version']) != int(src.package_manifest_version or 0)
+            or pv_meta.get('extract_generation') is None
+            or int(pv_meta['extract_generation']) != int(src.extract_generation or 0)
+            or (src.package_fingerprint and pv_meta.get('manifest_fingerprint') != src.package_fingerprint)
+        ):
+            raise CommitConflictError('导入包附件或识别代次已变化（可能已改包或重识别失败/取消），旧预览已失效，请重新识别并预览后再提交。')
+        latest_job = session.scalar(
+            select(ImportExtractionJob)
+            .where(
+                ImportExtractionJob.owner_id == owner,
+                ImportExtractionJob.source_id == src.id,
+                ImportExtractionJob.generation == int(src.extract_generation or 0),
+            )
+            .limit(1)
+        )
+        if latest_job is not None and latest_job.status in {'failed', 'cancelled'}:
+            raise CommitConflictError('最近一次识别已失败或取消，禁止提交旧版本，请重新完成识别。')
+
     # 3. Forbid commit-time override of previewed mode, account_id, or create_account!
     eff_mode = (src.selected_mode or 'record_only').strip().lower()
     if mode is not None and mode.strip().lower() != eff_mode:
         raise CommitConflictError('提交模式与当前预览模式不一致，请先保存核对并重新预览。')
-    if eff_mode not in {'record_only', 'position_action', 'ledger'}:
-        raise ValueError('写入模式仅支持 record_only、position_action 或 ledger。')
+    if eff_mode not in {'record_only', 'position_action', 'ledger', 'manual_snapshot'}:
+        raise ValueError('写入模式仅支持 record_only、position_action、ledger 或 manual_snapshot。')
 
     if account_id is not None and account_id.strip() != (src.selected_account_id or ''):
         raise CommitConflictError('提交账户与当前预览绑定的账户不一致，禁止提交时覆盖账户。请先在核对台重新保存并预览。')
@@ -271,6 +315,34 @@ def commit_source_draft(
     if pv.hard_blocks:
         msgs = '；'.join(str(b.get('message') or b.get('code')) for b in pv.hard_blocks[:3])
         raise ValueError(f'存在硬阻断错误，禁止提交：{msgs}')
+
+    # Branch BEFORE generic Batch creation for `manual_snapshot`!
+    if eff_mode == 'manual_snapshot':
+        from .snapshot_commit import commit_manual_snapshot_source
+
+        req_fp_snap = _request_fingerprint(
+            source_id=source_id,
+            version_no=version_no,
+            preview_digest=digest_clean,
+            mode=mode,
+            account_id=account_id,
+            create_account=create_account,
+            snapshot_currency=snapshot_currency,
+            excluded_row_indices=excluded_row_indices,
+        )
+        return commit_manual_snapshot_source(
+            session,
+            src,
+            pv,
+            account_id=account_id or src.selected_account_id,
+            idem=idem,
+            digest_clean=digest_clean,
+            req_fp=req_fp_snap,
+            snapshot_currency=snapshot_currency,
+            excluded_row_indices=excluded_row_indices,
+            private_dir=private_dir,
+            rollback_files=rollback_files,
+        )
 
     # Strict ledger requires verified opening + closing balance reconciliation!
     if eff_mode == 'ledger':
@@ -748,7 +820,23 @@ def commit_source_draft(
     src.active_commit_group_id = grp.id
     session.add(Audit(owner_id=owner, action='ingestion_commit', target=src.id, details=summary))
     session.flush()
-    _store_voucher(src, private_dir, rollback_files)
+    if src.source_kind == 'package':
+        from .snapshot_commit import archive_package_attachments_for_commit
+        from .packages import cleanup_expired_draft_attachments
+
+        m_key, m_meta, arc_atts = archive_package_attachments_for_commit(session, src, private_dir, rollback_files)
+        grp.archived_manifest_key = m_key
+        grp.archived_attachments = arc_atts
+        if m_meta:
+            grp.summary = {
+                **dict(grp.summary or {}),
+                'archived_manifest_sha256': m_meta['sha256'],
+                'archived_manifest_byte_size': m_meta['byte_size'],
+            }
+        session.flush()
+        cleanup_expired_draft_attachments(session, src.id, private_dir=private_dir)
+    else:
+        _store_voucher(src, private_dir, rollback_files)
     return {'ok': True, 'already_committed': False, 'commit_group_id': grp.id, **{k: v for k, v in summary.items() if k not in {'request_fingerprint', 'new_account_spec'}}}
 
 
@@ -767,6 +855,37 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
         return {'ok': True, 'already_retracted': True, 'commit_group_id': grp.id}
 
     src = session.get(ImportSource, grp.source_id)
+
+    # Branch for `manual_snapshot` commit group retract!
+    if grp.write_mode == 'manual_snapshot':
+        from .snapshot_commit import retract_manual_snapshot_group
+
+        return retract_manual_snapshot_group(session, grp, src)
+
+    # Parent trade group retract: block if committed derived child snapshot group exists; invalidate uncommitted child drafts!
+    child_committed_grp = session.scalar(
+        select(ImportCommitGroup).where(
+            ImportCommitGroup.owner_id == owner,
+            ImportCommitGroup.parent_commit_group_id == grp.id,
+            ImportCommitGroup.status == 'committed',
+        )
+    )
+    if child_committed_grp is not None:
+        raise CommitConflictError('存在已提交的派生持仓快照子组，请先撤销派生快照子组后再撤销父交易提交组。')
+
+    uncommitted_children = list(
+        session.scalars(
+            select(ImportSource).where(
+                ImportSource.owner_id == owner,
+                ImportSource.source_kind == 'derived_snapshot',
+                ImportSource.parent_commit_group_id == grp.id,
+                ImportSource.status.in_(('draft', 'review', 'blocked')),
+            )
+        )
+    )
+    for child_src in uncommitted_children:
+        child_src.status = 'cancelled'
+
     batch = session.get(Batch, grp.batch_id) if grp.batch_id else None
     items = list(session.scalars(select(ImportCommitItem).where(ImportCommitItem.commit_group_id == grp.id)))
     stamp = now().isoformat()

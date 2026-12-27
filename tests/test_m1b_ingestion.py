@@ -658,34 +658,43 @@ def test_m1b_0006_migration_orm_zero_drift():
     from alembic.operations import Operations
     import importlib.util
 
-    mig_path = Path(__file__).resolve().parents[1] / 'migrations' / 'versions' / '0006_m1a_ingestion.py'
-    spec = importlib.util.spec_from_file_location('mig_0006', mig_path)
-    assert spec and spec.loader
-    mig_0006 = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mig_0006)
+    mig_0006_path = Path(__file__).resolve().parents[1] / 'migrations' / 'versions' / '0006_m1a_ingestion.py'
+    spec6 = importlib.util.spec_from_file_location('mig_0006', mig_0006_path)
+    assert spec6 and spec6.loader
+    mig_0006 = importlib.util.module_from_spec(spec6)
+    spec6.loader.exec_module(mig_0006)
+
+    mig_0011_path = Path(__file__).resolve().parents[1] / 'migrations' / 'versions' / '0011_m2_ingestion_packages.py'
+    spec11 = importlib.util.spec_from_file_location('mig_0011', mig_0011_path)
+    assert spec11 and spec11.loader
+    mig_0011 = importlib.util.module_from_spec(spec11)
+    spec11.loader.exec_module(mig_0011)
 
     admin_eng = create_engine(os.environ['TEST_DATABASE_URL'])
     schema = 'test_m1b_mig_' + uuid.uuid4().hex[:10]
-    m1_tables = {
+    m1_m2_tables = {
         'import_sources',
         'import_parse_versions',
         'import_source_rows',
         'import_commit_groups',
         'import_commit_items',
+        'import_source_attachments',
+        'import_extraction_jobs',
     }
     with admin_eng.begin() as c:
         c.execute(text(f'CREATE SCHEMA {schema}'))
     eng = create_engine(os.environ['TEST_DATABASE_URL'] + f'?options=-csearch_path%3D{schema}')
     try:
-        # Create pre-0006 tables first, then run 0006 upgrade() explicitly
-        pre_tables = [t for name, t in app_db.Base.metadata.tables.items() if name not in m1_tables]
+        # Create pre-0006 tables first (excluding all 7 M1+M2 tables), then run 0006 x2 + 0011 x2 explicitly
+        pre_tables = [t for name, t in app_db.Base.metadata.tables.items() if name not in m1_m2_tables]
         app_db.Base.metadata.create_all(eng, tables=pre_tables)
         with eng.begin() as conn:
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 mig_0006.upgrade()
-                # Second run must also be strictly idempotent!
                 mig_0006.upgrade()
+                mig_0011.upgrade()
+                mig_0011.upgrade()
 
         with eng.connect() as conn:
             mc = MigrationContext.configure(
@@ -693,12 +702,12 @@ def test_m1b_0006_migration_orm_zero_drift():
                 opts={
                     'compare_type': True,
                     'include_object': lambda obj, name, type_, reflected, compare_to: (
-                        (name in m1_tables) if type_ == 'table' else (getattr(getattr(obj, 'table', None), 'name', None) in m1_tables)
+                        (name in m1_m2_tables) if type_ == 'table' else (getattr(getattr(obj, 'table', None), 'name', None) in m1_m2_tables)
                     ),
                 },
             )
             diffs = compare_metadata(mc, app_db.Base.metadata)
-            assert diffs == [], f'0006 migration drifted from ORM: {diffs}'
+            assert diffs == [], f'0006+0011 migrations drifted from ORM: {diffs}'
     finally:
         eng.dispose()
         with admin_eng.begin() as c:

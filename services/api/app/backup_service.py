@@ -529,7 +529,7 @@ def _collect_db_baseline_on_conn(conn) -> tuple[dict[str, Any], list[dict[str, s
     if 'settings' in tables:
         settings_summary = _collect_settings_baseline_on_conn(conn)
 
-    referenced_vouchers: list[dict[str, str]] = []
+    referenced_vouchers: list[dict[str, Any]] = []
     if 'import_batches' in tables and 'storage_key' in table_cols.get('import_batches', set()):
         v_rows = conn.execute(
             "SELECT id, owner_id, storage_key FROM import_batches "
@@ -538,10 +538,143 @@ def _collect_db_baseline_on_conn(conn) -> tuple[dict[str, Any], list[dict[str, s
         ).fetchall()
         for bid, oid, sk in v_rows:
             referenced_vouchers.append({
+                'kind': 'import_batch',
                 'batch_id': str(bid),
                 'owner_id': str(oid or ''),
                 'storage_key': str(sk).strip().replace('\\', '/'),
             })
+    if 'import_commit_groups' in tables:
+        grp_cols = table_cols.get('import_commit_groups', set())
+        if 'archived_manifest_key' in grp_cols and 'archived_attachments' in grp_cols:
+            src_map: dict[str, dict[str, Any]] = {}
+            if 'import_sources' in tables:
+                s_cols = table_cols.get('import_sources', set())
+                has_sk = 'source_kind' in s_cols
+                has_ps = 'parent_source_id' in s_cols
+                q_src = (
+                    "SELECT id, owner_id, sha256, byte_size, "
+                    + ("source_kind" if has_sk else "'file'")
+                    + ", "
+                    + ("parent_source_id" if has_ps else "NULL")
+                    + " FROM import_sources"
+                )
+                for sid, soid, ssha, ssz, skind, psrc in conn.execute(q_src).fetchall():
+                    src_map[str(sid)] = {
+                        'owner_id': str(soid or ''),
+                        'sha256': str(ssha or '').strip(),
+                        'byte_size': int(ssz) if ssz is not None else None,
+                        'source_kind': str(skind or 'file'),
+                        'parent_source_id': str(psrc) if psrc else None,
+                    }
+
+            att_db_map: dict[str, dict[str, Any]] = {}
+            if 'import_source_attachments' in tables:
+                for aid, aoid, asid, ask, asha, asz in conn.execute(
+                    "SELECT id, owner_id, source_id, storage_key, sha256, byte_size "
+                    "FROM import_source_attachments"
+                ).fetchall():
+                    att_db_map[str(aid)] = {
+                        'owner_id': str(aoid or ''),
+                        'source_id': str(asid or ''),
+                        'storage_key': str(ask or '').strip().replace('\\', '/'),
+                        'sha256': str(asha or '').strip(),
+                        'byte_size': int(asz) if asz is not None else None,
+                    }
+
+            has_pg = 'parent_commit_group_id' in grp_cols
+            has_sum = 'summary' in grp_cols
+            q_grp = (
+                "SELECT id, owner_id, source_id, status, archived_manifest_key, archived_attachments, "
+                + ("parent_commit_group_id" if has_pg else "NULL")
+                + ", "
+                + ("summary" if has_sum else "NULL")
+                + " FROM import_commit_groups ORDER BY id"
+            )
+            g_rows = conn.execute(q_grp).fetchall()
+            grp_by_id: dict[str, dict[str, Any]] = {}
+            for gid, oid, sid, st, m_key, arc_atts, pgid, summ in g_rows:
+                grp_by_id[str(gid)] = {
+                    'owner_id': str(oid or ''),
+                    'source_id': str(sid or ''),
+                    'status': str(st or ''),
+                    'archived_manifest_key': str(m_key or '').strip().replace('\\', '/'),
+                    'archived_attachments': arc_atts if isinstance(arc_atts, list) else [],
+                    'parent_commit_group_id': str(pgid) if pgid else None,
+                    'summary': summ if isinstance(summ, dict) else {},
+                }
+
+            for gid, ginfo in grp_by_id.items():
+                oid = ginfo['owner_id']
+                sid = ginfo['source_id']
+                m_key = ginfo['archived_manifest_key']
+                arc_atts = ginfo['archived_attachments']
+                pgid = ginfo['parent_commit_group_id']
+                summ = ginfo['summary']
+                sinfo = src_map.get(sid) or {}
+                src_kind = sinfo.get('source_kind') or 'file'
+                if sinfo and sinfo.get('owner_id') != oid:
+                    raise RuntimeError(f'安全阻断：提交组 {gid} 与来源 {sid} 的 owner_id 不一致，拒绝备份。')
+
+                expected_att_source_id = sinfo.get('parent_source_id') if src_kind == 'derived_snapshot' else sid
+                if src_kind == 'derived_snapshot':
+                    p_grp = grp_by_id.get(pgid or '')
+                    if p_grp is None or p_grp['owner_id'] != oid:
+                        raise RuntimeError(f'安全阻断：派生提交组 {gid} 绑定的父提交组缺失或 owner 不一致，拒绝备份。')
+                    if m_key != p_grp['archived_manifest_key']:
+                        raise RuntimeError(f'安全阻断：派生提交组 {gid} 与父提交组归档清单引用不一致，拒绝备份。')
+
+                expected_att_tuples: list[dict[str, Any]] = []
+                for item in arc_atts:
+                    if not isinstance(item, dict) or not item.get('storage_key'):
+                        continue
+                    aid = str(item.get('attachment_id') or '').strip()
+                    isk = str(item['storage_key']).strip().replace('\\', '/')
+                    isha = str(item.get('sha256') or '').strip()
+                    isz = int(item['byte_size']) if item.get('byte_size') is not None else None
+                    if att_db_map:
+                        adb = att_db_map.get(aid)
+                        if adb is None:
+                            raise RuntimeError(f'安全阻断：提交组 {gid} 引用的归档附件 {aid or isk} 在附件表中缺失。')
+                        if adb['owner_id'] != oid or (expected_att_source_id and adb['source_id'] != expected_att_source_id):
+                            raise RuntimeError(f'安全阻断：提交组 {gid} 引用的归档附件 {aid} 归属 owner/source 不匹配。')
+                        if adb['storage_key'] != isk or adb['sha256'] != isha or adb['byte_size'] != isz:
+                            raise RuntimeError(f'安全阻断：提交组 {gid} 引用的归档附件 {aid} 元数据与附件表不一致。')
+                    expected_att_tuples.append({
+                        'attachment_id': aid,
+                        'storage_key': isk,
+                        'sha256': isha,
+                        'byte_size': isz,
+                    })
+                    referenced_vouchers.append({
+                        'kind': 'commit_attachment',
+                        'batch_id': gid,
+                        'owner_id': oid,
+                        'attachment_id': aid,
+                        'storage_key': isk,
+                        'expected_sha256': isha,
+                        'expected_size': isz,
+                    })
+
+                if m_key:
+                    exp_m_sha = str(summ.get('archived_manifest_sha256') or '').strip()
+                    exp_m_size = summ.get('archived_manifest_byte_size')
+                    if not exp_m_sha and src_kind == 'derived_snapshot' and pgid and pgid in grp_by_id:
+                        psumm = grp_by_id[pgid]['summary']
+                        exp_m_sha = str(psumm.get('archived_manifest_sha256') or '').strip()
+                        exp_m_size = psumm.get('archived_manifest_byte_size')
+                    if not exp_m_sha and src_kind == 'package':
+                        exp_m_sha = str(sinfo.get('sha256') or '').strip()
+                        exp_m_size = sinfo.get('byte_size')
+                    referenced_vouchers.append({
+                        'kind': 'commit_manifest',
+                        'batch_id': gid,
+                        'owner_id': oid,
+                        'source_id': expected_att_source_id,
+                        'storage_key': m_key,
+                        'expected_sha256': exp_m_sha,
+                        'expected_size': int(exp_m_size) if exp_m_size is not None else None,
+                        'expected_attachments': expected_att_tuples,
+                    })
 
     baseline = {
         'db_size_bytes': db_size_bytes,
@@ -698,18 +831,62 @@ def run_backup(
     for src, rel in data_source_items:
         _copy_entry(src, f'data_sources/{rel}', 'data_sources')
 
-    # Verify EVERY DB-referenced voucher file in `import_batches.storage_key` is included!
+    # Verify EVERY DB-referenced voucher & M2 archived manifest/attachment is included with exact size & sha256!
+    entry_by_rel = {e['rel_path']: e for e in file_entries}
     missing_vouchers: list[str] = []
+    corrupt_vouchers: list[str] = []
     for ref in referenced_vouchers:
         sk = ref['storage_key']
         _validate_rel_path(sk)
         expected_rel = f'uploads/{sk}'
         if expected_rel not in backed_up_rels:
             missing_vouchers.append(f"{ref['batch_id']}:{sk}")
+            continue
+        exp_sha = ref.get('expected_sha256')
+        exp_size = ref.get('expected_size')
+        entry = entry_by_rel.get(expected_rel)
+        if entry is not None:
+            if ref.get('kind') in {'commit_manifest', 'commit_attachment'}:
+                if not exp_sha or exp_size is None:
+                    corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(missing_expected_hash_or_size)")
+            if exp_size is not None and int(entry.get('size_bytes', -1)) != int(exp_size):
+                corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(size)")
+            if exp_sha and str(entry.get('sha256') or '') != exp_sha:
+                corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(sha256)")
+            if ref.get('kind') == 'commit_manifest':
+                m_file = files_dir / _validate_rel_path(expected_rel)
+                try:
+                    m_obj = json.loads(m_file.read_text(encoding='utf-8'))
+                except Exception:
+                    corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(invalid_json)")
+                else:
+                    exp_sid = str(ref.get('source_id') or '')
+                    if exp_sid and str(m_obj.get('source_id') or '') != exp_sid:
+                        corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(source_id_mismatch)")
+                    m_atts = {
+                        str(a.get('attachment_id') or ''): a
+                        for a in (m_obj.get('attachments') or [])
+                        if isinstance(a, dict)
+                    }
+                    for ea in (ref.get('expected_attachments') or []):
+                        ma = m_atts.get(str(ea.get('attachment_id') or ''))
+                        if (
+                            ma is None
+                            or str(ma.get('storage_key') or '').replace('\\', '/') != str(ea.get('storage_key') or '')
+                            or str(ma.get('sha256') or '') != str(ea.get('sha256') or '')
+                            or int(ma.get('byte_size') or -1) != int(ea.get('byte_size') or -2)
+                        ):
+                            corrupt_vouchers.append(f"{ref['batch_id']}:{sk}(manifest_attachment_mismatch)")
+                            break
     if missing_vouchers:
         preview = ', '.join(missing_vouchers[:10])
         raise RuntimeError(
-            f'安全阻断：数据库 import_batches 引用的凭证文件缺失，拒绝生成不完整备份：{preview}'
+            f'安全阻断：数据库引用的凭证文件缺失（含已归档附件），拒绝生成不完整备份：{preview}'
+        )
+    if corrupt_vouchers:
+        preview = ', '.join(corrupt_vouchers[:10])
+        raise RuntimeError(
+            f'安全阻断：数据库引用的已归档附件大小或指纹不一致，拒绝生成不完整备份：{preview}'
         )
 
     if supplements_file.exists() and supplements_file.is_file():

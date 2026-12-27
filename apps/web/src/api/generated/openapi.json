@@ -5623,6 +5623,484 @@
         }
       }
     },
+    "/api/ingestion/ocr/status": {
+      "get": {
+        "summary": "Api Ingestion Ocr Status",
+        "operationId": "api_ingestion_ocr_status_api_ingestion_ocr_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/packages": {
+      "post": {
+        "summary": "Api Ingestion Create Package",
+        "operationId": "api_ingestion_create_package_api_ingestion_packages_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackageCreateReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/attachments": {
+      "get": {
+        "summary": "Api Ingestion List Attachments",
+        "operationId": "api_ingestion_list_attachments_api_ingestion_sources__source_id__attachments_get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Api Ingestion Upload Attachment",
+        "operationId": "api_ingestion_upload_attachment_api_ingestion_sources__source_id__attachments_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_api_ingestion_upload_attachment_api_ingestion_sources__source_id__attachments_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/attachments/{attachment_id}": {
+      "delete": {
+        "summary": "Api Ingestion Delete Attachment",
+        "operationId": "api_ingestion_delete_attachment_api_ingestion_sources__source_id__attachments__attachment_id__delete",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/attachments/reorder": {
+      "put": {
+        "summary": "Api Ingestion Reorder Attachments",
+        "operationId": "api_ingestion_reorder_attachments_api_ingestion_sources__source_id__attachments_reorder_put",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackageReorderReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/extract": {
+      "post": {
+        "summary": "Api Ingestion Extract Package",
+        "operationId": "api_ingestion_extract_package_api_ingestion_sources__source_id__extract_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/progress": {
+      "get": {
+        "summary": "Api Ingestion Extract Progress",
+        "operationId": "api_ingestion_extract_progress_api_ingestion_sources__source_id__progress_get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/extract/cancel": {
+      "post": {
+        "summary": "Api Ingestion Cancel Extract",
+        "operationId": "api_ingestion_cancel_extract_api_ingestion_sources__source_id__extract_cancel_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/attachments/{attachment_id}/original": {
+      "get": {
+        "summary": "Api Ingestion Get Attachment Original",
+        "operationId": "api_ingestion_get_attachment_original_api_ingestion_sources__source_id__attachments__attachment_id__original_get",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/sources/{source_id}/overlaps/resolve": {
+      "post": {
+        "summary": "Api Ingestion Resolve Overlap",
+        "operationId": "api_ingestion_resolve_overlap_api_ingestion_sources__source_id__overlaps_resolve_post",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OverlapResolutionReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/commit-groups/{group_id}/derive-snapshot": {
+      "post": {
+        "summary": "Api Ingestion Derive Snapshot",
+        "operationId": "api_ingestion_derive_snapshot_api_ingestion_commit_groups__group_id__derive_snapshot_post",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DerivedSnapshotReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/research/jobs/fx-history": {
       "post": {
         "tags": [
@@ -8258,6 +8736,20 @@
         ],
         "title": "Body_api_ingestion_create_source_api_ingestion_sources_post"
       },
+      "Body_api_ingestion_upload_attachment_api_ingestion_sources__source_id__attachments_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_api_ingestion_upload_attachment_api_ingestion_sources__source_id__attachments_post"
+      },
       "Body_api_preview_trade_import_api_position_actions_import_preview_post": {
         "properties": {
           "file": {
@@ -10566,6 +11058,24 @@
         },
         "type": "object",
         "title": "DcaPlanPatchInput"
+      },
+      "DerivedSnapshotReq": {
+        "properties": {
+          "currency_hint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency Hint"
+          }
+        },
+        "type": "object",
+        "title": "DerivedSnapshotReq"
       },
       "DisplayCurrencyAttribution": {
         "properties": {
@@ -14402,6 +14912,87 @@
         ],
         "title": "NewsEvidenceDetail"
       },
+      "OverlapResolutionReq": {
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Candidate Id"
+          },
+          "resolution": {
+            "type": "string",
+            "pattern": "^(same_row|two_trades|uncertain)$",
+            "title": "Resolution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "candidate_id",
+          "resolution"
+        ],
+        "title": "OverlapResolutionReq"
+      },
+      "PackageCreateReq": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "platform_hint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Platform Hint"
+          },
+          "currency_hint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency Hint"
+          }
+        },
+        "type": "object",
+        "title": "PackageCreateReq"
+      },
+      "PackageReorderReq": {
+        "properties": {
+          "attachment_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Attachment Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "attachment_ids"
+        ],
+        "title": "PackageReorderReq"
+      },
       "PerformanceData": {
         "properties": {
           "twr": {
@@ -16711,6 +17302,18 @@
             ],
             "title": "Intent Tag"
           },
+          "source_choice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Choice"
+          },
           "reason": {
             "anyOf": [
               {
@@ -17178,6 +17781,32 @@
               }
             ],
             "title": "Create Account"
+          },
+          "snapshot_currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Currency"
+          },
+          "excluded_row_indices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excluded Row Indices"
           }
         },
         "type": "object",
@@ -17313,6 +17942,32 @@
             "type": "boolean",
             "title": "Seed Opening Cash",
             "default": false
+          },
+          "snapshot_currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Currency"
+          },
+          "excluded_row_indices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excluded Row Indices"
           },
           "row_edits": {
             "anyOf": [

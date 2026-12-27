@@ -245,6 +245,11 @@ export function ImportCenter({
 
   async function handleFileSelect(file?: File) {
     if (!file) return
+    const lowerName = (file.name || '').toLowerCase()
+    if (/\.(png|jpe?g|webp|svg)$/.test(lowerName)) {
+      onNotice('图片账单请使用「导入草稿与核对台」中的图片/扫描包入口（支持本机离线 OCR、原图回看与独立快照提交），请勿同时向旧入口投递。')
+      return
+    }
     const opts: ImportUploadOptions = {
       syncParse: true,
       autoCommit: autoCommitOnUpload,

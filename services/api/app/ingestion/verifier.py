@@ -25,7 +25,7 @@ from typing import Any
 from .dedup import check_cross_file_duplicate
 
 VALID_ROLES = frozenset({'trade', 'verification', 'excluded', 'unresolved'})
-ALLOWED_MODES = frozenset({'record_only', 'position_action', 'ledger'})
+ALLOWED_MODES = frozenset({'record_only', 'position_action', 'ledger', 'manual_snapshot'})
 
 
 def _d(val: Any) -> Decimal | None:
@@ -60,8 +60,15 @@ def compute_preview_digest(
     timezone_spec: str | None,
     timezone_confirmed: bool,
     rows_snapshot: list[dict[str, Any]],
+    manifest_version: int = 0,
+    package_fingerprint: str | None = None,
+    extract_generation: int = 0,
+    overlap_resolutions: dict[str, str] | None = None,
+    snapshot_currency: str | None = None,
+    excluded_row_indices: list[int] | None = None,
+    expected_manual_snapshot_ids: dict[str, str | None] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         'source_id': source_id,
         'version_no': version_no,
         'account_id': selected_account_id,
@@ -87,7 +94,7 @@ def compute_preview_digest(
                 'fee_currency': str(r.get('fee_currency') or '').strip().upper(),
                 'attribution': {
                     key: str((r.get('raw_data') or {}).get(key) or '').strip()
-                    for key in ('related_symbol', 'sub_kind', 'intent_tag')
+                    for key in ('related_symbol', 'sub_kind', 'intent_tag', 'snapshot_as_of', 'source_choice')
                 },
                 'fee_missing': bool(r.get('fee_missing')),
                 'utc': r['occurred_at_utc'].isoformat() if hasattr(r.get('occurred_at_utc'), 'isoformat') else (r.get('occurred_at_utc') or None),
@@ -97,6 +104,20 @@ def compute_preview_digest(
             for r in sorted(rows_snapshot, key=lambda x: int(x.get('row_index') or 0))
         ],
     }
+    if manifest_version or package_fingerprint or extract_generation:
+        payload['manifest_version'] = int(manifest_version or 0)
+        payload['package_fingerprint'] = package_fingerprint or ''
+        payload['extract_generation'] = int(extract_generation or 0)
+    if overlap_resolutions:
+        payload['overlap_resolutions'] = dict(sorted(overlap_resolutions.items()))
+    if snapshot_currency or excluded_row_indices:
+        payload['snapshot_currency'] = str(snapshot_currency or '').strip().upper()
+        payload['excluded_row_indices'] = sorted(int(i) for i in (excluded_row_indices or []))
+    if expected_manual_snapshot_ids is not None:
+        payload['expected_manual_snapshot_ids'] = {
+            str(k).strip().upper(): (str(v) if v is not None else None)
+            for k, v in sorted(expected_manual_snapshot_ids.items())
+        }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return 'sha256:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]
 
@@ -125,6 +146,13 @@ def verify_parse_version(
     has_existing_ledger_events: bool = False,
     ambiguous_columns: list[dict[str, Any]] | None = None,
     extractor_hard_blocks: list[dict[str, Any]] | None = None,
+    manifest_version: int = 0,
+    package_fingerprint: str | None = None,
+    extract_generation: int = 0,
+    overlap_resolutions: dict[str, str] | None = None,
+    snapshot_currency: str | None = None,
+    excluded_row_indices: list[int] | None = None,
+    expected_manual_snapshot_ids: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Run L4 deterministic checks across all rows and compute verdict + digest."""
     hard_blocks: list[dict[str, Any]] = []
@@ -232,7 +260,12 @@ def verify_parse_version(
             msg = f'第 {row_idx} 行缺少交易计价币种'
             row_issues.append(msg)
             hard_blocks.append({'code': 'missing_currency', 'row_index': row_idx, 'message': msg})
-        if kind not in {'BUY', 'SELL', 'DEPOSIT', 'WITHDRAWAL', 'OPENING', 'DIVIDEND', 'FEE', 'FX_CONVERT'}:
+        allowed_kinds = (
+            {'HOLDING_SNAPSHOT'}
+            if eff_mode == 'manual_snapshot'
+            else {'BUY', 'SELL', 'DEPOSIT', 'WITHDRAWAL', 'OPENING', 'DIVIDEND', 'FEE', 'FX_CONVERT'}
+        )
+        if kind not in allowed_kinds:
             msg = f'第 {row_idx} 行交易类型不支持：{kind or "空"}'
             row_issues.append(msg)
             hard_blocks.append({'code': 'invalid_kind', 'row_index': row_idx, 'message': msg})
@@ -552,6 +585,17 @@ def verify_parse_version(
                 'message': f'列映射存在歧义：{amb.get("canonical")} 候选列 [{cands}]，请在手工列映射中确认后再提交。',
             })
 
+    if overlap_resolutions:
+        unresolved_ov = [
+            cid for cid, res in overlap_resolutions.items()
+            if str(res or 'pending').strip().lower() not in {'same_row', 'two_trades'}
+        ]
+        if unresolved_ov and not any(b.get('code') == 'unresolved_image_overlap' for b in hard_blocks):
+            hard_blocks.append({
+                'code': 'unresolved_image_overlap',
+                'message': f'仍有 {len(unresolved_ov)} 处相邻截图重叠候选未决（待裁决或暂不确定），请确认后再提交。',
+            })
+
     # Verdict computation
     if hard_blocks:
         verdict = 'blocked'
@@ -570,6 +614,13 @@ def verify_parse_version(
         timezone_spec=timezone_spec,
         timezone_confirmed=timezone_confirmed,
         rows_snapshot=rows,
+        manifest_version=manifest_version,
+        package_fingerprint=package_fingerprint,
+        extract_generation=extract_generation,
+        overlap_resolutions=overlap_resolutions,
+        snapshot_currency=snapshot_currency,
+        excluded_row_indices=excluded_row_indices,
+        expected_manual_snapshot_ids=expected_manual_snapshot_ids,
     )
 
     return {

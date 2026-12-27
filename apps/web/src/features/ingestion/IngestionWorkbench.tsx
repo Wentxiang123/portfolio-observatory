@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../api'
 import { invalidatePortfolioQueries } from '../../queries'
+import {
+  M2PackageCreatorBar,
+  M2PackageDialogSection,
+  type OverlapCandidate,
+  type PackageAttachment,
+  type RowLocator,
+} from './M2PackagePanel'
 
 type PlatformSuggestion = {
   platform_id: string
@@ -37,7 +44,7 @@ type SourceSummary = {
   active_commit_group_id: string | null
   selected_account_id: string | null
   new_account_spec: { name?: string; platform?: string; currency?: string; confirm_create?: boolean } | null
-  selected_mode: 'record_only' | 'position_action' | 'ledger'
+  selected_mode: 'record_only' | 'position_action' | 'ledger' | 'manual_snapshot'
   timezone_mode: 'auto' | 'manual_override'
   timezone_spec: string | null
   timezone_confirmed: boolean
@@ -63,7 +70,7 @@ type SourceRow = {
   section_name: string
   locator: Record<string, unknown>
   raw_text: string
-  raw_data?: { related_symbol?: string; intent_tag?: string }
+  raw_data?: { related_symbol?: string; intent_tag?: string; snapshot_as_of?: string; source_choice?: string }
   role: 'trade' | 'verification' | 'excluded' | 'unresolved'
   role_reason: string
   included: boolean
@@ -120,6 +127,9 @@ type SourceSection = {
 }
 
 type SourceDetail = SourceSummary & {
+  source_kind?: string
+  attachments?: PackageAttachment[]
+  overlap_candidates?: OverlapCandidate[]
   sections?: SourceSection[]
   notes: string[]
   metadata_summary?: {
@@ -129,6 +139,9 @@ type SourceDetail = SourceSummary & {
     timezone_detection?: { iana?: string | null; offset?: string | null; reasons?: string[] } | null
     detected_platform?: string | null
     experimental_adapter?: boolean
+    statement_kind?: string
+    review_snapshot_currency?: string | null
+    review_excluded_row_indices?: number[]
     [key: string]: unknown
   }
   hard_blocks: Array<{ code: string; row_index?: number; message: string }>
@@ -156,6 +169,7 @@ const VERDICT_LABELS: Record<string, string> = {
 
 const STATUS_LABELS: Record<string, string> = {
   draft: '草稿',
+  extracting: '识别中',
   review: '待核对',
   blocked: '已阻断',
   committed: '已提交',
@@ -207,18 +221,21 @@ export function IngestionWorkbench({
   const [evidenceFilter, setEvidenceFilter] = useState<'actionable' | 'all' | 'trade' | 'verification' | 'excluded' | 'unresolved'>('actionable')
   const [showAllBlocks, setShowAllBlocks] = useState(false)
   const [localError, setLocalError] = useState('')
+  const [highlightedLocator, setHighlightedLocator] = useState<RowLocator | null>(null)
 
   // Review draft state
   const [revAccountId, setRevAccountId] = useState('')
   const [revCreateNew, setRevCreateNew] = useState(false)
   const [revNewName, setRevNewName] = useState('')
   const [revNewCurrency, setRevNewCurrency] = useState('USD')
-  const [revMode, setRevMode] = useState<'record_only' | 'position_action' | 'ledger'>('record_only')
+  const [revMode, setRevMode] = useState<'record_only' | 'position_action' | 'ledger' | 'manual_snapshot'>('record_only')
   const [revTzMode, setRevTzMode] = useState<'auto' | 'manual_override'>('auto')
   const [revTzSpec, setRevTzSpec] = useState('Asia/Shanghai')
   const [revTzConfirmed, setRevTzConfirmed] = useState(false)
   const [metaEdits, setMetaEdits] = useState<Record<number, { related_symbol?: string; intent_tag?: string }>>({})
   const [feeEdits, setFeeEdits] = useState<Record<number, string>>({})
+  const [grossEdits, setGrossEdits] = useState<Record<number, string>>({})
+  const [sourceChoiceEdits, setSourceChoiceEdits] = useState<Record<number, string>>({})
   const [timeEdits, setTimeEdits] = useState<Record<number, string>>({})
   const [includeEdits, setIncludeEdits] = useState<Record<number, boolean>>({})
   const [roleEdits, setRoleEdits] = useState<Record<number, { role: string; included: boolean; reason: string }>>({})
@@ -267,6 +284,8 @@ export function IngestionWorkbench({
     )
     setRevTzConfirmed(Boolean(d.timezone_confirmed))
     setFeeEdits({})
+    setGrossEdits({})
+    setSourceChoiceEdits({})
     setMetaEdits({})
     setTimeEdits({})
     setIncludeEdits({})
@@ -426,6 +445,8 @@ export function IngestionWorkbench({
       const touched = new Set<number>([
         ...Object.keys(metaEdits).map(Number),
         ...Object.keys(feeEdits).map(Number),
+        ...Object.keys(grossEdits).map(Number),
+        ...Object.keys(sourceChoiceEdits).map(Number),
         ...Object.keys(timeEdits).map(Number),
         ...Object.keys(includeEdits).map(Number),
         ...Object.keys(roleEdits).map(Number),
@@ -433,6 +454,8 @@ export function IngestionWorkbench({
       for (const idx of touched) {
         const patch: Record<string, unknown> = { row_index: idx, ...metaEdits[idx] }
         if (idx in feeEdits) patch.fee = feeEdits[idx]
+        if (idx in grossEdits) patch.gross_amount = grossEdits[idx]
+        if (idx in sourceChoiceEdits) patch.source_choice = sourceChoiceEdits[idx]
         if (idx in timeEdits) patch.occurred_at = timeEdits[idx]
         if (idx in includeEdits) patch.included = includeEdits[idx]
         if (idx in roleEdits) {
@@ -448,6 +471,19 @@ export function IngestionWorkbench({
       const effTzConfirmed = extraOpts?.tzConfirmed ?? revTzConfirmed
       const effCreateNew = extraOpts?.createNewAccount ?? revCreateNew
       const effAccountId = extraOpts?.accountId !== undefined ? extraOpts.accountId : revAccountId
+      const selectedAcctObj = (detail.all_accounts ?? detail.account_candidates ?? []).find(
+        (a) => a.id === effAccountId,
+      )
+      const excludedRowIndices =
+        effMode === 'manual_snapshot'
+          ? detail.rows
+              .filter((r) => {
+                const effRole = roleEdits[r.row_index]?.role ?? r.role
+                const effInc = r.row_index in includeEdits ? includeEdits[r.row_index] : (roleEdits[r.row_index]?.included ?? r.included)
+                return !effInc || effRole !== 'trade'
+              })
+              .map((r) => r.row_index)
+          : undefined
       const body: Record<string, unknown> = {
         selected_mode: effMode,
         timezone_mode: effTzMode,
@@ -456,6 +492,12 @@ export function IngestionWorkbench({
         confirm_date_only_cashflows: Boolean(extraOpts?.confirmDateOnlyCashflows),
         exclude_non_trade_cashflows: Boolean(extraOpts?.excludeNonTradeCashflows),
         seed_opening_cash: Boolean(extraOpts?.seedOpeningCash),
+        ...(effMode === 'manual_snapshot'
+          ? {
+              snapshot_currency: selectedAcctObj?.currency || undefined,
+              excluded_row_indices: excludedRowIndices,
+            }
+          : {}),
         row_edits: rowEdits,
       }
       if (effCreateNew) {
@@ -573,6 +615,15 @@ export function IngestionWorkbench({
     setLocalError('')
     try {
       const idem = `ing_${detail.id}_v${detail.latest_version_no}_${detail.preview_digest.slice(-10)}`
+      const selectedAcctObj = (detail.all_accounts ?? detail.account_candidates ?? []).find(
+        (a) => a.id === detail.selected_account_id,
+      )
+      const boundSnapCur = detail.metadata_summary?.review_snapshot_currency || selectedAcctObj?.currency || undefined
+      const boundExclIndices =
+        detail.selected_mode === 'manual_snapshot'
+          ? (detail.metadata_summary?.review_excluded_row_indices ??
+              detail.rows.filter((r) => !r.included || r.role !== 'trade').map((r) => r.row_index))
+          : undefined
       const res = await api<{ ok: boolean; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
         `/ingestion/sources/${encodeURIComponent(detail.id)}/commit`,
         {
@@ -580,15 +631,31 @@ export function IngestionWorkbench({
           preview_digest: detail.preview_digest,
           idempotency_key: idem,
           mode: detail.selected_mode,
+          ...(detail.selected_mode === 'manual_snapshot'
+            ? {
+                account_id: detail.selected_account_id || undefined,
+                snapshot_currency: boundSnapCur,
+                excluded_row_indices: boundExclIndices,
+              }
+            : {}),
         },
       )
-      closeModal(!res.batch_id || !onInspectBatchTrades)
+      const isMixedPkg =
+        detail.source_kind === 'package' &&
+        detail.selected_mode !== 'manual_snapshot' &&
+        (detail.metadata_summary?.statement_kind === 'mixed' ||
+          detail.rows.some((r) => r.kind === 'HOLDING_SNAPSHOT'))
       await sourcesQuery.refetch()
       await invalidatePortfolioQueries(ownerKey)
       await onChanged?.()
       onNotice(res.already_committed ? '该草稿此前已提交，未重复写入。' : `提交成功（新增 ${res.committed_count ?? 0} 条记录）。`)
-      if (res.batch_id && onInspectBatchTrades) {
-        onInspectBatchTrades(res.batch_id)
+      if (isMixedPkg) {
+        await openSource(detail.id)
+      } else {
+        closeModal(!res.batch_id || !onInspectBatchTrades)
+        if (res.batch_id && onInspectBatchTrades) {
+          onInspectBatchTrades(res.batch_id)
+        }
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '提交失败')
@@ -693,7 +760,7 @@ export function IngestionWorkbench({
     ? Boolean(detail?.new_account_spec && detail.new_account_spec.currency === revNewCurrency && detail.new_account_spec.name === revNewName.trim())
     : Boolean(revAccountId && detail?.selected_account_id === revAccountId)
   const canCommit = Boolean(
-    [metaEdits, feeEdits, timeEdits, includeEdits, roleEdits].every(edits => Object.keys(edits).length === 0) &&
+    [metaEdits, feeEdits, grossEdits, sourceChoiceEdits, timeEdits, includeEdits, roleEdits].every(edits => Object.keys(edits).length === 0) &&
     sameAccount && revMode === detail?.selected_mode &&
     detail &&
     ['review', 'draft'].includes(detail.status) &&
@@ -712,6 +779,13 @@ export function IngestionWorkbench({
           刷新草稿
         </button>
       </div>
+
+      <M2PackageCreatorBar
+        onCreated={(sid) => {
+          void sourcesQuery.refetch()
+          void openSource(sid)
+        }}
+      />
 
       <div className="import-source-bar ingestion-upload-bar">
         <label>
@@ -863,6 +937,41 @@ export function IngestionWorkbench({
                 </div>
               )}
 
+              {(detail.source_kind === 'package' || detail.source_kind === 'derived_snapshot') && (
+                <M2PackageDialogSection
+                  sourceId={detail.id}
+                  sourceKind={detail.source_kind}
+                  sourceStatus={detail.status}
+                  activeCommitGroupId={detail.active_commit_group_id}
+                  selectedAccountId={detail.selected_account_id}
+                  selectedMode={detail.selected_mode}
+                  statementKind={detail.metadata_summary?.statement_kind}
+                  snapshotRows={detail.rows
+                    .filter((r) => r.kind === 'HOLDING_SNAPSHOT')
+                    .map((r) => ({
+                      symbol: r.symbol,
+                      trade_currency: r.trade_currency,
+                      quantity: r.quantity,
+                      gross_amount: r.gross_amount,
+                    }))}
+                  attachments={detail.attachments ?? []}
+                  overlapCandidates={detail.overlap_candidates ?? []}
+                  rowLocators={Object.fromEntries(
+                    detail.rows.map((r) => [r.row_index, (r.locator || {}) as RowLocator]),
+                  )}
+                  highlightedLocator={highlightedLocator}
+                  onClearHighlight={() => setHighlightedLocator(null)}
+                  onSyncDetail={() => {
+                    void sourcesQuery.refetch()
+                    void openSource(detail.id)
+                  }}
+                  onOpenDerivedSource={(derivedId) => {
+                    void sourcesQuery.refetch()
+                    void openSource(derivedId)
+                  }}
+                />
+              )}
+
               <div className="ingestion-controls-grid">
                 <label>
                   写入模式
@@ -870,11 +979,12 @@ export function IngestionWorkbench({
                     aria-label="草稿写入模式"
                     disabled={detail.status === 'committed'}
                     value={revMode}
-                    onChange={(e) => setRevMode(e.target.value as 'record_only' | 'position_action' | 'ledger')}
+                    onChange={(e) => setRevMode(e.target.value as 'record_only' | 'position_action' | 'ledger' | 'manual_snapshot')}
                   >
                     <option value="record_only">仅记录交易明细（不改现金/持仓）</option>
                     <option value="position_action">持仓操作（按操作规则变动）</option>
                     <option value="ledger">严格账本（校验完整余额连续性）</option>
+                    <option value="manual_snapshot">持仓快照（独立写入手填持仓，仅选真实账户与单一币种）</option>
                   </select>
                 </label>
                 <label>
@@ -1225,6 +1335,16 @@ export function IngestionWorkbench({
                             </td>
                             <td>
                               <b>{r.symbol || '—'}</b>
+                              {Boolean((r.locator as RowLocator | undefined)?.attachment_id) && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  style={{ display: 'block', fontSize: 11, padding: 0 }}
+                                  onClick={() => setHighlightedLocator(r.locator as RowLocator)}
+                                >
+                                  原图定位
+                                </button>
+                              )}
                               <small>{r.kind || '—'} · {r.trade_currency || '—'}</small>
                               {r.external_ref && <small className="mono">#{r.external_ref}</small>}
                             </td>
@@ -1239,17 +1359,26 @@ export function IngestionWorkbench({
                               ) : (
                                 <small className="negative">待补时刻/时区</small>
                               )}
-                              {detail.status !== 'committed' && r.role === 'trade' && !r.has_explicit_tz && (
+                              {detail.status !== 'committed' && r.role === 'trade' && (!r.has_explicit_tz || r.kind === 'HOLDING_SNAPSHOT') && (
                                 <input
-                                  aria-label={`补充第 ${r.row_index} 行时间`}
-                                  placeholder="ISO时间 如 2026-10-06T10:00:00+08:00"
+                                  aria-label={r.kind === 'HOLDING_SNAPSHOT' ? `第 ${r.row_index} 行快照时点` : `补充第 ${r.row_index} 行时间`}
+                                  placeholder="带时区ISO时间 如 2026-10-06T10:00:00+08:00"
                                   style={{ width: 200, marginTop: 4 }}
-                                  value={timeEdits[r.row_index] ?? ''}
+                                  value={r.row_index in timeEdits ? timeEdits[r.row_index] : (r.kind === 'HOLDING_SNAPSHOT' ? (r.raw_data?.snapshot_as_of ?? r.raw_occurred_at ?? '') : '')}
                                   onChange={(e) => setTimeEdits((prev) => ({ ...prev, [r.row_index]: e.target.value }))}
                                 />
                               )}
                             </td>
                             <td className="mono">{r.quantity ?? '—'} × {r.price ?? '—'}
+                              {detail.status !== 'committed' && r.kind === 'HOLDING_SNAPSHOT' && (
+                                <input
+                                  aria-label={`第 ${r.row_index} 行快照市值`}
+                                  placeholder="快照市值"
+                                  style={{ width: 106, display: 'block', marginTop: 4 }}
+                                  value={r.row_index in grossEdits ? grossEdits[r.row_index] : (r.gross_amount ?? '')}
+                                  onChange={(e) => setGrossEdits((prev) => ({ ...prev, [r.row_index]: e.target.value }))}
+                                />
+                              )}
                               {r.role === 'trade' && ['BUY', 'SELL', 'DIVIDEND', 'FEE'].includes(r.kind) && (() => {
                                 const linked = ['DIVIDEND', 'FEE'].includes(r.kind)
                                 const field = linked ? 'related_symbol' : 'intent_tag'
@@ -1265,7 +1394,18 @@ export function IngestionWorkbench({
                               })()}
                             </td>
                             <td>
-                              {detail.status !== 'committed' && r.role === 'trade' ? (
+                              {detail.status !== 'committed' && r.kind === 'HOLDING_SNAPSHOT' ? (
+                                <select
+                                  aria-label={`第 ${r.row_index} 行来源选择`}
+                                  style={{ width: 112 }}
+                                  value={r.row_index in sourceChoiceEdits ? sourceChoiceEdits[r.row_index] : (r.raw_data?.source_choice ?? '')}
+                                  onChange={(e) => setSourceChoiceEdits((prev) => ({ ...prev, [r.row_index]: e.target.value }))}
+                                >
+                                  <option value="">来源：默认</option>
+                                  <option value="manual">以手填快照为准</option>
+                                  <option value="ledger">以账本持仓为准</option>
+                                </select>
+                              ) : detail.status !== 'committed' && r.role === 'trade' ? (
                                 <input
                                   aria-label={`第 ${r.row_index} 行费用`}
                                   placeholder={r.fee_missing ? '缺失（留空不作0）' : '0'}
