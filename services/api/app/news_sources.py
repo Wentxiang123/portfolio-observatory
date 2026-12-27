@@ -1935,13 +1935,51 @@ def refresh_cn_fund_disclosures(
     final_cov_to_iso: str | None = None
 
     with Session.begin() as s:
+        # Batch-load existing earliest published_at per (external_id, announcement_date_bj)
+        # so replays before/across 16:00 BJ reuse the original first-seen timestamp without N+1 queries,
+        # while remaining compatible with legacy rows and preserving genuine revisions (title/summary/date change).
+        ext_ids = sorted({str(rec['external_id']) for rec in dedup_records if rec.get('external_id')})
+        existing_pub_by_ext_date: dict[tuple[str, str], datetime] = {}
+        if ext_ids:
+            existing_rows = s.execute(
+                select(
+                    db.NewsItem.external_id,
+                    db.NewsItem.published_at,
+                    db.NewsItem.evidence_locator,
+                    db.NewsItem.content_version,
+                )
+                .where(
+                    db.NewsItem.source == 'fundf10_cn',
+                    db.NewsItem.external_id.in_(ext_ids),
+                )
+                .order_by(db.NewsItem.external_id.asc(), db.NewsItem.content_version.asc())
+            ).all()
+            for ex_ext_id, ex_pub_at, ex_loc, _ex_cv in existing_rows:
+                if ex_pub_at is None:
+                    continue
+                pub_utc = (
+                    ex_pub_at.astimezone(timezone.utc)
+                    if ex_pub_at.tzinfo is not None
+                    else ex_pub_at.replace(tzinfo=timezone.utc)
+                )
+                loc_date = str(ex_loc.get('date') or '').strip() if isinstance(ex_loc, dict) else ''
+                if not loc_date:
+                    loc_date = pub_utc.astimezone(BJ_TZ).date().isoformat()
+                key = (str(ex_ext_id), loc_date)
+                if key not in existing_pub_by_ext_date:
+                    existing_pub_by_ext_date[key] = pub_utc
+
         for rec in dedup_records:
             pub_d, is_anom = _parse_sane_cn_fund_date(rec['date_str'], today_bj=today_bj)
             if is_anom or pub_d is None:
                 continue
-            pub_dt = datetime.combine(pub_d, time(16, 0), tzinfo=BJ_TZ).astimezone(timezone.utc)
-            if pub_dt > stamp:
-                pub_dt = stamp
+            existing_pub = existing_pub_by_ext_date.get((str(rec['external_id']), pub_d.isoformat()))
+            if existing_pub is not None:
+                pub_dt = existing_pub
+            else:
+                pub_dt = datetime.combine(pub_d, time(16, 0), tzinfo=BJ_TZ).astimezone(timezone.utc)
+                if pub_dt > stamp:
+                    pub_dt = stamp
             cat = rec['category']
             if cat not in cats_seen:
                 cats_seen.append(cat)

@@ -1587,6 +1587,74 @@ def test_10_cn_fund_external_id_stable_no_row_index_and_cross_page_dedup(owner):
     assert res2.deduplicated_items == 2
 
 
+def test_10b_cn_fund_replay_before_and_across_1600_bj_preserves_first_timestamp_and_real_revisions(
+    owner, monkeypatch
+):
+    code = f'{int(uuid4().hex[:5], 16) % 899999 + 100000:06d}'
+    ann_day = date(2026, 12, 28)
+    ann_day_str = ann_day.isoformat()
+    old_str = (ann_day - timedelta(days=95)).isoformat()
+
+    t_morning_1 = datetime(2026, 12, 28, 10, 5, 0, tzinfo=ns.BJ_TZ).astimezone(timezone.utc)
+    t_morning_2 = datetime(2026, 12, 28, 10, 15, 0, tzinfo=ns.BJ_TZ).astimezone(timezone.utc)
+    t_after_16 = datetime(2026, 12, 28, 18, 30, 0, tzinfo=ns.BJ_TZ).astimezone(timezone.utc)
+    t_revision = datetime(2026, 12, 28, 18, 45, 0, tzinfo=ns.BJ_TZ).astimezone(timezone.utc)
+    cur_clock = {'now': t_morning_1}
+    monkeypatch.setattr(ns, 'now', lambda: cur_clock['now'])
+
+    with db.Session.begin() as s:
+        _seed_manual_holding_and_profile(
+            s,
+            owner_id=owner,
+            symbol=code,
+            market='FUND_CN',
+            currency='CNY',
+            asset_type='fund',
+            display_name='Clock Replay Fund',
+        )
+
+    title_state = {'title': f'关于{code}暂停大额申购公告'}
+
+    def _fetch_single(_c: str, page_idx: int) -> str:
+        return json.dumps({
+            'TotalCount': 2,
+            'Data': [
+                {
+                    'ID': f'CLK_{code}',
+                    'TITLE': title_state['title'],
+                    'PUBLISHDATE': ann_day_str,
+                    'URL': f'https://fundf10.eastmoney.com/ann_clk_{code}.html',
+                },
+                {
+                    'ID': f'CLK_OLD_{code}',
+                    'TITLE': f'关于{code}季度报告',
+                    'PUBLISHDATE': old_str,
+                    'URL': f'https://fundf10.eastmoney.com/ann_clk_old_{code}.html',
+                },
+            ],
+        })
+
+    # 1. First run at 10:05 BJ (before 16:00 BJ) -> clamps today's published_at to 10:05 BJ
+    r1 = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
+    assert r1.ok is True and r1.ingested_items == 2 and r1.deduplicated_items == 0
+
+    # 2. Replay at 10:15 BJ (still before 16:00 BJ) -> MUST reuse 10:05 BJ, 0 new items!
+    cur_clock['now'] = t_morning_2
+    r2 = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
+    assert r2.ok is True and r2.ingested_items == 0 and r2.deduplicated_items == 2
+
+    # 3. Replay at 18:30 BJ (crossing 16:00 BJ!) -> MUST still reuse 10:05 BJ, 0 new items!
+    cur_clock['now'] = t_after_16
+    r3 = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
+    assert r3.ok is True and r3.ingested_items == 0 and r3.deduplicated_items == 2
+
+    # 4. Genuine title revision at 18:45 BJ -> MUST still create a real revision!
+    cur_clock['now'] = t_revision
+    title_state['title'] = f'关于{code}暂停大额申购公告（更正版）'
+    r4 = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
+    assert r4.ok is True and r4.ingested_items == 1 and r4.deduplicated_items == 1
+
+
 # ---------------------------------------------------------------------------
 # ⑪ Regression: Same-published_at 253 EUR events pagination (no 200 cap, exact live relevance order)
 # ---------------------------------------------------------------------------
