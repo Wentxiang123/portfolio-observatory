@@ -612,6 +612,11 @@ elif mode == 'foreign_fee':
   await expect(behaviorSection.getByRole('status')).toContainText('HKD 80')
   await expect(behaviorSection.getByRole('status')).toContainText('无法可靠折算')
   await expect(behaviorSection.locator('.period-metric-tile', { hasText: '区间交易费用' }).locator('b')).toHaveText('—')
+  // A suspended tab may miss the midnight timer. On resume, fetch the server's Beijing date again.
+  await page.clock.setFixedTime(new Date(Date.now() + 86_400_000))
+  const refreshedScopes = page.waitForResponse('**/api/analytics/scopes')
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  expect((await refreshedScopes).ok()).toBe(true)
   expect(dashboardRequests).toBe(0)
 })
 

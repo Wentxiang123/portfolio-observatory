@@ -397,6 +397,7 @@ export function AnalyticsPeriodReview({
   }, [fallbackDate.iso, scopes?.today_bj])
 
   // Refresh server Beijing date boundary automatically if browser crosses Beijing midnight
+  const refetchScopes = scopesQuery.refetch
   const lastBjDateRef = useRef<string>('')
   useEffect(() => {
     const getClientBjDate = () => {
@@ -411,17 +412,29 @@ export function AnalyticsPeriodReview({
         return ''
       }
     }
-    lastBjDateRef.current = getClientBjDate()
-    const timer = window.setInterval(() => {
+    if (!lastBjDateRef.current) {
+      lastBjDateRef.current = getClientBjDate()
+    }
+    const checkRollover = () => {
       const curBj = getClientBjDate()
       if (curBj && lastBjDateRef.current && curBj !== lastBjDateRef.current) {
         lastBjDateRef.current = curBj
-        void scopesQuery.refetch()
+        void refetchScopes()
         setRefreshNonce((n) => n + 1)
       }
-    }, 30_000)
-    return () => window.clearInterval(timer)
-  }, [scopesQuery])
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        checkRollover()
+      }
+    }
+    const timer = window.setInterval(checkRollover, 30_000)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [refetchScopes])
 
   const activeMonth = useMemo(() => {
     const raw =
