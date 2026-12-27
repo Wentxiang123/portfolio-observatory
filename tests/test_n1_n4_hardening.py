@@ -1648,6 +1648,21 @@ def test_10b_cn_fund_replay_before_and_across_1600_bj_preserves_first_timestamp_
     r3 = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
     assert r3.ok is True and r3.ingested_items == 0 and r3.deduplicated_items == 2
 
+    # 3b. Legacy row compatibility (evidence_locator without 'date') -> still reuses 10:05 BJ!
+    with db.Session.begin() as s:
+        legacy_row = (
+            s.query(db.NewsItem)
+            .filter(
+                db.NewsItem.source == 'fundf10_cn',
+                db.NewsItem.external_id.contains(f'CLK_{code}'),
+            )
+            .first()
+        )
+        assert legacy_row is not None
+        legacy_row.evidence_locator = {'fund_code': code, 'category': 'purchase_limit'}
+    r3b = ns.refresh_cn_fund_disclosures(owner, code, fetch_raw_fn=_fetch_single)
+    assert r3b.ok is True and r3b.ingested_items == 0 and r3b.deduplicated_items == 2
+
     # 4. Genuine title revision at 18:45 BJ -> MUST still create a real revision!
     cur_clock['now'] = t_revision
     title_state['title'] = f'关于{code}暂停大额申购公告（更正版）'
