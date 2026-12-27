@@ -2485,6 +2485,29 @@ export interface components {
             /** Mode */
             mode: string;
         };
+        /** BackfillDraftClue */
+        BackfillDraftClue: {
+            /** Source Id */
+            source_id: string;
+            /** Filename */
+            filename: string;
+            /** Status */
+            status: string;
+            /**
+             * Platform Display
+             * @default
+             */
+            platform_display: string;
+            /** Currency Hint */
+            currency_hint?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /**
+             * Note
+             * @default 存在待核对导入草稿（仅供参考，不代表其直接导致当前缺口）
+             */
+            note: string;
+        };
         /** BackfillEnqueueRequest */
         BackfillEnqueueRequest: {
             /**
@@ -2505,11 +2528,6 @@ export interface components {
              */
             include_trial: boolean;
             /**
-             * Chunk Days
-             * @default 31
-             */
-            chunk_days: number;
-            /**
              * Force
              * @default false
              */
@@ -2524,6 +2542,17 @@ export interface components {
              * @default true
              */
             fetch_prices: boolean;
+            /**
+             * Chunk Days
+             * @default 31
+             */
+            chunk_days: number;
+            /** Confirmed Input Version */
+            confirmed_input_version?: string | null;
+            /** Confirmed Target Evidence Version */
+            confirmed_target_evidence_version?: string | null;
+            /** Confirmation Token */
+            confirmation_token?: string | null;
         };
         /** BackfillInventoryCounts */
         BackfillInventoryCounts: {
@@ -2582,6 +2611,21 @@ export interface components {
              * @default true
              */
             include_trial: boolean;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /**
+             * Allow Overwrite Invalidated Fine
+             * @default false
+             */
+            allow_overwrite_invalidated_fine: boolean;
+            /**
+             * Fetch Prices
+             * @default true
+             */
+            fetch_prices: boolean;
         };
         /** BackfillPreviewResponse */
         BackfillPreviewResponse: {
@@ -2603,8 +2647,34 @@ export interface components {
             from: string;
             /** To */
             to: string;
+            /** As Of Bj */
+            as_of_bj?: string | null;
+            /** Today Bj */
+            today_bj?: string | null;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /**
+             * Allow Overwrite Invalidated Fine
+             * @default false
+             */
+            allow_overwrite_invalidated_fine: boolean;
+            /**
+             * Fetch Prices
+             * @default true
+             */
+            fetch_prices: boolean;
             /** Input Version */
             input_version: string;
+            /**
+             * Target Evidence Version
+             * @default
+             */
+            target_evidence_version: string;
+            /** Confirmation Token */
+            confirmation_token?: string | null;
             /** Ledger Version */
             ledger_version?: number | null;
             /**
@@ -2627,11 +2697,64 @@ export interface components {
             recalc_marks?: {
                 [key: string]: unknown;
             }[];
+            /** Day States */
+            day_states?: {
+                [key: string]: string;
+            };
+            /** Draft Clues */
+            draft_clues?: components["schemas"]["BackfillDraftClue"][];
+            /** Checklist Items */
+            checklist_items?: string[];
             trial_summary?: components["schemas"]["BackfillTrialSummary"] | null;
+            /** Trial Problem Days */
+            trial_problem_days?: components["schemas"]["BackfillTrialProblemDay"][];
+            /**
+             * Trial Problem Days Total
+             * @default 0
+             */
+            trial_problem_days_total: number;
+            /**
+             * Trial Problem Days Truncated
+             * @default false
+             */
+            trial_problem_days_truncated: boolean;
+            /** Backfillable From */
+            backfillable_from?: string | null;
+            /** Backfillable To */
+            backfillable_to?: string | null;
+            /**
+             * Backfillable Days
+             * @default 0
+             */
+            backfillable_days: number;
             /** Overlap Diffs */
             overlap_diffs?: components["schemas"]["BackfillOverlapDiff"][];
             /** Fx Warnings */
             fx_warnings?: string[];
+        };
+        /** BackfillTrialProblemDay */
+        BackfillTrialProblemDay: {
+            /** Date */
+            date: string;
+            /**
+             * Day Phase
+             * @default historical
+             * @enum {string}
+             */
+            day_phase: "historical" | "today" | "future";
+            /** Status */
+            status: string;
+            /** Issue Type */
+            issue_type: string;
+            /** Missing Symbols */
+            missing_symbols?: string[];
+            /**
+             * Can Backfill
+             * @default false
+             */
+            can_backfill: boolean;
+            /** Reasons */
+            reasons?: string[];
         };
         /** BackfillTrialSummary */
         BackfillTrialSummary: {
@@ -3468,6 +3591,10 @@ export interface components {
         };
         /** CoverageData */
         CoverageData: {
+            /** As Of Bj */
+            as_of_bj?: string | null;
+            /** Today Bj */
+            today_bj?: string | null;
             /** First Covered Date */
             first_covered_date?: string | null;
             /** Last Covered Date */
@@ -3480,6 +3607,14 @@ export interface components {
             stale_dates?: string[];
             /** Missing Symbols */
             missing_symbols?: string[];
+            /** Historical Gap Dates */
+            historical_gap_dates?: string[];
+            /** Today Pending Dates */
+            today_pending_dates?: string[];
+            /** Today Anomaly Dates */
+            today_anomaly_dates?: string[];
+            /** Future Excluded Dates */
+            future_excluded_dates?: string[];
             /** Gaps */
             gaps?: components["schemas"]["CoverageGap"][];
             /** Metrics */
@@ -3495,6 +3630,16 @@ export interface components {
             reasons?: string[];
             /** Missing Symbols */
             missing_symbols?: string[];
+            /**
+             * Day Phase
+             * @default historical
+             * @enum {string}
+             */
+            day_phase: "historical" | "today" | "future";
+            /** Settlement State */
+            settlement_state?: ("settled" | "intraday" | "pending_publish" | "market_closed" | "anomaly" | "unknown") | null;
+            /** Evidence Codes */
+            evidence_codes?: string[];
         };
         /** CoverageResponse */
         CoverageResponse: {
@@ -3549,6 +3694,10 @@ export interface components {
             warnings?: string[];
             /** Evidence Refs */
             evidence_refs?: components["schemas"]["EvidenceRef"][];
+            /** As Of Bj */
+            as_of_bj?: string | null;
+            /** Today Bj */
+            today_bj?: string | null;
             data: components["schemas"]["CoverageData"];
         };
         /** CoverageSummary */

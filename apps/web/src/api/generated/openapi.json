@@ -6820,6 +6820,61 @@
         ],
         "title": "B3ReadSwitchReq"
       },
+      "BackfillDraftClue": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "title": "Source Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "platform_display": {
+            "type": "string",
+            "title": "Platform Display",
+            "default": ""
+          },
+          "currency_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency Hint"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": "存在待核对导入草稿（仅供参考，不代表其直接导致当前缺口）"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_id",
+          "filename",
+          "status"
+        ],
+        "title": "BackfillDraftClue"
+      },
       "BackfillEnqueueRequest": {
         "properties": {
           "from": {
@@ -6841,13 +6896,6 @@
             "title": "Include Trial",
             "default": true
           },
-          "chunk_days": {
-            "type": "integer",
-            "maximum": 31.0,
-            "minimum": 1.0,
-            "title": "Chunk Days",
-            "default": 31
-          },
           "force": {
             "type": "boolean",
             "title": "Force",
@@ -6862,6 +6910,49 @@
             "type": "boolean",
             "title": "Fetch Prices",
             "default": true
+          },
+          "chunk_days": {
+            "type": "integer",
+            "maximum": 31.0,
+            "minimum": 1.0,
+            "title": "Chunk Days",
+            "default": 31
+          },
+          "confirmed_input_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed Input Version"
+          },
+          "confirmed_target_evidence_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed Target Evidence Version"
+          },
+          "confirmation_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Token"
           }
         },
         "additionalProperties": false,
@@ -7009,6 +7100,21 @@
             "type": "boolean",
             "title": "Include Trial",
             "default": true
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          },
+          "allow_overwrite_invalidated_fine": {
+            "type": "boolean",
+            "title": "Allow Overwrite Invalidated Fine",
+            "default": false
+          },
+          "fetch_prices": {
+            "type": "boolean",
+            "title": "Fetch Prices",
+            "default": true
           }
         },
         "additionalProperties": false,
@@ -7046,9 +7152,62 @@
             "type": "string",
             "title": "To"
           },
+          "as_of_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of Bj"
+          },
+          "today_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Bj"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          },
+          "allow_overwrite_invalidated_fine": {
+            "type": "boolean",
+            "title": "Allow Overwrite Invalidated Fine",
+            "default": false
+          },
+          "fetch_prices": {
+            "type": "boolean",
+            "title": "Fetch Prices",
+            "default": true
+          },
           "input_version": {
             "type": "string",
             "title": "Input Version"
+          },
+          "target_evidence_version": {
+            "type": "string",
+            "title": "Target Evidence Version",
+            "default": ""
+          },
+          "confirmation_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Token"
           },
           "ledger_version": {
             "anyOf": [
@@ -7109,6 +7268,27 @@
             "type": "array",
             "title": "Recalc Marks"
           },
+          "day_states": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Day States"
+          },
+          "draft_clues": {
+            "items": {
+              "$ref": "#/components/schemas/BackfillDraftClue"
+            },
+            "type": "array",
+            "title": "Draft Clues"
+          },
+          "checklist_items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Checklist Items"
+          },
           "trial_summary": {
             "anyOf": [
               {
@@ -7118,6 +7298,50 @@
                 "type": "null"
               }
             ]
+          },
+          "trial_problem_days": {
+            "items": {
+              "$ref": "#/components/schemas/BackfillTrialProblemDay"
+            },
+            "type": "array",
+            "title": "Trial Problem Days"
+          },
+          "trial_problem_days_total": {
+            "type": "integer",
+            "title": "Trial Problem Days Total",
+            "default": 0
+          },
+          "trial_problem_days_truncated": {
+            "type": "boolean",
+            "title": "Trial Problem Days Truncated",
+            "default": false
+          },
+          "backfillable_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backfillable From"
+          },
+          "backfillable_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backfillable To"
+          },
+          "backfillable_days": {
+            "type": "integer",
+            "title": "Backfillable Days",
+            "default": 0
           },
           "overlap_diffs": {
             "items": {
@@ -7144,6 +7368,58 @@
           "affected_days"
         ],
         "title": "BackfillPreviewResponse"
+      },
+      "BackfillTrialProblemDay": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "title": "Date"
+          },
+          "day_phase": {
+            "type": "string",
+            "enum": [
+              "historical",
+              "today",
+              "future"
+            ],
+            "title": "Day Phase",
+            "default": "historical"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "issue_type": {
+            "type": "string",
+            "title": "Issue Type"
+          },
+          "missing_symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Symbols"
+          },
+          "can_backfill": {
+            "type": "boolean",
+            "title": "Can Backfill",
+            "default": false
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "status",
+          "issue_type"
+        ],
+        "title": "BackfillTrialProblemDay"
       },
       "BackfillTrialSummary": {
         "properties": {
@@ -9199,6 +9475,28 @@
       },
       "CoverageData": {
         "properties": {
+          "as_of_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of Bj"
+          },
+          "today_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Bj"
+          },
           "first_covered_date": {
             "anyOf": [
               {
@@ -9249,6 +9547,34 @@
             "type": "array",
             "title": "Missing Symbols"
           },
+          "historical_gap_dates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Historical Gap Dates"
+          },
+          "today_pending_dates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Today Pending Dates"
+          },
+          "today_anomaly_dates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Today Anomaly Dates"
+          },
+          "future_excluded_dates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Future Excluded Dates"
+          },
           "gaps": {
             "items": {
               "$ref": "#/components/schemas/CoverageGap"
@@ -9290,6 +9616,42 @@
             },
             "type": "array",
             "title": "Missing Symbols"
+          },
+          "day_phase": {
+            "type": "string",
+            "enum": [
+              "historical",
+              "today",
+              "future"
+            ],
+            "title": "Day Phase",
+            "default": "historical"
+          },
+          "settlement_state": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "settled",
+                  "intraday",
+                  "pending_publish",
+                  "market_closed",
+                  "anomaly",
+                  "unknown"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settlement State"
+          },
+          "evidence_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Evidence Codes"
           }
         },
         "type": "object",
@@ -9397,6 +9759,28 @@
             },
             "type": "array",
             "title": "Evidence Refs"
+          },
+          "as_of_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of Bj"
+          },
+          "today_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Bj"
           },
           "data": {
             "$ref": "#/components/schemas/CoverageData"

@@ -248,6 +248,9 @@ def analytics_backfill_preview(body: BackfillPreviewRequest) -> BackfillPreviewR
             date_from=body.date_from,
             date_to=body.date_to,
             include_trial=body.include_trial,
+            force=body.force,
+            allow_overwrite_invalidated_fine=body.allow_overwrite_invalidated_fine,
+            fetch_prices=body.fetch_prices,
         )
         return BackfillPreviewResponse.model_validate(res)
     except (HTTPException, OperationalError, SATimeoutError):
@@ -271,6 +274,9 @@ def analytics_backfill_enqueue(body: BackfillEnqueueRequest):
             force=body.force,
             allow_overwrite_invalidated_fine=body.allow_overwrite_invalidated_fine,
             fetch_prices=body.fetch_prices,
+            confirmed_input_version=body.confirmed_input_version,
+            confirmed_target_evidence_version=body.confirmed_target_evidence_version,
+            confirmation_token=body.confirmation_token,
         )
     except ProgrammingError as exc:
         _raise_if_missing_table(exc)

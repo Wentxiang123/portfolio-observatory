@@ -1,7 +1,17 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiError } from './api'
 import type { components } from './api/generated/schema'
+import {
+  computeBackfillPostVerifyDiff,
+  DAY_PHASE_LABELS,
+  defaultBackfillRange,
+  describeRiskMetricsDisplay,
+  formatEvidenceCode,
+  formatPerformanceUnavailableReason,
+  SETTLEMENT_STATE_LABELS,
+  type BackfillSnapshotBaseline,
+} from './analyticsReviewModel'
 import { formatFlexibleNumber } from './holdings'
 import {
   computeAvailableContiguousSegments,
@@ -305,26 +315,39 @@ export function AnalyticsPeriodReview({
   const [scopeEpoch, setScopeEpoch] = useState(0)
   const [refreshNonce, setRefreshNonce] = useState(0)
   const trialSeqRef = useRef(0)
+  const gapPanelRef = useRef<HTMLElement | null>(null)
   const [backfillState, setBackfillState] = useState<{
     contextKey: string
     trialId: number
+    diagnosis: BackfillPreviewResponse | null
+    diagnosisLoading: boolean
     preview: BackfillPreviewResponse | null
     previewLoading: boolean
     enqueueLoading: boolean
-    consentTrialId: number | null
+    backfillFrom: string
+    backfillTo: string
+    fetchPrices: boolean
+    allowOverwriteInvalidatedFine: boolean
     error: string
     jobScopeKey: string
     jobId: string | null
+    postVerifyBaseline: BackfillSnapshotBaseline | null
   }>({
     contextKey: '',
     trialId: 0,
+    diagnosis: null,
+    diagnosisLoading: false,
     preview: null,
     previewLoading: false,
     enqueueLoading: false,
-    consentTrialId: null,
+    backfillFrom: '',
+    backfillTo: '',
+    fetchPrices: true,
+    allowOverwriteInvalidatedFine: false,
     error: '',
     jobScopeKey: '',
     jobId: null,
+    postVerifyBaseline: null,
   })
   const bumpScopeEpoch = () => setScopeEpoch((n) => n + 1)
   const [drilldownState, setDrilldownState] = useState<{
@@ -372,6 +395,33 @@ export function AnalyticsPeriodReview({
     const raw = scopes?.today_bj
     return raw && ISO_DATE_RE.test(raw) ? raw : fallbackDate.iso
   }, [fallbackDate.iso, scopes?.today_bj])
+
+  // Refresh server Beijing date boundary automatically if browser crosses Beijing midnight
+  const lastBjDateRef = useRef<string>('')
+  useEffect(() => {
+    const getClientBjDate = () => {
+      try {
+        return new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date())
+      } catch {
+        return ''
+      }
+    }
+    lastBjDateRef.current = getClientBjDate()
+    const timer = window.setInterval(() => {
+      const curBj = getClientBjDate()
+      if (curBj && lastBjDateRef.current && curBj !== lastBjDateRef.current) {
+        lastBjDateRef.current = curBj
+        void scopesQuery.refetch()
+        setRefreshNonce((n) => n + 1)
+      }
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [scopesQuery])
 
   const activeMonth = useMemo(() => {
     const raw =
@@ -542,9 +592,10 @@ export function AnalyticsPeriodReview({
     setRefreshNonce((n) => n + 1)
     setBackfillState((prev) => ({
       ...prev,
+      diagnosis: null,
+      diagnosisLoading: false,
       preview: null,
       previewLoading: false,
-      consentTrialId: null,
       error: '',
     }))
     void scopesQuery.refetch()
@@ -564,24 +615,81 @@ export function AnalyticsPeriodReview({
     },
   })
 
+  const effectiveTodayBj = coverage?.today_bj ?? coverage?.data.today_bj ?? todayBj
+  const defaultBfBounds = useMemo(
+    () =>
+      defaultBackfillRange({
+        rangeFrom: bounds.from,
+        rangeTo: bounds.to,
+        todayBj: effectiveTodayBj,
+        todayPendingDates: coverage?.data.today_pending_dates ?? [],
+      }),
+    [bounds.from, bounds.to, coverage?.data.today_pending_dates, effectiveTodayBj],
+  )
+  const backfillDiagnosis = isCurrentBackfillContext ? backfillState.diagnosis : null
+  const diagnosisLoading = isCurrentBackfillContext && backfillState.diagnosisLoading
   const backfillPreview = isCurrentBackfillContext ? backfillState.preview : null
   const previewLoading = isCurrentBackfillContext && backfillState.previewLoading
   const enqueueLoading = isCurrentBackfillContext && backfillState.enqueueLoading
   const backfillError = isCurrentBackfillContext ? backfillState.error : ''
   const backfillJob = backfillJobQuery.data ?? null
-  const allowOverwriteInvalidatedFine =
-    isCurrentBackfillContext &&
-    backfillPreview !== null &&
-    backfillState.trialId > 0 &&
-    backfillState.consentTrialId === backfillState.trialId
+  const backfillFrom =
+    isCurrentBackfillContext && backfillState.backfillFrom
+      ? backfillState.backfillFrom
+      : backfillDiagnosis?.backfillable_from || defaultBfBounds.from
+  const backfillTo =
+    isCurrentBackfillContext && backfillState.backfillTo
+      ? backfillState.backfillTo
+      : backfillDiagnosis?.backfillable_to || defaultBfBounds.to
+  const fetchPricesOpt = isCurrentBackfillContext ? backfillState.fetchPrices : true
+  const allowOverwriteInvalidatedFine = isCurrentBackfillContext
+    ? backfillState.allowOverwriteInvalidatedFine
+    : false
   const hasInvalidatedFineCandidates = Boolean(
-    backfillPreview &&
+    (backfillPreview &&
       (backfillPreview.counts.stale > 0 ||
-        backfillPreview.overlap_diffs.some((d) => d.old_granularity !== 'daily_close')),
+        backfillPreview.overlap_diffs.some((d) => d.old_granularity !== 'daily_close'))) ||
+      (backfillDiagnosis && backfillDiagnosis.counts.stale > 0),
+  )
+  const isTrialConfirmedForCurrentOptions = Boolean(
+    backfillPreview &&
+      backfillPreview.confirmation_token &&
+      backfillPreview.from === backfillFrom &&
+      backfillPreview.to === backfillTo &&
+      Boolean(backfillPreview.fetch_prices) === fetchPricesOpt &&
+      Boolean(backfillPreview.allow_overwrite_invalidated_fine) === allowOverwriteInvalidatedFine,
   )
 
-  const handlePreviewBackfill = async () => {
-    if (!isRangeValid || bounds.to > todayBj) return
+  const updateBackfillOption = (patch: {
+    backfillFrom?: string
+    backfillTo?: string
+    fetchPrices?: boolean
+    allowOverwriteInvalidatedFine?: boolean
+  }) => {
+    const ctxKey = backfillContextKey
+    setBackfillState((prev) => {
+      const same = prev.contextKey === ctxKey
+      return {
+        ...prev,
+        contextKey: ctxKey,
+        diagnosis: same ? prev.diagnosis : null,
+        diagnosisLoading: false,
+        // Changing any option invalidates previous trial confirmation immediately
+        preview: null,
+        previewLoading: false,
+        enqueueLoading: false,
+        backfillFrom: patch.backfillFrom ?? (same && prev.backfillFrom ? prev.backfillFrom : backfillFrom),
+        backfillTo: patch.backfillTo ?? (same && prev.backfillTo ? prev.backfillTo : backfillTo),
+        fetchPrices: patch.fetchPrices ?? (same ? prev.fetchPrices : true),
+        allowOverwriteInvalidatedFine:
+          patch.allowOverwriteInvalidatedFine ?? (same ? prev.allowOverwriteInvalidatedFine : false),
+        error: '',
+      }
+    })
+  }
+
+  const handleDiagnoseGaps = async () => {
+    if (!isRangeValid || bounds.to > effectiveTodayBj) return
     const ctxKey = backfillContextKey
     trialSeqRef.current += 1
     const nextTrialId = trialSeqRef.current
@@ -589,10 +697,16 @@ export function AnalyticsPeriodReview({
       ...prev,
       contextKey: ctxKey,
       trialId: nextTrialId,
+      diagnosis: null,
+      diagnosisLoading: true,
       preview: null,
-      previewLoading: true,
+      previewLoading: false,
       enqueueLoading: false,
-      consentTrialId: null,
+      backfillFrom: defaultBfBounds.from,
+      backfillTo: defaultBfBounds.to,
+      fetchPrices: prev.contextKey === ctxKey ? prev.fetchPrices : true,
+      allowOverwriteInvalidatedFine:
+        prev.contextKey === ctxKey ? prev.allowOverwriteInvalidatedFine : false,
       error: '',
     }))
     try {
@@ -600,11 +714,76 @@ export function AnalyticsPeriodReview({
         from: bounds.from,
         to: bounds.to,
         currency: activeCurrency,
-        include_trial: true,
+        include_trial: false,
+        allow_overwrite_invalidated_fine: allowOverwriteInvalidatedFine,
+        fetch_prices: fetchPricesOpt,
       })
       setBackfillState((prev) =>
         prev.contextKey === ctxKey && prev.trialId === nextTrialId
-          ? { ...prev, preview: res, previewLoading: false, consentTrialId: null }
+          ? {
+              ...prev,
+              diagnosis: res,
+              diagnosisLoading: false,
+              backfillFrom: res.backfillable_from || defaultBfBounds.from,
+              backfillTo: res.backfillable_to || defaultBfBounds.to,
+            }
+          : prev,
+      )
+    } catch (e) {
+      setBackfillState((prev) =>
+        prev.contextKey === ctxKey && prev.trialId === nextTrialId
+          ? {
+              ...prev,
+              diagnosisLoading: false,
+              error: e instanceof Error ? e.message : '缺口盘点失败',
+            }
+          : prev,
+      )
+    }
+  }
+
+  const handlePreviewBackfill = async () => {
+    if (!isRangeValid || !backfillFrom || !backfillTo || backfillFrom > backfillTo || backfillTo > effectiveTodayBj) {
+      setBackfillState((prev) => ({
+        ...prev,
+        contextKey: backfillContextKey,
+        error: '请选择有效的回填起止日期（不晚于服务端北京日期，默认截至昨日）。',
+      }))
+      return
+    }
+    const ctxKey = backfillContextKey
+    trialSeqRef.current += 1
+    const nextTrialId = trialSeqRef.current
+    const reqFrom = backfillFrom
+    const reqTo = backfillTo
+    const reqFetch = fetchPricesOpt
+    const reqOverwrite = allowOverwriteInvalidatedFine
+    setBackfillState((prev) => ({
+      ...prev,
+      contextKey: ctxKey,
+      trialId: nextTrialId,
+      diagnosis: prev.contextKey === ctxKey ? prev.diagnosis : null,
+      preview: null,
+      previewLoading: true,
+      enqueueLoading: false,
+      backfillFrom: reqFrom,
+      backfillTo: reqTo,
+      fetchPrices: reqFetch,
+      allowOverwriteInvalidatedFine: reqOverwrite,
+      error: '',
+    }))
+    try {
+      const res = await api<BackfillPreviewResponse>('/analytics/backfills/preview', {
+        from: reqFrom,
+        to: reqTo,
+        currency: activeCurrency,
+        include_trial: true,
+        allow_overwrite_invalidated_fine: reqOverwrite,
+        fetch_prices: reqFetch,
+      })
+      setBackfillState((prev) =>
+        prev.contextKey === ctxKey && prev.trialId === nextTrialId
+          ? { ...prev, preview: res, previewLoading: false }
           : prev,
       )
     } catch (e) {
@@ -613,7 +792,6 @@ export function AnalyticsPeriodReview({
           ? {
               ...prev,
               previewLoading: false,
-              consentTrialId: null,
               error: e instanceof Error ? e.message : '回填试算失败',
             }
           : prev,
@@ -622,43 +800,65 @@ export function AnalyticsPeriodReview({
   }
 
   const handleStartBackfill = async () => {
-    if (!isRangeValid || bounds.to > todayBj || !isCurrentBackfillContext || !backfillPreview || enqueueLoading) return
+    if (
+      !isRangeValid ||
+      !isCurrentBackfillContext ||
+      !backfillPreview ||
+      !isTrialConfirmedForCurrentOptions ||
+      enqueueLoading
+    ) {
+      return
+    }
     const ctxKey = backfillContextKey
     const submitTrialId = backfillState.trialId
     const submitScopeKey = baseScopeId
-    const explicitOverwriteConsent = allowOverwriteInvalidatedFine
+    const baseline: BackfillSnapshotBaseline | null = coverage
+      ? {
+          scopeKey: baseScopeId,
+          snapshotId: coverage.snapshot_id,
+          expectedDays: coverage.coverage.expected_days,
+          coveredDays: coverage.coverage.covered_days,
+          missingDates: [...(coverage.data.missing_dates ?? [])],
+          estimatedDates: [...(coverage.data.estimated_dates ?? [])],
+          staleDates: [...(coverage.data.stale_dates ?? [])],
+          reconciled: coverage.quality.reconciled,
+        }
+      : null
     setBackfillState((prev) => ({
       ...prev,
       contextKey: ctxKey,
       previewLoading: false,
       enqueueLoading: true,
-      consentTrialId: null,
       error: '',
     }))
     try {
       const job = await api<ResearchJobResponse>('/analytics/backfills', {
-        from: bounds.from,
-        to: bounds.to,
+        from: backfillPreview.from,
+        to: backfillPreview.to,
         currency: activeCurrency,
         chunk_days: 31,
         force: false,
-        allow_overwrite_invalidated_fine: explicitOverwriteConsent,
-        fetch_prices: true,
+        allow_overwrite_invalidated_fine: Boolean(backfillPreview.allow_overwrite_invalidated_fine),
+        fetch_prices: Boolean(backfillPreview.fetch_prices),
+        confirmed_input_version: backfillPreview.input_version,
+        confirmed_target_evidence_version: backfillPreview.target_evidence_version,
+        confirmation_token: backfillPreview.confirmation_token,
       })
       setBackfillState((prev) => ({
         ...prev,
         enqueueLoading: prev.contextKey === ctxKey && prev.trialId === submitTrialId ? false : prev.enqueueLoading,
-        consentTrialId: null,
         jobScopeKey: submitScopeKey,
         jobId: job.id,
+        postVerifyBaseline: baseline,
       }))
     } catch (e) {
+      const isConflict = e instanceof ApiError && e.status === 409
       setBackfillState((prev) =>
         prev.contextKey === ctxKey && prev.trialId === submitTrialId
           ? {
               ...prev,
               enqueueLoading: false,
-              consentTrialId: null,
+              preview: isConflict ? null : prev.preview,
               error: e instanceof Error ? e.message : '提交日线回填任务失败',
             }
           : prev,
@@ -677,6 +877,17 @@ export function AnalyticsPeriodReview({
   const staleDateSet = useMemo(() => new Set(staleDates), [staleDates])
   const estimatedDates = useMemo(() => coverage?.data.estimated_dates ?? [], [coverage])
   const estimatedDateSet = useMemo(() => new Set(estimatedDates), [estimatedDates])
+  const historicalGapDates = useMemo(() => coverage?.data.historical_gap_dates ?? [], [coverage])
+  const todayPendingDates = useMemo(() => coverage?.data.today_pending_dates ?? [], [coverage])
+  const todayAnomalyDates = useMemo(() => coverage?.data.today_anomaly_dates ?? [], [coverage])
+  const futureExcludedDates = useMemo(() => coverage?.data.future_excluded_dates ?? [], [coverage])
+  const postVerifyDiff = useMemo(() => {
+    const base = backfillState.postVerifyBaseline
+    if (!base || !coverage || base.scopeKey !== baseScopeId || base.snapshotId === coverage.snapshot_id) {
+      return null
+    }
+    return computeBackfillPostVerifyDiff(base, coverage)
+  }, [backfillState.postVerifyBaseline, baseScopeId, coverage])
   const missingSymbols = coverage?.data.missing_symbols ?? []
   const gaps = useMemo(() => coverage?.data.gaps ?? [], [coverage])
   const gapByDate = useMemo(() => new Map(gaps.map((g) => [g.date, g])), [gaps])
@@ -1132,9 +1343,23 @@ export function AnalyticsPeriodReview({
                   </span>
                   {activeEnvelope.quality.estimated && <span className="pill warn">含估算 {estimatedDays} 天</span>}
                   {activeEnvelope.quality.stale && <span className="pill warn">版本滞后</span>}
+                  {historicalGapDates.length > 0 && (
+                    <span className="pill warn">历史缺口 {historicalGapDates.length} 天</span>
+                  )}
+                  {todayPendingDates.length > 0 && (
+                    <span className="pill">今日待结算 {todayPendingDates.length} 天</span>
+                  )}
+                  {todayAnomalyDates.length > 0 && (
+                    <span className="pill warn">今日异常/待核对 {todayAnomalyDates.length} 天</span>
+                  )}
+                  {futureExcludedDates.length > 0 && (
+                    <span className="pill">已排除未来 {futureExcludedDates.length} 天</span>
+                  )}
                 </div>
                 <span className="muted mono" style={{ fontSize: 12 }}>
-                  快照 {activeEnvelope.snapshot_id} · 账本{' '}
+                  快照 {activeEnvelope.snapshot_id} · 北京时间{' '}
+                  {coverage?.as_of_bj ? coverage.as_of_bj.slice(0, 16).replace('T', ' ') : effectiveTodayBj}
+                  {' · '}账本{' '}
                   {activeEnvelope.quality.ledger_version != null
                     ? `v${activeEnvelope.quality.ledger_version}`
                     : '缺失'}
@@ -1406,64 +1631,75 @@ export function AnalyticsPeriodReview({
             )}
 
             {/* A3 Performance, Drawdown & Benchmark Section */}
-            {performance && (
-              <section className="period-perf-section" aria-label="区间绩效与回撤">
-                <div className="period-breakdown-grid">
-                  <div className="period-metric-tile">
-                    <span>时间加权收益率 (TWR)</span>
-                    <b className={pnlTone(performance.twr)}>{formatRatioPct(performance.twr)}</b>
-                    <small>
-                      {performance.twr_method
-                        ? `${performance.twr_method} · ${performance.twr_sample_days} 天`
-                        : REASON_LABELS[performance.twr_reason_code || ''] || '暂不可用'}
-                    </small>
+            {performance && (() => {
+              const riskDisplay = describeRiskMetricsDisplay(performance.risk_metrics, formatRatioPct)
+              return (
+                <section className="period-perf-section" aria-label="区间绩效与回撤">
+                  <div className="period-breakdown-grid">
+                    <div className="period-metric-tile">
+                      <span>时间加权收益率 (TWR)</span>
+                      <b className={pnlTone(performance.twr)}>{formatRatioPct(performance.twr)}</b>
+                      <small>
+                        {performance.twr_method
+                          ? `${performance.twr_method} · ${performance.twr_sample_days} 天`
+                          : formatPerformanceUnavailableReason(performance.twr_reason_code, REASON_LABELS)}
+                      </small>
+                    </div>
+                    <div className="period-metric-tile">
+                      <span>资金加权同区间收益 (MWR)</span>
+                      <b className={pnlTone(performance.mwr_period_return)}>
+                        {formatRatioPct(performance.mwr_period_return)}
+                      </b>
+                      <small>
+                        {performance.xirr_annualized != null
+                          ? `年化 XIRR ${formatRatioPct(performance.xirr_annualized)}${
+                              performance.twr_mwr_diff != null
+                                ? ` · 较 TWR ${formatRatioPct(performance.twr_mwr_diff)}`
+                                : ''
+                            }`
+                          : formatPerformanceUnavailableReason(performance.mwr_reason_code, REASON_LABELS)}
+                      </small>
+                    </div>
+                    <div className="period-metric-tile">
+                      <span>最大回撤（净值口径）</span>
+                      <b className={pnlTone(performance.drawdown.max_drawdown)}>
+                        {performance.drawdown.available
+                          ? formatRatioPct(performance.drawdown.max_drawdown, false)
+                          : '—'}
+                      </b>
+                      <small>
+                        {performance.drawdown.available
+                          ? `${performance.drawdown.recovery_label || ''}${
+                              performance.drawdown.dollar_impact != null && performance.drawdown.max_drawdown !== '0'
+                                ? ` · 金额影响 ${signedMoney(performance.drawdown.dollar_impact, 2)}`
+                                : ''
+                            }`
+                          : formatPerformanceUnavailableReason(performance.drawdown.reason_code, REASON_LABELS)}
+                      </small>
+                    </div>
+                    <div className="period-metric-tile">
+                      <span>波动与风险指标</span>
+                      <b>{riskDisplay.headline}</b>
+                      <small>
+                        {riskDisplay.detail}
+                        {riskDisplay.showBlockingDatesAction && (
+                          <>
+                            {' '}
+                            <button
+                              type="button"
+                              className="text-button"
+                              onClick={() => {
+                                gapPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                                if (!drilldownOpen) openDrilldown('all', null)
+                              }}
+                            >
+                              查看阻断日期
+                            </button>
+                          </>
+                        )}
+                      </small>
+                    </div>
                   </div>
-                  <div className="period-metric-tile">
-                    <span>资金加权同区间收益 (MWR)</span>
-                    <b className={pnlTone(performance.mwr_period_return)}>
-                      {formatRatioPct(performance.mwr_period_return)}
-                    </b>
-                    <small>
-                      {performance.xirr_annualized != null
-                        ? `年化 XIRR ${formatRatioPct(performance.xirr_annualized)}${
-                            performance.twr_mwr_diff != null
-                              ? ` · 较 TWR ${formatRatioPct(performance.twr_mwr_diff)}`
-                              : ''
-                          }`
-                        : REASON_LABELS[performance.mwr_reason_code || ''] || '暂不可用'}
-                    </small>
-                  </div>
-                  <div className="period-metric-tile">
-                    <span>最大回撤（净值口径）</span>
-                    <b className={pnlTone(performance.drawdown.max_drawdown)}>
-                      {performance.drawdown.available
-                        ? formatRatioPct(performance.drawdown.max_drawdown, false)
-                        : '—'}
-                    </b>
-                    <small>
-                      {performance.drawdown.available
-                        ? `${performance.drawdown.recovery_label || ''}${
-                            performance.drawdown.dollar_impact != null && performance.drawdown.max_drawdown !== '0'
-                              ? ` · 金额影响 ${signedMoney(performance.drawdown.dollar_impact, 2)}`
-                              : ''
-                          }`
-                        : REASON_LABELS[performance.drawdown.reason_code || ''] || '暂不可用'}
-                    </small>
-                  </div>
-                  <div className="period-metric-tile">
-                    <span>波动与风险指标</span>
-                    <b>
-                      {performance.risk_metrics.available
-                        ? `年化波动 ${formatRatioPct(performance.risk_metrics.annualized_volatility, false)}`
-                        : `样本 ${performance.risk_metrics.sample_size}/${performance.risk_metrics.min_required_samples} 天`}
-                    </b>
-                    <small>
-                      {performance.risk_metrics.available
-                        ? `Sharpe ${performance.risk_metrics.sharpe_ratio ?? '—'} · Sortino ${performance.risk_metrics.sortino_ratio ?? '—'}（rf=0%, 252日）`
-                        : '样本满 20 日后展示波动率/Sharpe/Sortino'}
-                    </small>
-                  </div>
-                </div>
 
                 {performance.twr_timing_assumption && (
                   <p className="muted" style={{ fontSize: 11.5, margin: '6px 0 0' }}>
@@ -1485,12 +1721,13 @@ export function AnalyticsPeriodReview({
                             ? `，相对差额 ${formatRatioPct(performance.benchmark.excess_return)}`
                             : '（币种不同不直接相减）'
                         }。`
-                      : `暂不可用（${REASON_LABELS[performance.benchmark.reason_code || ''] || performance.benchmark.reason_code}）。`}
+                      : `暂不可用（${formatPerformanceUnavailableReason(performance.benchmark.reason_code, REASON_LABELS)}）。`}
                     {' '}{performance.benchmark.disclosure}
                   </div>
                 )}
               </section>
-            )}
+              )
+            })()}
 
             {/* A3 Contribution Ranking (Asset & Market) */}
             {attribution && (attribution.by_asset.length > 0 || attribution.ranking_blocked_reason) && (
@@ -1805,15 +2042,33 @@ export function AnalyticsPeriodReview({
               </div>
             )}
 
+            {/* Post-backfill fresh snapshot verification diff */}
+            {postVerifyDiff && (
+              <div className="info-note" role="status" aria-label="回填后新快照复验对比" style={{ marginTop: 10 }}>
+                <b>新快照复验对比</b>（旧快照 <span className="mono">{postVerifyDiff.beforeSnapshotId}</span> → 新快照{' '}
+                <span className="mono">{postVerifyDiff.afterSnapshotId}</span>）：
+                已恢复 {postVerifyDiff.recoveredDates.length} 天 · 含估算 {postVerifyDiff.estimatedDates.length} 天 ·
+                版本滞后 {postVerifyDiff.staleDates.length} 天 · 仍缺失 {postVerifyDiff.remainingMissingDates.length} 天 ·
+                整段对平状态：{postVerifyDiff.reconciledAfter ? '已对平' : '仍未对平（不以部分合计代替整段收益）'}。
+              </div>
+            )}
+
             {/* Gaps & Repair Entry Panel */}
             {hasPeriodIssues && (
-              <section className="period-gap-panel" aria-label="数据缺口与补数入口">
+              <section
+                ref={gapPanelRef}
+                id="period-gap-panel"
+                className="period-gap-panel"
+                aria-label="数据缺口与补数入口"
+              >
                 <div className="section-heading wrap-heading">
                   <div>
                     <h3>数据缺口与限制说明</h3>
                     <p className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                       涉及币种 <b>{activeCurrency}</b>
-                      {missingDates.length > 0 ? ` · 缺失 ${missingDates.length} 天` : ''}
+                      {historicalGapDates.length > 0 ? ` · 历史缺口 ${historicalGapDates.length} 天` : ''}
+                      {todayPendingDates.length > 0 ? ` · 今日待结算 ${todayPendingDates.length} 天` : ''}
+                      {todayAnomalyDates.length > 0 ? ` · 今日异常/待核对 ${todayAnomalyDates.length} 天` : ''}
                       {missingSymbols.length > 0 ? ` · 缺价标的：${missingSymbols.join('、')}` : ''}
                       {activeEnvelope.quality.stale ? ' · 账本或计算版本滞后，旧摘要已作废' : ''}
                     </p>
@@ -1822,10 +2077,18 @@ export function AnalyticsPeriodReview({
                     <button
                       type="button"
                       className="secondary"
+                      disabled={diagnosisLoading}
+                      onClick={() => void handleDiagnoseGaps()}
+                    >
+                      {diagnosisLoading ? '本地盘点中…' : '诊断缺口'}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
                       disabled={previewLoading}
                       onClick={() => void handlePreviewBackfill()}
                     >
-                      {previewLoading ? '试算盘点中…' : '试算日线回填'}
+                      {previewLoading ? '本地试算中…' : '试算日线回填'}
                     </button>
                     <button type="button" className="secondary" onClick={onOpenCalendar}>
                       前往收益日历重算
@@ -1839,21 +2102,113 @@ export function AnalyticsPeriodReview({
                   </div>
                 </div>
 
+                {/* Backfill Scope & Policy Controls (modifying any option clears prior trial confirmation) */}
+                <div
+                  className="period-backfill-controls"
+                  aria-label="日线回填参数配置"
+                  style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginTop: 10, fontSize: 12.5 }}
+                >
+                  <label className="pnl-cal-select-label">
+                    回填起
+                    <input
+                      type="date"
+                      aria-label="回填开始日期"
+                      value={backfillFrom}
+                      min={bounds.from}
+                      max={effectiveTodayBj}
+                      onChange={(e) => updateBackfillOption({ backfillFrom: e.target.value })}
+                    />
+                  </label>
+                  <label className="pnl-cal-select-label">
+                    回填止（默认截至昨日）
+                    <input
+                      type="date"
+                      aria-label="回填结束日期"
+                      value={backfillTo}
+                      min={bounds.from}
+                      max={effectiveTodayBj}
+                      onChange={(e) => updateBackfillOption({ backfillTo: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={fetchPricesOpt}
+                      onChange={(e) => updateBackfillOption({ fetchPrices: e.target.checked })}
+                    />
+                    <span>允许联网补拉缺失日线（fetch_prices）</span>
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={allowOverwriteInvalidatedFine}
+                      onChange={(e) =>
+                        updateBackfillOption({ allowOverwriteInvalidatedFine: e.target.checked })
+                      }
+                    />
+                    <span>允许覆盖已失效精细日结（默认关闭）</span>
+                  </label>
+                </div>
+
                 {backfillError && (
                   <p className="muted" role="alert" style={{ fontSize: 12, margin: '8px 0 0', color: '#b91c1c' }}>
                     {backfillError}
                   </p>
                 )}
 
+                {backfillDiagnosis && (
+                  <div className="period-backfill-preview" aria-label="本地缺口诊断结果" style={{ marginTop: 10 }}>
+                    <div className="action-group" style={{ flexWrap: 'wrap' }}>
+                      <span className="pill">本地只读盘点（未重放/未联网）</span>
+                      {backfillDiagnosis.first_verifiable_date && (
+                        <span className="pill">首个可核验日 {backfillDiagnosis.first_verifiable_date}</span>
+                      )}
+                      <span className="pill">缺失 {backfillDiagnosis.counts.missing} 天</span>
+                      <span className="pill">滞后 {backfillDiagnosis.counts.stale} 天</span>
+                      <span className="pill">冲突 {backfillDiagnosis.counts.conflict} 天</span>
+                      <span className="pill">无期初依据 {backfillDiagnosis.counts.unrecoverable_days} 天</span>
+                      {backfillDiagnosis.backfillable_from && backfillDiagnosis.backfillable_to && (
+                        <span className="pill green">
+                          建议可补范围 {backfillDiagnosis.backfillable_from} ~ {backfillDiagnosis.backfillable_to}（
+                          {backfillDiagnosis.backfillable_days} 天）
+                        </span>
+                      )}
+                    </div>
+                    {(backfillDiagnosis.checklist_items ?? []).length > 0 && (
+                      <ul className="muted" style={{ fontSize: 12, margin: '6px 0 0', paddingLeft: 18 }}>
+                        {(backfillDiagnosis.checklist_items ?? []).map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {(backfillDiagnosis.draft_clues ?? []).length > 0 && (
+                      <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
+                        待核对导入草稿线索（仅供参考，不代表其直接导致当前缺口）：
+                        {(backfillDiagnosis.draft_clues ?? [])
+                          .slice(0, 5)
+                          .map((c) => `${c.filename || c.source_id}（${c.status}）`)
+                          .join('、')}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {backfillPreview && (
                   <div className="period-backfill-preview" aria-label="日线回填试算预览">
                     <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
                       <div className="action-group" style={{ flexWrap: 'wrap' }}>
-                        <span className="pill">只读试算（未写入）</span>
+                        <span className="pill">只读试算（尚未写入）</span>
+                        <span className="pill">范围 {backfillPreview.from} ~ {backfillPreview.to}</span>
                         <span className="pill">受影响 {backfillPreview.affected_days} 天</span>
                         <span className="pill">缺失 {backfillPreview.counts.missing} 天</span>
                         <span className="pill">滞后 {backfillPreview.counts.stale} 天</span>
                         <span className="pill green">受保护精细日结 {backfillPreview.counts.existing_fine} 天</span>
+                        <span className="pill">
+                          {backfillPreview.fetch_prices ? '执行时允许联网补价' : '仅用本地缓存价格'}
+                        </span>
+                        {backfillPreview.allow_overwrite_invalidated_fine && (
+                          <span className="pill warn">已勾选覆盖失效精细日结</span>
+                        )}
                         {backfillPreview.trial_summary && (
                           <span className="pill">
                             试算可成单 {backfillPreview.trial_summary.final_days}/{backfillPreview.trial_summary.computed_days} 天
@@ -1863,38 +2218,46 @@ export function AnalyticsPeriodReview({
                       <button
                         type="button"
                         className="primary"
-                        disabled={enqueueLoading || backfillPreview.affected_days === 0}
+                        disabled={
+                          enqueueLoading ||
+                          backfillPreview.affected_days === 0 ||
+                          !isTrialConfirmedForCurrentOptions
+                        }
                         onClick={() => void handleStartBackfill()}
                       >
                         {enqueueLoading ? '提交任务中…' : '确认启动日线回填'}
                       </button>
                     </div>
-                    {hasInvalidatedFineCandidates && (
-                      <label
-                        className="period-overwrite-fine-consent"
-                        style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, fontSize: 12.5 }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={allowOverwriteInvalidatedFine}
-                          onChange={(e) => {
-                            const checked = e.target.checked
-                            setBackfillState((prev) =>
-                              prev.contextKey === backfillContextKey && prev.preview !== null
-                                ? { ...prev, consentTrialId: checked ? prev.trialId : null }
-                                : prev,
-                            )
-                          }}
-                        />
-                        <span>
-                          允许日线回填覆盖已失效的精细日结（默认关闭；未勾选时后端保留原精细日结，勾选后替换并完整保留原精细证据）
-                        </span>
-                      </label>
-                    )}
+                    <p className="muted mono" style={{ fontSize: 11.5, margin: '6px 0 0' }}>
+                      试算绑定版本：{backfillPreview.input_version} · 证据 {backfillPreview.target_evidence_version}
+                      {hasInvalidatedFineCandidates && !backfillPreview.allow_overwrite_invalidated_fine
+                        ? '（未勾选覆盖失效精细日结，将保留原精细日结）'
+                        : ''}
+                    </p>
                     {backfillPreview.unrecoverable_openings.length > 0 && (
                       <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
                         不可恢复期初：{backfillPreview.unrecoverable_openings.map((u) => u.message || u.code).join('；')}
                       </p>
+                    )}
+                    {(backfillPreview.trial_problem_days ?? []).length > 0 && (
+                      <div style={{ marginTop: 6, fontSize: 12 }} className="muted">
+                        试算问题日（共 {backfillPreview.trial_problem_days_total ?? 0} 天
+                        {backfillPreview.trial_problem_days_truncated
+                          ? `，仅展示前 ${(backfillPreview.trial_problem_days ?? []).length} 天，其余已截断`
+                          : ''}
+                        ）：
+                        {(backfillPreview.trial_problem_days ?? [])
+                          .slice(0, 8)
+                          .map(
+                            (p) =>
+                              `${p.date}（${p.issue_type}${
+                                p.missing_symbols && p.missing_symbols.length > 0
+                                  ? `：${p.missing_symbols.join('/')}`
+                                  : ''
+                              }）`,
+                          )
+                          .join('、')}
+                      </div>
                     )}
                     {backfillPreview.overlap_diffs.length > 0 && (
                       <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
@@ -1927,7 +2290,7 @@ export function AnalyticsPeriodReview({
                     </div>
                     {['succeeded', 'partial'].includes(backfillJob.status) && (
                       <button type="button" className="text-button" onClick={handleRefreshSnapshot}>
-                        刷新快照查看结果 →
+                        刷新快照查看复验对比 →
                       </button>
                     )}
                   </div>
@@ -1946,15 +2309,25 @@ export function AnalyticsPeriodReview({
                       <thead>
                         <tr>
                           <th>日期</th>
+                          <th>阶段 / 结算状态</th>
                           <th>状态</th>
                           <th>缺价标的</th>
-                          <th>原因说明</th>
+                          <th>原因与依据</th>
                         </tr>
                       </thead>
                       <tbody>
                         {gaps.slice(0, 12).map((g) => (
                           <tr key={g.date}>
                             <td className="mono">{g.date}</td>
+                            <td>
+                              <span>{DAY_PHASE_LABELS[g.day_phase || 'historical'] || g.day_phase}</span>
+                              {g.settlement_state && (
+                                <small className="muted">
+                                  {' · '}
+                                  {SETTLEMENT_STATE_LABELS[g.settlement_state] || g.settlement_state}
+                                </small>
+                              )}
+                            </td>
                             <td>{g.status}</td>
                             <td className="mono">
                               {g.missing_symbols && g.missing_symbols.length > 0
@@ -1963,6 +2336,13 @@ export function AnalyticsPeriodReview({
                             </td>
                             <td className="muted">
                               {g.reasons.map((r) => REASON_LABELS[r] || r).join('；')}
+                              {(g.evidence_codes ?? []).length > 0 && (
+                                <div>
+                                  <small className="muted">
+                                    依据：{(g.evidence_codes ?? []).map(formatEvidenceCode).join('；')}
+                                  </small>
+                                </div>
+                              )}
                             </td>
                           </tr>
                         ))}

@@ -18,6 +18,10 @@ import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
+import hashlib
+import hmac
+import json
+import secrets
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -36,6 +40,16 @@ DATA_SOURCE_DAILY_BACKFILL = 'a2_daily_backfill'
 GRANULARITY_DAILY_CLOSE = 'daily_close'
 GRANULARITY_INTRADAY_FINE = 'intraday_fine'
 MAX_BACKFILL_RANGE_DAYS = 366
+TRIAL_PROBLEM_DAYS_LIMIT = 60
+_CONFIRMATION_HMAC_KEY = secrets.token_bytes(32)
+
+
+def _canonical_json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return format(obj, 'f') if obj.is_finite() else str(obj)
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    return str(obj)
 
 
 def _to_dec(raw: Any) -> Decimal | None:
@@ -126,6 +140,190 @@ def compute_owner_input_version(session, owner: str) -> tuple[str, int | None, s
     lv_part = str(lv) if lv is not None else 'none'
     input_version = f'lv:{lv_part}|mr:{manual_rev[:12]}|cv:{CALCULATION_VERSION}'
     return input_version, lv, manual_rev
+
+
+def compute_target_evidence_version(
+    session,
+    owner: str,
+    currency: str,
+    date_from: date,
+    date_to: date,
+    *,
+    existing_by_day: dict[str, dict[str, Any] | None] | None = None,
+    marks: list[db.AnalyticsRecalcMark] | None = None,
+) -> str:
+    """Compute a deterministic read-only digest over target daily docs, active recalc marks, and price bars."""
+    cur = currency.strip().upper()
+    if existing_by_day is None:
+        _src, existing_by_day = daily_pnl_repo.load_daily_pnl_range(session, owner, cur, date_from, date_to)
+    if marks is None:
+        marks = _active_recalc_marks(session, owner, cur)
+
+    hasher = hashlib.sha256(f'target_evidence:v1|{owner}|{cur}|{date_from.isoformat()}..{date_to.isoformat()}\n'.encode('utf-8'))
+
+    for d in _date_list(date_from, date_to):
+        iso = d.isoformat()
+        doc = existing_by_day.get(iso)
+        if not isinstance(doc, dict):
+            row_payload: Any = [iso, None]
+        else:
+            row_payload = [iso, doc]
+        hasher.update(
+            json.dumps(
+                row_payload,
+                sort_keys=True,
+                separators=(',', ':'),
+                ensure_ascii=False,
+                default=_canonical_json_default,
+            ).encode('utf-8')
+        )
+        hasher.update(b'\n')
+
+    hasher.update(b'marks\n')
+    for m in marks:
+        mrow = [
+            m.id,
+            m.currency,
+            m.earliest_affected_date.isoformat() if m.earliest_affected_date else None,
+            m.reason,
+            m.input_version,
+        ]
+        hasher.update(json.dumps(mrow, separators=(',', ':'), ensure_ascii=False, default=str).encode('utf-8'))
+        hasher.update(b'\n')
+
+    hasher.update(b'bars\n')
+    if _table_exists_readonly(session, db.HistoricalPriceBar.__tablename__):
+        bar_from = date_from - timedelta(days=7)
+        bar_rows = session.execute(
+            select(
+                db.HistoricalPriceBar.market,
+                db.HistoricalPriceBar.symbol,
+                db.HistoricalPriceBar.business_date_bj,
+                db.HistoricalPriceBar.price_basis,
+                db.HistoricalPriceBar.version,
+                db.HistoricalPriceBar.close_price,
+            )
+            .where(
+                db.HistoricalPriceBar.currency == cur,
+                db.HistoricalPriceBar.business_date_bj >= bar_from,
+                db.HistoricalPriceBar.business_date_bj <= date_to,
+            )
+            .order_by(
+                db.HistoricalPriceBar.market.asc(),
+                db.HistoricalPriceBar.symbol.asc(),
+                db.HistoricalPriceBar.business_date_bj.asc(),
+                db.HistoricalPriceBar.price_basis.asc(),
+                db.HistoricalPriceBar.version.asc(),
+            )
+        ).all()
+        for brow in bar_rows:
+            norm = [
+                brow[0],
+                brow[1],
+                brow[2].isoformat() if isinstance(brow[2], date) else str(brow[2]),
+                brow[3],
+                int(brow[4] or 0),
+                format(brow[5], 'f') if isinstance(brow[5], Decimal) else str(brow[5]),
+            ]
+            hasher.update(json.dumps(norm, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
+            hasher.update(b'\n')
+
+    return f'ev:{hasher.hexdigest()[:32]}'
+
+
+def compute_backfill_confirmation_token(
+    *,
+    owner: str,
+    currency: str,
+    date_from: date,
+    date_to: date,
+    input_version: str,
+    target_evidence_version: str,
+    force: bool = False,
+    allow_overwrite_invalidated_fine: bool,
+    fetch_prices: bool,
+) -> str:
+    """Issue a server-signed process-scoped HMAC token binding preview scope, versions, and policies."""
+    payload = '|'.join([
+        'bfh1',
+        str(owner),
+        str(currency).strip().upper(),
+        date_from.isoformat(),
+        date_to.isoformat(),
+        str(input_version).strip(),
+        str(target_evidence_version).strip(),
+        '1' if force else '0',
+        '1' if allow_overwrite_invalidated_fine else '0',
+        '1' if fetch_prices else '0',
+    ])
+    digest = hmac.new(_CONFIRMATION_HMAC_KEY, payload.encode('utf-8'), hashlib.sha256).hexdigest()[:32]
+    return f'bfh1:{digest}'
+
+
+def verify_backfill_confirmation_token(
+    token: str,
+    *,
+    owner: str,
+    currency: str,
+    date_from: date,
+    date_to: date,
+    input_version: str,
+    target_evidence_version: str,
+    force: bool = False,
+    allow_overwrite_invalidated_fine: bool,
+    fetch_prices: bool,
+) -> bool:
+    """Constant-time verification of a server-issued backfill trial confirmation token."""
+    expected = compute_backfill_confirmation_token(
+        owner=owner,
+        currency=currency,
+        date_from=date_from,
+        date_to=date_to,
+        input_version=input_version,
+        target_evidence_version=target_evidence_version,
+        force=force,
+        allow_overwrite_invalidated_fine=allow_overwrite_invalidated_fine,
+        fetch_prices=fetch_prices,
+    )
+    return hmac.compare_digest(
+        str(token or '').strip().encode('utf-8'),
+        expected.encode('utf-8'),
+    )
+
+
+def _load_matching_draft_clues_readonly(session, owner: str, currency: str) -> list[dict[str, Any]]:
+    """Read-only metadata clues for pending import drafts (NEVER reads original files or blames them)."""
+    if not _table_exists_readonly(session, 'import_sources'):
+        return []
+    from ..ingestion.models import ImportSource
+
+    cur = currency.strip().upper()
+    rows = session.scalars(
+        select(ImportSource)
+        .where(
+            ImportSource.owner_id == owner,
+            ImportSource.status.in_(('draft', 'review', 'blocked')),
+        )
+        .order_by(ImportSource.updated_at.desc())
+        .limit(20)
+    ).all()
+    clues: list[dict[str, Any]] = []
+    for row in rows:
+        hint = str(row.currency_hint or '').strip().upper()
+        if hint and hint != cur:
+            continue
+        clues.append({
+            'source_id': row.id,
+            'filename': str(row.filename or '')[:120],
+            'status': str(row.status or ''),
+            'platform_display': str(row.platform_display or row.platform_hint_display or '')[:120],
+            'currency_hint': hint or None,
+            'updated_at': row.updated_at.isoformat() if row.updated_at else None,
+            'note': '存在待核对导入草稿（仅供参考，不代表其直接导致当前缺口）',
+        })
+        if len(clues) >= 10:
+            break
+    return clues
 
 
 def record_recalc_invalidation(
@@ -1576,17 +1774,70 @@ def preview_backfill(
     date_from: date,
     date_to: date,
     include_trial: bool = True,
+    force: bool = False,
+    allow_overwrite_invalidated_fine: bool = False,
+    fetch_prices: bool = True,
 ) -> dict[str, Any]:
     """Strictly read-only A2 backfill preview: inventory + optional dry-run trial & overlap diff."""
     cur = currency.strip().upper()
 
     def _run(session) -> dict[str, Any]:
+        now_bj_dt = pnl_calendar.bj_now()
+        today_bj = pnl_calendar.bj_today()
+        if now_bj_dt.date() != today_bj:
+            now_bj_dt = datetime.combine(today_bj, now_bj_dt.timetz(), tzinfo=BJ_TZ)
+        yesterday_bj = today_bj - timedelta(days=1)
+
         inv = inspect_backfill_inventory(session, owner, cur, date_from, date_to)
         existing_by_day: dict[str, dict[str, Any] | None] = inv.pop('_existing_by_day', {})
+        marks = _active_recalc_marks(session, owner, cur)
+        target_evidence_version = compute_target_evidence_version(
+            session,
+            owner,
+            cur,
+            date_from,
+            date_to,
+            existing_by_day=existing_by_day,
+            marks=marks,
+        )
+        draft_clues = _load_matching_draft_clues_readonly(session, owner, cur)
+
+        day_states: dict[str, str] = {}
+        for iso_d, state in inv.get('day_states', {}).items():
+            try:
+                d_obj = date.fromisoformat(iso_d)
+            except ValueError:
+                d_obj = today_bj
+            if d_obj > today_bj:
+                day_states[iso_d] = 'future'
+            else:
+                day_states[iso_d] = state
+
+        # Default selectable backfillable range: affected dates <= yesterday_bj (excludes future & today)
+        backfillable_dates = [
+            iso_d
+            for iso_d in inv.get('affected_dates', [])
+            if date.fromisoformat(iso_d) <= yesterday_bj
+        ]
+        backfillable_from = backfillable_dates[0] if backfillable_dates else None
+        backfillable_to = backfillable_dates[-1] if backfillable_dates else None
+
+        checklist_items: list[str] = []
+        if inv['unrecoverable_openings']:
+            checklist_items.append('存在早于首个可核验基线的日期，请核对更早期的期初账单或持仓凭证。')
+        if inv['counts'].get('conflict', 0) > 0:
+            checklist_items.append('存在现金或结算冲突日，请先核对对应日期的入金/出金及成交流水。')
+        if inv['counts'].get('stale', 0) > 0 or inv['recalc_marks']:
+            checklist_items.append('存在账本、手填或价格版本滞后标记，需通过试算确认后重算或回填。')
+        if inv['counts'].get('missing', 0) > 0 and not inv['recalc_marks']:
+            checklist_items.append('存在缺失日结记录，可先执行本地试算确认是否缺历史行情或需核对持仓凭证。')
+        if draft_clues:
+            checklist_items.append(f'检测到 {len(draft_clues)} 份待核对导入草稿，可前往导入核对台确认是否需要入账（仅供参考）。')
 
         trial_summary: dict[str, Any] | None = None
         overlap_diffs: list[dict[str, Any]] = []
         fx_warnings: list[str] = []
+        all_problem_days: list[dict[str, Any]] = []
 
         if include_trial:
             replay = replay_daily_close_range(
@@ -1604,6 +1855,53 @@ def preview_backfill(
             trial_missing = sum(1 for d in docs_by_day.values() if d.get('status') == 'missing')
             trial_partial = sum(1 for d in docs_by_day.values() if d.get('status') == 'partial')
 
+            for d_obj in _date_list(date_from, date_to):
+                iso_day = d_obj.isoformat()
+                if d_obj > today_bj:
+                    continue
+                d_phase = 'today' if d_obj == today_bj else 'historical'
+                t_doc = docs_by_day.get(iso_day)
+                if t_doc is None:
+                    if day_states.get(iso_day) == 'unrecoverable':
+                        all_problem_days.append({
+                            'date': iso_day,
+                            'day_phase': d_phase,
+                            'status': 'unrecoverable',
+                            'issue_type': 'unrecoverable_opening',
+                            'missing_symbols': [],
+                            'can_backfill': False,
+                            'reasons': ['missing_opening_before_first_anchor'],
+                        })
+                    continue
+
+                t_status = str(t_doc.get('status') or '')
+                t_missing_syms = sorted({
+                    str(a.get('symbol') or a.get('asset_key') or '')
+                    for a in (t_doc.get('assets') or [])
+                    if isinstance(a, dict) and str(a.get('status') or '').lower() == 'missing'
+                    and str(a.get('symbol') or a.get('asset_key') or '')
+                })
+                if t_status == 'missing' or int(t_doc.get('missing_count') or 0) > 0:
+                    all_problem_days.append({
+                        'date': iso_day,
+                        'day_phase': d_phase,
+                        'status': t_status or 'missing',
+                        'issue_type': 'missing_price',
+                        'missing_symbols': t_missing_syms,
+                        'can_backfill': bool(fetch_prices and d_obj <= yesterday_bj),
+                        'reasons': ['missing_valuation'],
+                    })
+                elif t_doc.get('cash_conflict') or t_status == 'partial':
+                    all_problem_days.append({
+                        'date': iso_day,
+                        'day_phase': d_phase,
+                        'status': t_status or 'partial',
+                        'issue_type': 'cash_conflict' if t_doc.get('cash_conflict') else 'partial_valuation',
+                        'missing_symbols': t_missing_syms,
+                        'can_backfill': False,
+                        'reasons': ['cash_conflict'] if t_doc.get('cash_conflict') else ['partial_valuation'],
+                    })
+
             for iso_day, t_doc in sorted(docs_by_day.items()):
                 old_doc = existing_by_day.get(iso_day)
                 if isinstance(old_doc, dict):
@@ -1619,13 +1917,37 @@ def preview_backfill(
                 'overlap_diff_count': len(overlap_diffs),
             }
 
+        confirmation_token = (
+            compute_backfill_confirmation_token(
+                owner=owner,
+                currency=cur,
+                date_from=date_from,
+                date_to=date_to,
+                input_version=inv['input_version'],
+                target_evidence_version=target_evidence_version,
+                force=bool(force),
+                allow_overwrite_invalidated_fine=bool(allow_overwrite_invalidated_fine),
+                fetch_prices=bool(fetch_prices),
+            )
+            if include_trial
+            else None
+        )
+
+        total_problems = len(all_problem_days)
         return {
             'dry_run': True,
             'portfolio': 'all',
             'currency': cur,
             'from': date_from.isoformat(),
             'to': date_to.isoformat(),
+            'as_of_bj': now_bj_dt.isoformat(),
+            'today_bj': today_bj.isoformat(),
+            'force': bool(force),
+            'allow_overwrite_invalidated_fine': bool(allow_overwrite_invalidated_fine),
+            'fetch_prices': bool(fetch_prices),
             'input_version': inv['input_version'],
+            'target_evidence_version': target_evidence_version,
+            'confirmation_token': confirmation_token,
             'ledger_version': inv['ledger_version'],
             'calculation_version': inv['calculation_version'],
             'first_verifiable_date': inv['first_verifiable_date'],
@@ -1634,7 +1956,16 @@ def preview_backfill(
             'affected_days': inv['affected_days'],
             'invalidated_months': inv['invalidated_months'],
             'recalc_marks': inv['recalc_marks'],
+            'day_states': day_states,
+            'draft_clues': draft_clues,
+            'checklist_items': checklist_items,
             'trial_summary': trial_summary,
+            'trial_problem_days': all_problem_days[:TRIAL_PROBLEM_DAYS_LIMIT],
+            'trial_problem_days_total': total_problems,
+            'trial_problem_days_truncated': total_problems > TRIAL_PROBLEM_DAYS_LIMIT,
+            'backfillable_from': backfillable_from,
+            'backfillable_to': backfillable_to,
+            'backfillable_days': len(backfillable_dates),
             'overlap_diffs': overlap_diffs[:60],
             'fx_warnings': fx_warnings[:30],
         }
@@ -1713,15 +2044,19 @@ def commit_backfill_shard(
     force: bool = False,
     allow_overwrite_invalidated_fine: bool = False,
     expected_input_version: str | None = None,
+    expected_target_evidence_version: str | None = None,
+    evidence_date_from: date | None = None,
+    evidence_date_to: date | None = None,
     price_bar_writes: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Commit a daily-close shard inside the shared `meta_setting_key(owner)` transaction advisory lock.
 
     Re-checks full `input_version` (ledger + manual digest + calculation_version) inside the lock
     against both `expected_input_version` and every doc in `docs_by_day` (even when `force=True`)
-    before persisting any price bars or calendar docs, protects valid fine settlements, skips
-    identical inputs, preserves full superseded fine evidence across subsequent force backfills,
-    and advances/resolves recalc marks only as trailing stale days are actually recalculated.
+    and verifies target evidence versions when provided before persisting any price bars or calendar docs,
+    protects valid fine settlements, skips identical inputs, preserves full superseded fine evidence
+    across subsequent force backfills, and advances/resolves recalc marks only as trailing stale days
+    are actually recalculated.
     """
     cur = currency.strip().upper()
     lock_key = pnl_calendar.meta_setting_key(owner)
@@ -1734,6 +2069,7 @@ def commit_backfill_shard(
             'ok': False,
             'lock_conflict': True,
             'input_version_changed': False,
+            'target_evidence_changed': False,
             'written': 0,
             'written_clean': 0,
             'written_conflict': 0,
@@ -1750,6 +2086,7 @@ def commit_backfill_shard(
             'ok': False,
             'lock_conflict': False,
             'input_version_changed': True,
+            'target_evidence_changed': False,
             'current_input_version': cur_iv,
             'written': 0,
             'written_clean': 0,
@@ -1768,7 +2105,26 @@ def commit_backfill_shard(
                 'ok': False,
                 'lock_conflict': False,
                 'input_version_changed': True,
+                'target_evidence_changed': False,
                 'current_input_version': cur_iv,
+                'written': 0,
+                'written_clean': 0,
+                'written_conflict': 0,
+                'written_incomplete': 0,
+                'skipped_same_input': 0,
+                'skipped_fine_protected': 0,
+                'skipped_needs_explicit_recalc': 0,
+            }
+
+    if expected_target_evidence_version is not None and evidence_date_from is not None and evidence_date_to is not None:
+        cur_tev = compute_target_evidence_version(session, owner, cur, evidence_date_from, evidence_date_to)
+        if cur_tev != expected_target_evidence_version:
+            return {
+                'ok': False,
+                'lock_conflict': False,
+                'input_version_changed': False,
+                'target_evidence_changed': True,
+                'current_target_evidence_version': cur_tev,
                 'written': 0,
                 'written_clean': 0,
                 'written_conflict': 0,
@@ -1881,10 +2237,19 @@ def commit_backfill_shard(
             skipped_needs_explicit_recalc=bool(skipped_needs_explicit_recalc),
         )
 
+    next_target_evidence_version: str | None = None
+    if expected_target_evidence_version is not None and evidence_date_from is not None and evidence_date_to is not None:
+        session.flush()
+        next_target_evidence_version = compute_target_evidence_version(
+            session, owner, cur, evidence_date_from, evidence_date_to
+        )
+
     return {
         'ok': True,
         'lock_conflict': False,
         'input_version_changed': False,
+        'target_evidence_changed': False,
+        'next_target_evidence_version': next_target_evidence_version,
         'written': written_count,
         'written_clean': len(clean_written_days),
         'written_conflict': written_conflict,

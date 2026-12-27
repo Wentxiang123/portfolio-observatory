@@ -117,18 +117,28 @@ def _project_day_doc(raw: dict[str, Any]) -> Mapping[str, Any]:
     raw_assets = raw.get('assets')
     if isinstance(raw_assets, list):
         missing_syms: set[str] = set()
+        markets: set[str] = set()
+        asset_types: set[str] = set()
         for item in raw_assets:
             if not isinstance(item, Mapping):
                 continue
+            mkt = str(item.get('market') or '').strip().upper()
+            if mkt:
+                markets.add(mkt[:24])
+            atype = str(item.get('asset_type') or '').strip().lower()
+            if atype:
+                asset_types.add(atype[:24])
             if str(item.get('status') or '').strip().lower() != 'missing':
                 continue
             sym = str(item.get('symbol') or item.get('asset_key') or '').strip()
-            if sym:
+            if sym and len(missing_syms) < 30:
                 missing_syms.add(sym[:40])
-            if len(missing_syms) >= 30:
-                break
         if missing_syms:
             projected['missing_symbols'] = tuple(sorted(missing_syms))
+        if markets:
+            projected['markets'] = tuple(sorted(markets))
+        if asset_types:
+            projected['asset_types'] = tuple(sorted(asset_types))
     return MappingProxyType(projected)
 
 
@@ -272,6 +282,8 @@ class AnalyticsSnapshot:
     calculation_version: int
     live_version: FrozenLiveVersion | None
     as_of: str
+    as_of_bj: str
+    today_bj: date
     created_at_mono: float
     expires_at_mono: float
     days: tuple[tuple[str, Mapping[str, Any] | None], ...]
@@ -477,7 +489,10 @@ def load_or_reuse_snapshot(
     finally:
         db.request_owner.reset(token)
 
+    now_bj_dt = pnl_calendar.bj_now()
     today_bj = pnl_calendar.bj_today()
+    if now_bj_dt.date() != today_bj:
+        now_bj_dt = datetime.combine(today_bj, now_bj_dt.timetz(), tzinfo=BJ_TZ)
     live_version: FrozenLiveVersion | None = None
     if date_from <= today_bj <= date_to:
         live_version = _freeze_live_version(owner, today_bj.isoformat())
@@ -504,6 +519,8 @@ def load_or_reuse_snapshot(
         calculation_version=CALCULATION_VERSION,
         live_version=live_version,
         as_of=_build_as_of(date_to),
+        as_of_bj=now_bj_dt.isoformat(),
+        today_bj=today_bj,
         created_at_mono=now_mono,
         expires_at_mono=now_mono + SNAPSHOT_TTL_SECONDS,
         days=frozen_days,

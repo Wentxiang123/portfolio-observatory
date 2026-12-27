@@ -219,6 +219,9 @@ def enqueue_research_job(
     force: bool = False,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     initial_cursor: dict[str, Any] | None = None,
+    confirmed_input_version: str | None = None,
+    confirmed_target_evidence_version: str | None = None,
+    confirmation_token: str | None = None,
     clock: Callable[[], datetime] = now,
 ) -> tuple[ResearchJob, bool]:
     """Enqueue a research job with `owner + kind + canonical_scope + input_version` deduplication."""
@@ -230,15 +233,79 @@ def enqueue_research_job(
     owner_tok = request_owner.set(owner_id)
     try:
         with Session.begin() as s:
+            eff_scope_key = scope_key
+            eff_scope_payload = dict(scope_payload)
+            eff_cursor = dict(initial_cursor or {})
             if kind == KIND_ANALYTICS_BACKFILL:
-                from .analytics.backfill import acquire_owner_input_lock, compute_owner_input_version
+                from .analytics.backfill import (
+                    acquire_owner_input_lock,
+                    compute_owner_input_version,
+                    compute_target_evidence_version,
+                    verify_backfill_confirmation_token,
+                )
 
                 acquire_owner_input_lock(s, owner_id)
                 cur_lv = _read_owner_ledger_version(s, owner_id)
+                cur_iv, _bf_lv, _bf_mr = compute_owner_input_version(s, owner_id)
+                allow_fine = bool(eff_scope_payload.get('allow_overwrite_invalidated_fine', False))
+                fetch_prices = bool(eff_scope_payload.get('fetch_prices', True))
+                eff_force = bool(eff_scope_payload.get('force', force))
+                c_iv = str(confirmed_input_version or '').strip()
+                c_tev = str(confirmed_target_evidence_version or '').strip()
+                c_tok = str(confirmation_token or '').strip()
+                has_any_confirm = bool(c_iv or c_tev or c_tok)
+                has_all_confirm = bool(c_iv and c_tev and c_tok)
+
+                if allow_fine and not has_all_confirm:
+                    raise HTTPException(
+                        status_code=422,
+                        detail='允许覆盖失效精细日结时，必须携带用户确认试算的 confirmed_input_version、confirmed_target_evidence_version 与 confirmation_token。',
+                    )
+                if has_any_confirm and not has_all_confirm:
+                    raise HTTPException(
+                        status_code=422,
+                        detail='确认凭据不完整，请同时提供 confirmed_input_version、confirmed_target_evidence_version 与 confirmation_token。',
+                    )
+                if has_all_confirm:
+                    b_cur = str(eff_scope_payload['currency']).strip().upper()
+                    b_from = date.fromisoformat(str(eff_scope_payload['from']))
+                    b_to = date.fromisoformat(str(eff_scope_payload['to']))
+                    if not verify_backfill_confirmation_token(
+                        c_tok,
+                        owner=owner_id,
+                        currency=b_cur,
+                        date_from=b_from,
+                        date_to=b_to,
+                        input_version=c_iv,
+                        target_evidence_version=c_tev,
+                        force=eff_force,
+                        allow_overwrite_invalidated_fine=allow_fine,
+                        fetch_prices=fetch_prices,
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail='试算确认凭据无效或与当前币种、起止日期、强制重跑、覆盖策略或联网选项不匹配（若服务已重启请重新试算）。',
+                        )
+                    if c_iv != cur_iv:
+                        raise HTTPException(
+                            status_code=409,
+                            detail='账本、手填持仓或计算版本已变更，试算结果已过期，请重新试算后再确认。',
+                        )
+                    cur_tev = compute_target_evidence_version(s, owner_id, b_cur, b_from, b_to)
+                    if c_tev != cur_tev:
+                        raise HTTPException(
+                            status_code=409,
+                            detail='目标日结记录、重算标记或历史价格证据已变更，试算结果已过期，请重新试算后再确认。',
+                        )
+                    eff_scope_payload['expected_target_evidence_version'] = c_tev
+                    eff_scope_payload['confirmation_token'] = c_tok
+                    eff_cursor['expected_target_evidence_version'] = c_tev
+                    if allow_fine:
+                        eff_scope_key = f'{eff_scope_key}|tev={c_tev}'
                 if input_version is not None and str(input_version).strip():
                     eff_input_version = str(input_version).strip()
                 else:
-                    eff_input_version, _bf_lv, _bf_mr = compute_owner_input_version(s, owner_id)
+                    eff_input_version = cur_iv
             else:
                 cur_lv = _read_owner_ledger_version(s, owner_id)
                 if input_version is not None and str(input_version).strip():
@@ -247,7 +314,7 @@ def enqueue_research_job(
                     eff_input_version = f'ledger:{cur_lv}' if cur_lv is not None else 'ledger:none'
             if len(eff_input_version) > 80:
                 raise ValueError('输入版本标识长度不能超过 80。')
-            dedup_key = compute_dedup_key(owner_id, kind, scope_key, eff_input_version)
+            dedup_key = compute_dedup_key(owner_id, kind, eff_scope_key, eff_input_version)
 
             active_job = s.scalar(
                 select(ResearchJob)
@@ -279,12 +346,12 @@ def enqueue_research_job(
             new_job = ResearchJob(
                 owner_id=owner_id,
                 kind=kind,
-                scope_key=scope_key,
-                scope_payload=dict(scope_payload),
+                scope_key=eff_scope_key,
+                scope_payload=eff_scope_payload,
                 input_version=eff_input_version,
                 dedup_key=dedup_key,
                 status='queued',
-                cursor=dict(initial_cursor or {}),
+                cursor=eff_cursor,
                 result_summary={},
                 lease_token=None,
                 lease_owner=None,
@@ -391,6 +458,9 @@ def enqueue_analytics_backfill_job(
     allow_overwrite_invalidated_fine: bool = False,
     fetch_prices: bool = True,
     input_version: str | None = None,
+    confirmed_input_version: str | None = None,
+    confirmed_target_evidence_version: str | None = None,
+    confirmation_token: str | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     today_bj: date | None = None,
     clock: Callable[[], datetime] = now,
@@ -415,6 +485,9 @@ def enqueue_analytics_backfill_job(
         force=force,
         max_attempts=max_attempts,
         initial_cursor=initial_cursor,
+        confirmed_input_version=confirmed_input_version,
+        confirmed_target_evidence_version=confirmed_target_evidence_version,
+        confirmation_token=confirmation_token,
         clock=clock,
     )
     if not deduplicated:
@@ -781,6 +854,61 @@ def claim_research_job(
                 job.error_code = 'ledger_version_changed'
                 job.error_message = '账本版本已变更（可能发生导入或撤销），已中止旧任务。'
                 return True, None
+
+            if job.kind == KIND_ANALYTICS_BACKFILL:
+                from .analytics.backfill import (
+                    acquire_owner_input_lock,
+                    compute_owner_input_version,
+                    compute_target_evidence_version,
+                )
+
+                acquire_owner_input_lock(s, job.owner_id)
+                cur_iv, _bf_lv, _bf_mr = compute_owner_input_version(s, job.owner_id)
+                if cur_iv != job.input_version:
+                    job.status = 'failed'
+                    job.lease_token = None
+                    job.lease_owner = None
+                    job.lease_until = None
+                    job.finished_at = cur_now
+                    job.updated_at = cur_now
+                    job.error_code = 'input_version_changed'
+                    job.error_message = '账本或手填持仓版本已变更，已中止旧回填任务。'
+                    return True, None
+                sp_bf = dict(job.scope_payload or {})
+                cur_cursor_bf = dict(job.cursor or {})
+                exp_tev = str(
+                    cur_cursor_bf.get('expected_target_evidence_version')
+                    or sp_bf.get('expected_target_evidence_version')
+                    or ''
+                ).strip()
+                if bool(sp_bf.get('allow_overwrite_invalidated_fine')) and not exp_tev:
+                    job.status = 'failed'
+                    job.lease_token = None
+                    job.lease_owner = None
+                    job.lease_until = None
+                    job.finished_at = cur_now
+                    job.updated_at = cur_now
+                    job.error_code = 'missing_confirmation_credentials'
+                    job.error_message = '旧排队任务允许覆盖失效精细日结但缺少试算确认凭据，已拒绝执行，请重新试算确认。'
+                    return True, None
+                if exp_tev:
+                    cur_tev = compute_target_evidence_version(
+                        s,
+                        job.owner_id,
+                        str(sp_bf['currency']).strip().upper(),
+                        date.fromisoformat(str(sp_bf['from'])),
+                        date.fromisoformat(str(sp_bf['to'])),
+                    )
+                    if cur_tev != exp_tev:
+                        job.status = 'failed'
+                        job.lease_token = None
+                        job.lease_owner = None
+                        job.lease_until = None
+                        job.finished_at = cur_now
+                        job.updated_at = cur_now
+                        job.error_code = 'target_evidence_changed'
+                        job.error_message = '目标日结记录、重算标记或历史价格证据已变更，已中止旧回填任务。'
+                        return True, None
 
             if job.kind == KIND_SEC_FILINGS_REFRESH:
                 sp = dict(job.scope_payload or {})
@@ -1158,6 +1286,28 @@ def commit_research_job_chunk(
                 from .analytics.backfill import commit_backfill_shard
 
                 bf_cur, bf_docs, bf_force, bf_allow_fine = outcome.backfill_commit
+                sp_bf = dict(row.scope_payload or {})
+                row_cursor_bf = dict(row.cursor or {})
+                exp_tev = (
+                    str(
+                        row_cursor_bf.get('expected_target_evidence_version')
+                        or sp_bf.get('expected_target_evidence_version')
+                        or ''
+                    ).strip()
+                    or None
+                )
+                if bf_allow_fine and not exp_tev:
+                    row.status = 'failed'
+                    row.lease_token = None
+                    row.lease_owner = None
+                    row.lease_until = None
+                    row.finished_at = commit_now
+                    row.updated_at = commit_now
+                    row.error_code = 'missing_confirmation_credentials'
+                    row.error_message = '旧排队任务允许覆盖失效精细日结但缺少试算确认凭据，已拒绝写入。'
+                    return 'missing_confirmation_credentials', None
+                ev_from = date.fromisoformat(str(sp_bf['from'])) if (exp_tev and sp_bf.get('from')) else None
+                ev_to = date.fromisoformat(str(sp_bf['to'])) if (exp_tev and sp_bf.get('to')) else None
                 bf_res = commit_backfill_shard(
                     s,
                     row.owner_id,
@@ -1166,6 +1316,9 @@ def commit_research_job_chunk(
                     force=bf_force,
                     allow_overwrite_invalidated_fine=bf_allow_fine,
                     expected_input_version=row.input_version,
+                    expected_target_evidence_version=exp_tev,
+                    evidence_date_from=ev_from,
+                    evidence_date_to=ev_to,
                     price_bar_writes=outcome.price_bar_writes,
                 )
                 if bf_res.get('input_version_changed'):
@@ -1178,6 +1331,16 @@ def commit_research_job_chunk(
                     row.error_code = 'input_version_changed'
                     row.error_message = '账本或手填持仓版本已变更，已放弃本片写入（含价格缓存）。'
                     return 'input_version_changed', None
+                if bf_res.get('target_evidence_changed'):
+                    row.status = 'failed'
+                    row.lease_token = None
+                    row.lease_owner = None
+                    row.lease_until = None
+                    row.finished_at = commit_now
+                    row.updated_at = commit_now
+                    row.error_code = 'target_evidence_changed'
+                    row.error_message = '目标日结记录、重算标记或历史价格证据已变更，已放弃本片写入（含价格缓存）。'
+                    return 'target_evidence_changed', None
                 if bf_res.get('lock_conflict'):
                     # Shared advisory lock busy (e.g. concurrent refresh_calendar_range): back off cleanly
                     row.status = 'queued'
@@ -1190,6 +1353,8 @@ def commit_research_job_chunk(
                     row.error_code = 'advisory_lock_busy'
                     row.error_message = '日历正在更新，回填分片已自动退避稍后重试。'
                     return 'requeued', None
+                if bf_res.get('next_target_evidence_version'):
+                    next_cursor['expected_target_evidence_version'] = bf_res['next_target_evidence_version']
                 written_clean = int(bf_res.get('written_clean') or 0)
                 written_conflict = int(bf_res.get('written_conflict') or 0)
                 written_incomplete = int(bf_res.get('written_incomplete') or 0)

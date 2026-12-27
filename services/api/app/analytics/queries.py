@@ -4,13 +4,13 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any
 
 from sqlalchemy import select
 
-from .. import daily_pnl_repo, db, pnl_calendar, trades_unified
+from .. import daily_pnl_repo, db, market_sessions, pnl_calendar, trades_unified
 from ..v3_models import DailyPnlRow
 from . import behavior as behavior_mod, performance as perf_mod, review as review_mod
 from .schemas import (
@@ -30,6 +30,7 @@ from .schemas import (
     CoverageResponse,
     CoverageSummary,
     DailyBreakdownItem,
+    DayPhase,
     EvidenceData,
     EvidenceRef,
     EvidenceResponse,
@@ -42,6 +43,7 @@ from .schemas import (
     QualitySummary,
     ReviewQueryParams,
     ReviewResponse,
+    SettlementState,
 )
 from .snapshot import (
     AnalyticsSnapshot,
@@ -112,13 +114,208 @@ class _EvaluatedSnapshot:
     full_range_computable: bool = False
 
 
+def _classify_gap_day(
+    snap: AnalyticsSnapshot,
+    day_obj: date,
+    doc: Mapping[str, Any] | None,
+    *,
+    doc_status: str,
+    day_reasons: list[str],
+    missing_count: int,
+    fallback_markets: set[str],
+    fallback_asset_types: set[str],
+) -> tuple[DayPhase, SettlementState | None, list[str], str]:
+    """Classify a gap day into (day_phase, settlement_state, evidence_codes, bucket).
+
+    `bucket` is one of: `'historical' | 'today_pending' | 'today_anomaly' | 'future'`.
+    Uses ONLY already-loaded snapshot docs, recalc marks, and local `market_sessions` (zero replay).
+    """
+    if day_obj > snap.today_bj:
+        return 'future', None, ['after_today_bj'], 'future'
+
+    evidence_codes: list[str] = []
+
+    def add_ev(code: str) -> None:
+        if code not in evidence_codes:
+            evidence_codes.append(code)
+
+    if day_obj < snap.today_bj:
+        if doc is None:
+            add_ev('missing_daily_doc')
+            return 'historical', 'unknown', evidence_codes, 'historical'
+        if 'missing_valuation' in day_reasons:
+            add_ev('missing_asset_price')
+        if 'cash_conflict' in day_reasons:
+            add_ev('cash_conflict')
+        if 'stale_revision' in day_reasons:
+            if snap.earliest_invalidation_date is not None and day_obj >= snap.earliest_invalidation_date:
+                add_ev('recalc_mark_active')
+            else:
+                add_ev('ledger_version_mismatch')
+        if any(
+            r in day_reasons
+            for r in ('stale_calculation_version', 'unsupported_calculation_version', 'missing_calculation_version')
+        ):
+            add_ev('calculation_version_mismatch')
+        if 'missing_doc_ledger_version' in day_reasons:
+            add_ev('missing_doc_ledger_version')
+        if 'daily_reconciliation_mismatch' in day_reasons or 'opening_closing_mismatch' in day_reasons:
+            add_ev('reconciliation_mismatch')
+        if 'settlement_not_allowed' in day_reasons:
+            add_ev('settlement_not_allowed')
+        if 'estimated_valuation' in day_reasons:
+            add_ev('estimated_valuation')
+        if 'missing_day' in day_reasons:
+            add_ev('missing_daily_doc')
+
+        has_anomaly = any(
+            r in day_reasons
+            for r in (
+                'missing_valuation',
+                'cash_conflict',
+                'stale_revision',
+                'stale_calculation_version',
+                'unsupported_calculation_version',
+                'missing_calculation_version',
+                'missing_doc_ledger_version',
+                'daily_reconciliation_mismatch',
+                'opening_closing_mismatch',
+                'missing_daily_totals',
+                'settlement_not_allowed',
+            )
+        )
+        if has_anomaly:
+            return 'historical', 'anomaly', evidence_codes, 'historical'
+        if doc_status in {'missing', 'empty', ''}:
+            return 'historical', 'unknown', evidence_codes, 'historical'
+        return 'historical', 'settled', evidence_codes, 'historical'
+
+    # day_obj == snap.today_bj
+    hard_anomaly_reasons = {
+        'cash_conflict',
+        'stale_revision',
+        'stale_calculation_version',
+        'unsupported_calculation_version',
+        'missing_calculation_version',
+        'missing_doc_ledger_version',
+        'daily_reconciliation_mismatch',
+        'opening_closing_mismatch',
+        'missing_daily_totals',
+    }
+    if any(r in hard_anomaly_reasons for r in day_reasons):
+        for r in day_reasons:
+            if r in hard_anomaly_reasons:
+                add_ev(r)
+        return 'today', 'anomaly', evidence_codes, 'today_anomaly'
+
+    doc_markets = set(doc.get('markets') or ()) if doc is not None else set()
+    doc_asset_types = set(doc.get('asset_types') or ()) if doc is not None else set()
+    eff_markets = doc_markets or fallback_markets
+    eff_asset_types = doc_asset_types or fallback_asset_types
+
+    now_bj_dt = datetime.fromisoformat(snap.as_of_bj)
+    now_utc = now_bj_dt.astimezone(timezone.utc)
+
+    intraday_markets: list[str] = []
+    pending_markets: list[str] = []
+    fund_pending = False
+
+    for mkt in sorted(eff_markets):
+        if mkt == 'FUND_CN':
+            if market_sessions.is_trading_day('CN_SH', day_obj):
+                if now_bj_dt.hour < 22:
+                    fund_pending = True
+                    add_ev('fund_nav_pending_publish')
+            else:
+                add_ev('market_closed:FUND_CN')
+        elif mkt in market_sessions.CONTINUOUS_MARKETS:
+            if market_sessions.is_market_open(mkt, now_utc):
+                intraday_markets.append(mkt)
+                add_ev(f'market_intraday:{mkt}')
+            else:
+                add_ev(f'market_closed:{mkt}')
+        elif mkt in market_sessions.ALL_CALENDAR_MARKETS:
+            if market_sessions.is_market_open(mkt, now_utc):
+                intraday_markets.append(mkt)
+                add_ev(f'market_intraday:{mkt}')
+            else:
+                sb = market_sessions.get_session_bounds_utc(mkt, day_obj)
+                if sb is not None:
+                    if now_utc < sb.open_utc:
+                        pending_markets.append(mkt)
+                        add_ev(f'market_pre_open:{mkt}')
+                    elif now_utc < sb.auction_end_utc:
+                        intraday_markets.append(mkt)
+                        add_ev(f'market_intraday:{mkt}')
+                    else:
+                        add_ev(f'market_closed_after_session:{mkt}')
+                else:
+                    add_ev(f'market_closed:{mkt}')
+
+    if 'fund' in eff_asset_types and 'FUND_CN' not in eff_markets and snap.currency == 'CNY':
+        if market_sessions.is_trading_day('CN_SH', day_obj) and now_bj_dt.hour < 22:
+            fund_pending = True
+            add_ev('fund_nav_pending_publish')
+
+    if intraday_markets:
+        return 'today', 'intraday', evidence_codes, 'today_pending'
+    if fund_pending or pending_markets:
+        return 'today', 'pending_publish', evidence_codes, 'today_pending'
+    if doc is not None and (doc_status == 'provisional' or bool(doc.get('is_provisional'))):
+        add_ev('doc_provisional')
+        return 'today', 'pending_publish', evidence_codes, 'today_pending'
+    if doc is not None and doc.get('settlement_allowed') is False:
+        add_ev('settlement_not_allowed')
+        return 'today', 'anomaly', evidence_codes, 'today_anomaly'
+    if doc is None:
+        if not eff_markets:
+            add_ev('no_daily_doc_and_no_market_evidence')
+        else:
+            add_ev('missing_daily_doc')
+        return 'today', 'unknown', evidence_codes, 'today_anomaly'
+    if missing_count > 0:
+        add_ev('missing_asset_price')
+        return 'today', 'anomaly', evidence_codes, 'today_anomaly'
+    if 'estimated_valuation' in day_reasons:
+        add_ev('estimated_valuation')
+        return 'today', 'settled', evidence_codes, 'today_anomaly'
+    return 'today', 'unknown', evidence_codes, 'today_anomaly'
+
+
 def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
     tol = _currency_tolerance(snap.currency)
-    expected_days = len(snap.days)
+    effective_days: list[tuple[str, Mapping[str, Any] | None]] = []
+    future_excluded_dates: list[str] = []
+    for iso_day, doc in snap.days:
+        try:
+            d_obj = date.fromisoformat(iso_day)
+        except ValueError:
+            d_obj = snap.today_bj
+        if d_obj > snap.today_bj:
+            future_excluded_dates.append(iso_day)
+        else:
+            effective_days.append((iso_day, doc))
+
+    fallback_markets: set[str] = set()
+    fallback_asset_types: set[str] = set()
+    for _iso, doc in effective_days:
+        if doc is None:
+            continue
+        for m in (doc.get('markets') or ()):
+            if isinstance(m, str) and m:
+                fallback_markets.add(m)
+        for at in (doc.get('asset_types') or ()):
+            if isinstance(at, str) and at:
+                fallback_asset_types.add(at)
+
+    expected_days = len(effective_days)
     covered_days = 0
     missing_dates: list[str] = []
     estimated_dates: list[str] = []
     stale_dates: list[str] = []
+    historical_gap_dates: list[str] = []
+    today_pending_dates: list[str] = []
+    today_anomaly_dates: list[str] = []
     missing_symbols_set: set[str] = set()
     gaps: list[CoverageGap] = []
     reason_codes: list[str] = []
@@ -133,6 +330,17 @@ def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
     def add_warning(msg: str) -> None:
         if msg not in warnings:
             warnings.append(msg)
+
+    def _record_gap_bucket(iso_day: str, bucket: str) -> None:
+        if bucket == 'historical':
+            if iso_day not in historical_gap_dates:
+                historical_gap_dates.append(iso_day)
+        elif bucket == 'today_pending':
+            if iso_day not in today_pending_dates:
+                today_pending_dates.append(iso_day)
+        elif bucket == 'today_anomaly':
+            if iso_day not in today_anomaly_dates:
+                today_anomaly_dates.append(iso_day)
 
     missing_ledger_version = snap.ledger_version is None
     if missing_ledger_version:
@@ -169,10 +377,31 @@ def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
         has_price_pnl = True
         has_unattributed = True
 
-        for idx, (iso_day, doc) in enumerate(snap.days):
+        for idx, (iso_day, doc) in enumerate(effective_days):
+            day_obj = date.fromisoformat(iso_day)
             if doc is None:
                 missing_dates.append(iso_day)
-                gaps.append(CoverageGap(date=iso_day, status='missing', reasons=['missing_day']))
+                d_phase, s_state, ev_codes, bucket = _classify_gap_day(
+                    snap,
+                    day_obj,
+                    None,
+                    doc_status='missing',
+                    day_reasons=['missing_day'],
+                    missing_count=0,
+                    fallback_markets=fallback_markets,
+                    fallback_asset_types=fallback_asset_types,
+                )
+                _record_gap_bucket(iso_day, bucket)
+                gaps.append(
+                    CoverageGap(
+                        date=iso_day,
+                        status='missing',
+                        reasons=['missing_day'],
+                        day_phase=d_phase,
+                        settlement_state=s_state,
+                        evidence_codes=ev_codes,
+                    )
+                )
                 all_days_have_totals = False
                 all_days_have_components = False
                 prev_closing = None
@@ -203,12 +432,26 @@ def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
             if doc_status in {'missing', 'empty', 'future', ''} or missing_count > 0:
                 day_reasons.append('missing_valuation' if missing_count > 0 else 'missing_day')
                 missing_dates.append(iso_day)
+                d_phase, s_state, ev_codes, bucket = _classify_gap_day(
+                    snap,
+                    day_obj,
+                    doc,
+                    doc_status=doc_status or 'missing',
+                    day_reasons=day_reasons,
+                    missing_count=missing_count,
+                    fallback_markets=fallback_markets,
+                    fallback_asset_types=fallback_asset_types,
+                )
+                _record_gap_bucket(iso_day, bucket)
                 gaps.append(
                     CoverageGap(
                         date=iso_day,
                         status=doc_status or 'missing',
                         reasons=day_reasons,
                         missing_symbols=day_missing_symbols,
+                        day_phase=d_phase,
+                        settlement_state=s_state,
+                        evidence_codes=ev_codes,
                     )
                 )
                 all_days_have_totals = False
@@ -391,12 +634,26 @@ def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
                 all_days_have_components = False
 
             if day_reasons:
+                d_phase, s_state, ev_codes, bucket = _classify_gap_day(
+                    snap,
+                    day_obj,
+                    doc,
+                    doc_status=doc_status or 'partial',
+                    day_reasons=day_reasons,
+                    missing_count=missing_count,
+                    fallback_markets=fallback_markets,
+                    fallback_asset_types=fallback_asset_types,
+                )
+                _record_gap_bucket(iso_day, bucket)
                 gaps.append(
                     CoverageGap(
                         date=iso_day,
                         status=doc_status or 'partial',
                         reasons=day_reasons,
                         missing_symbols=day_missing_symbols,
+                        day_phase=d_phase,
+                        settlement_state=s_state,
+                        evidence_codes=ev_codes,
                     )
                 )
 
@@ -536,12 +793,18 @@ def _evaluate_snapshot(snap: AnalyticsSnapshot) -> _EvaluatedSnapshot:
         ]
 
         coverage_data = CoverageData(
+            as_of_bj=snap.as_of_bj,
+            today_bj=snap.today_bj.isoformat(),
             first_covered_date=first_covered_date,
             last_covered_date=last_covered_date,
             missing_dates=missing_dates,
             estimated_dates=estimated_dates,
             stale_dates=stale_dates,
             missing_symbols=sorted(missing_symbols_set),
+            historical_gap_dates=historical_gap_dates,
+            today_pending_dates=today_pending_dates,
+            today_anomaly_dates=today_anomaly_dates,
+            future_excluded_dates=future_excluded_dates,
             gaps=gaps,
             metrics=metrics,
         )
@@ -596,6 +859,8 @@ def query_coverage(owner: str, params: AnalyticsQueryParams) -> CoverageResponse
         scope=_scope_for(snap),
         source=snap.source,
         as_of=snap.as_of,
+        as_of_bj=snap.as_of_bj,
+        today_bj=snap.today_bj.isoformat(),
         currency=snap.currency,
         valuation_mode='daily_close',
         status=ev.status,

@@ -18,6 +18,15 @@ SNAPSHOT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 AnalyticsStatus = Literal['complete', 'partial', 'unavailable', 'error']
 AnalyticsSource = Literal['legacy', 'v3']
 ValuationMode = Literal['daily_close']
+DayPhase = Literal['historical', 'today', 'future']
+SettlementState = Literal[
+    'settled',
+    'intraday',
+    'pending_publish',
+    'market_closed',
+    'anomaly',
+    'unknown',
+]
 
 
 class AnalyticsQueryParams(BaseModel):
@@ -116,6 +125,9 @@ class CoverageGap(BaseModel):
     status: str
     reasons: list[str] = Field(default_factory=list)
     missing_symbols: list[str] = Field(default_factory=list)
+    day_phase: DayPhase = 'historical'
+    settlement_state: SettlementState | None = None
+    evidence_codes: list[str] = Field(default_factory=list)
 
 
 class MetricAvailability(BaseModel):
@@ -126,12 +138,18 @@ class MetricAvailability(BaseModel):
 
 
 class CoverageData(BaseModel):
+    as_of_bj: str | None = None
+    today_bj: str | None = None
     first_covered_date: str | None = None
     last_covered_date: str | None = None
     missing_dates: list[str] = Field(default_factory=list)
     estimated_dates: list[str] = Field(default_factory=list)
     stale_dates: list[str] = Field(default_factory=list)
     missing_symbols: list[str] = Field(default_factory=list)
+    historical_gap_dates: list[str] = Field(default_factory=list)
+    today_pending_dates: list[str] = Field(default_factory=list)
+    today_anomaly_dates: list[str] = Field(default_factory=list)
+    future_excluded_dates: list[str] = Field(default_factory=list)
     gaps: list[CoverageGap] = Field(default_factory=list)
     metrics: list[MetricAvailability] = Field(default_factory=list)
 
@@ -398,6 +416,8 @@ class AnalyticsEnvelope(BaseModel):
 
 class CoverageResponse(AnalyticsEnvelope):
     tool: Literal['get_coverage'] = 'get_coverage'
+    as_of_bj: str | None = None
+    today_bj: str | None = None
     data: CoverageData
 
 
@@ -658,6 +678,9 @@ class BackfillPreviewRequest(BaseModel):
     date_to: date = Field(alias='to')
     currency: str
     include_trial: bool = True
+    force: bool = False
+    allow_overwrite_invalidated_fine: bool = False
+    fetch_prices: bool = True
 
     @field_validator('date_from', 'date_to', mode='before')
     @classmethod
@@ -691,9 +714,29 @@ class BackfillPreviewRequest(BaseModel):
 
 class BackfillEnqueueRequest(BackfillPreviewRequest):
     chunk_days: int = Field(default=31, ge=1, le=31)
-    force: bool = False
-    allow_overwrite_invalidated_fine: bool = False
-    fetch_prices: bool = True
+    confirmed_input_version: str | None = Field(default=None, max_length=120)
+    confirmed_target_evidence_version: str | None = Field(default=None, max_length=120)
+    confirmation_token: str | None = Field(default=None, max_length=120)
+
+
+class BackfillDraftClue(BaseModel):
+    source_id: str
+    filename: str
+    status: str
+    platform_display: str = ''
+    currency_hint: str | None = None
+    updated_at: str | None = None
+    note: str = '存在待核对导入草稿（仅供参考，不代表其直接导致当前缺口）'
+
+
+class BackfillTrialProblemDay(BaseModel):
+    date: str
+    day_phase: DayPhase = 'historical'
+    status: str
+    issue_type: str
+    missing_symbols: list[str] = Field(default_factory=list)
+    can_backfill: bool = False
+    reasons: list[str] = Field(default_factory=list)
 
 
 class BackfillInventoryCounts(BaseModel):
@@ -734,7 +777,14 @@ class BackfillPreviewResponse(BaseModel):
     currency: str
     date_from: str = Field(alias='from')
     date_to: str = Field(alias='to')
+    as_of_bj: str | None = None
+    today_bj: str | None = None
+    force: bool = False
+    allow_overwrite_invalidated_fine: bool = False
+    fetch_prices: bool = True
     input_version: str
+    target_evidence_version: str = ''
+    confirmation_token: str | None = None
     ledger_version: int | None = None
     calculation_version: int = CALCULATION_VERSION
     first_verifiable_date: str | None = None
@@ -743,7 +793,16 @@ class BackfillPreviewResponse(BaseModel):
     affected_days: int
     invalidated_months: list[str] = Field(default_factory=list)
     recalc_marks: list[dict[str, object]] = Field(default_factory=list)
+    day_states: dict[str, str] = Field(default_factory=dict)
+    draft_clues: list[BackfillDraftClue] = Field(default_factory=list)
+    checklist_items: list[str] = Field(default_factory=list)
     trial_summary: BackfillTrialSummary | None = None
+    trial_problem_days: list[BackfillTrialProblemDay] = Field(default_factory=list)
+    trial_problem_days_total: int = 0
+    trial_problem_days_truncated: bool = False
+    backfillable_from: str | None = None
+    backfillable_to: str | None = None
+    backfillable_days: int = 0
     overlap_diffs: list[BackfillOverlapDiff] = Field(default_factory=list)
     fx_warnings: list[str] = Field(default_factory=list)
 

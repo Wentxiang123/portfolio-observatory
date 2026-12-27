@@ -81,7 +81,23 @@ def test_worker_rejects_manual_change_after_replay(owner):
 
 
 def test_consent_not_inherited_during_dedup(owner):
-    authorized, _ = jobs.enqueue_analytics_backfill_job(owner, **SCOPE, allow_overwrite_invalidated_fine=True)
+    prev = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date.fromisoformat(DAY),
+        date_to=date.fromisoformat(DAY),
+        include_trial=True,
+        allow_overwrite_invalidated_fine=True,
+        fetch_prices=False,
+    )
+    authorized, _ = jobs.enqueue_analytics_backfill_job(
+        owner,
+        **SCOPE,
+        allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev['input_version'],
+        confirmed_target_evidence_version=prev['target_evidence_version'],
+        confirmation_token=prev['confirmation_token'],
+    )
     ordinary, _ = jobs.enqueue_analytics_backfill_job(owner, **SCOPE)
     assert ordinary.id != authorized.id
     assert not ordinary.scope_payload['allow_overwrite_invalidated_fine']
