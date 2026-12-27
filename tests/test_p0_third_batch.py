@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import httpx
 import pytest
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'services' / 'api'))
 
 from app import db, main, pnl_calendar, research_jobs as jobs
-from app.analytics import lookthrough as lt_mod, price_evidence as pe
+from app.analytics import backfill as bf, lookthrough as lt_mod, price_evidence as pe
 from test_a5_lookthrough_scenario_vol import (
     _seed_cash,
     _seed_daily_calendar_snapshot,
@@ -407,12 +408,47 @@ def test_batch3_historical_lookthrough_recovers_via_readonly_replay_when_calenda
 def test_batch3_backfill_dedup_isolates_fetch_prices_and_overwrite_fine(owner):
     """Same range with different fetch_prices or allow_overwrite_invalidated_fine MUST stay isolated; identical semantics dedup."""
     base = dict(currency='USD', date_from='2026-11-01', date_to='2026-11-10')
+    d_from, d_to = date(2026, 11, 1), date(2026, 11, 10)
+    prev_f0_o1 = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=d_from,
+        date_to=d_to,
+        include_trial=True,
+        allow_overwrite_invalidated_fine=True,
+        fetch_prices=False,
+    )
+    prev_f1_o1 = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=d_from,
+        date_to=d_to,
+        include_trial=True,
+        allow_overwrite_invalidated_fine=True,
+        fetch_prices=True,
+    )
 
     # All 4 combinations of (fetch_prices, allow_overwrite_invalidated_fine) MUST create 4 distinct jobs!
     j_f0_o0, d1 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=False, allow_overwrite_invalidated_fine=False)
     j_f1_o0, d2 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=True, allow_overwrite_invalidated_fine=False)
-    j_f0_o1, d3 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=False, allow_overwrite_invalidated_fine=True)
-    j_f1_o1, d4 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=True, allow_overwrite_invalidated_fine=True)
+    j_f0_o1, d3 = jobs.enqueue_analytics_backfill_job(
+        owner,
+        **base,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_f0_o1['input_version'],
+        confirmed_target_evidence_version=prev_f0_o1['target_evidence_version'],
+        confirmation_token=prev_f0_o1['confirmation_token'],
+    )
+    j_f1_o1, d4 = jobs.enqueue_analytics_backfill_job(
+        owner,
+        **base,
+        fetch_prices=True,
+        allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_f1_o1['input_version'],
+        confirmed_target_evidence_version=prev_f1_o1['target_evidence_version'],
+        confirmation_token=prev_f1_o1['confirmation_token'],
+    )
 
     assert (d1, d2, d3, d4) == (False, False, False, False)
     ids = {j_f0_o0.id, j_f1_o0.id, j_f0_o1.id, j_f1_o1.id}
@@ -425,7 +461,15 @@ def test_batch3_backfill_dedup_isolates_fetch_prices_and_overwrite_fine(owner):
     # Identical semantic requests MUST still deduplicate cleanly!
     rep_f0, dup_f0 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=False, allow_overwrite_invalidated_fine=False)
     rep_f1, dup_f1 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=True, allow_overwrite_invalidated_fine=False)
-    rep_o1, dup_o1 = jobs.enqueue_analytics_backfill_job(owner, **base, fetch_prices=True, allow_overwrite_invalidated_fine=True)
+    rep_o1, dup_o1 = jobs.enqueue_analytics_backfill_job(
+        owner,
+        **base,
+        fetch_prices=True,
+        allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_f1_o1['input_version'],
+        confirmed_target_evidence_version=prev_f1_o1['target_evidence_version'],
+        confirmation_token=prev_f1_o1['confirmation_token'],
+    )
     assert dup_f0 is True and rep_f0.id == j_f0_o0.id
     assert dup_f1 is True and rep_f1.id == j_f1_o0.id
     assert dup_o1 is True and rep_o1.id == j_f1_o1.id
@@ -916,7 +960,17 @@ def test_batch3_backfill_job_reports_failed_or_partial_and_never_dedups_incomple
     assert int(done_partial.result_summary.get('written_clean_days') or 0) == 1
     assert int(done_partial.result_summary.get('needs_explicit_recalc') or 0) == 2
 
-    # 5d. Authorized overwrite (allow_overwrite_invalidated_fine=True) succeeds completely & deduplicates cleanly!
+    # 5d. Authorized overwrite (allow_overwrite_invalidated_fine=True) with real trial confirmation succeeds completely;
+    #     after overwrite mutates target docs, old credentials MUST 409, and re-trialing deduplicates cleanly on identical new evidence!
+    prev_auth = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date(2026, 8, 1),
+        date_to=date(2026, 8, 3),
+        include_trial=True,
+        allow_overwrite_invalidated_fine=True,
+        fetch_prices=False,
+    )
     j_auth, dup_auth = jobs.enqueue_analytics_backfill_job(
         owner,
         currency='USD',
@@ -924,24 +978,72 @@ def test_batch3_backfill_job_reports_failed_or_partial_and_never_dedups_incomple
         date_to='2026-08-03',
         fetch_prices=False,
         allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_auth['input_version'],
+        confirmed_target_evidence_version=prev_auth['target_evidence_version'],
+        confirmation_token=prev_auth['confirmation_token'],
     )
     assert dup_auth is False
-    assert jobs.run_research_job_once(job_id_filter=j_auth.id) is True
-    done_auth = jobs.get_research_job(owner, j_auth.id)
-    assert done_auth is not None
-    assert done_auth.status == 'succeeded'
-    assert done_auth.error_code is None
-
-    j_auth_dup, dup_auth2 = jobs.enqueue_analytics_backfill_job(
+    # Same-evidence duplicate before execution deduplicates cleanly onto active j_auth!
+    j_auth_active_dup, dup_active = jobs.enqueue_analytics_backfill_job(
         owner,
         currency='USD',
         date_from='2026-08-01',
         date_to='2026-08-03',
         fetch_prices=False,
         allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_auth['input_version'],
+        confirmed_target_evidence_version=prev_auth['target_evidence_version'],
+        confirmation_token=prev_auth['confirmation_token'],
     )
-    assert dup_auth2 is True
-    assert j_auth_dup.id == j_auth.id
+    assert dup_active is True
+    assert j_auth_active_dup.id == j_auth.id
+
+    assert jobs.run_research_job_once(job_id_filter=j_auth.id) is True
+    done_auth = jobs.get_research_job(owner, j_auth.id)
+    assert done_auth is not None
+    assert done_auth.status == 'succeeded'
+    assert done_auth.error_code is None
+
+    # Old confirmation credentials are now stale after target docs were overwritten -> MUST raise 409!
+    with pytest.raises(HTTPException) as exc_stale:
+        jobs.enqueue_analytics_backfill_job(
+            owner,
+            currency='USD',
+            date_from='2026-08-01',
+            date_to='2026-08-03',
+            fetch_prices=False,
+            allow_overwrite_invalidated_fine=True,
+            confirmed_input_version=prev_auth['input_version'],
+            confirmed_target_evidence_version=prev_auth['target_evidence_version'],
+            confirmation_token=prev_auth['confirmation_token'],
+        )
+    assert exc_stale.value.status_code == 409
+
+    # Re-trial on post-overwrite evidence -> matches succeeded j_auth's post-completion cursor digest and reuses j_auth!
+    prev_post = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date(2026, 8, 1),
+        date_to=date(2026, 8, 3),
+        include_trial=True,
+        allow_overwrite_invalidated_fine=True,
+        fetch_prices=False,
+    )
+    assert prev_post['target_evidence_version'] != prev_auth['target_evidence_version']
+    assert done_auth.cursor.get('expected_target_evidence_version') == prev_post['target_evidence_version']
+    j_post, dup_post = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from='2026-08-01',
+        date_to='2026-08-03',
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=True,
+        confirmed_input_version=prev_post['input_version'],
+        confirmed_target_evidence_version=prev_post['target_evidence_version'],
+        confirmation_token=prev_post['confirmation_token'],
+    )
+    assert dup_post is True
+    assert j_post.id == j_auth.id
 
     # 5e. Cash conflict (withdrawal exceeding cash balance -> negative cash) -> failed (cash_conflict), NOT succeeded/deduped
     with db.Session.begin() as s:

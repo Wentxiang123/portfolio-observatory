@@ -690,3 +690,122 @@ def test_b23_legacy_queued_unconfirmed_overwrite_job_rejected_on_claim(owner):
     rejected = jobs.get_research_job(owner, legacy_id)
     assert rejected.status == 'failed'
     assert rejected.error_code == 'missing_confirmation_credentials'
+
+
+def test_b23_ordinary_confirmed_isolated_from_unconfirmed_and_evidence_or_force_changes(owner):
+    """Confirmed ordinary backfill (allow_overwrite_invalidated_fine=False) is isolated from unconfirmed legacy jobs,
+    isolates force=True vs force=False, and never reuses a succeeded job after external target evidence changes.
+    """
+    _seed_sgov_month_with_ledger(owner)
+    day = '2026-11-29'
+    key = pnl_calendar.day_setting_key(owner, 'USD', day)
+
+    # 1. Enqueue & succeed an UNCONFIRMED legacy ordinary job
+    j_unconf, dup_u = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from=day,
+        date_to=day,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=False,
+    )
+    assert dup_u is False
+    assert jobs.run_research_job_once(job_id_filter=j_unconf.id) is True
+    assert jobs.get_research_job(owner, j_unconf.id).status == 'succeeded'
+
+    # 2. Confirmed ordinary job MUST NOT dedup onto the unconfirmed legacy succeeded job!
+    prev_ord = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date.fromisoformat(day),
+        date_to=date.fromisoformat(day),
+        include_trial=True,
+        force=False,
+        allow_overwrite_invalidated_fine=False,
+        fetch_prices=False,
+    )
+    j_conf, dup_c = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from=day,
+        date_to=day,
+        force=False,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=False,
+        confirmed_input_version=prev_ord['input_version'],
+        confirmed_target_evidence_version=prev_ord['target_evidence_version'],
+        confirmation_token=prev_ord['confirmation_token'],
+    )
+    assert dup_c is False
+    assert j_conf.id != j_unconf.id
+    assert jobs.run_research_job_once(job_id_filter=j_conf.id) is True
+    assert jobs.get_research_job(owner, j_conf.id).status == 'succeeded'
+
+    # 3. Same evidence + same policy (force=False) reuses succeeded j_conf
+    j_conf_dup, dup_c2 = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from=day,
+        date_to=day,
+        force=False,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=False,
+        confirmed_input_version=prev_ord['input_version'],
+        confirmed_target_evidence_version=prev_ord['target_evidence_version'],
+        confirmation_token=prev_ord['confirmation_token'],
+    )
+    assert dup_c2 is True and j_conf_dup.id == j_conf.id
+
+    # 4. Confirmed force=True preview MUST NOT dedup onto force=False succeeded job!
+    prev_force = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date.fromisoformat(day),
+        date_to=date.fromisoformat(day),
+        include_trial=True,
+        force=True,
+        allow_overwrite_invalidated_fine=False,
+        fetch_prices=False,
+    )
+    j_force, dup_f = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from=day,
+        date_to=day,
+        force=True,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=False,
+        confirmed_input_version=prev_force['input_version'],
+        confirmed_target_evidence_version=prev_force['target_evidence_version'],
+        confirmation_token=prev_force['confirmation_token'],
+    )
+    assert dup_f is False and j_force.id != j_conf.id
+
+    # 5. External target evidence mutation -> fresh preview MUST NOT reuse old succeeded j_conf!
+    with db.Session.begin() as s:
+        row = s.get(db.Setting, key)
+        row.value = dict(row.value, updated_at='2026-12-05T00:00:00+08:00')
+    prev_mut = bf.preview_backfill(
+        owner,
+        currency='USD',
+        date_from=date.fromisoformat(day),
+        date_to=date.fromisoformat(day),
+        include_trial=True,
+        force=False,
+        allow_overwrite_invalidated_fine=False,
+        fetch_prices=False,
+    )
+    assert prev_mut['target_evidence_version'] != prev_ord['target_evidence_version']
+    j_mut, dup_m = jobs.enqueue_analytics_backfill_job(
+        owner,
+        currency='USD',
+        date_from=day,
+        date_to=day,
+        force=False,
+        fetch_prices=False,
+        allow_overwrite_invalidated_fine=False,
+        confirmed_input_version=prev_mut['input_version'],
+        confirmed_target_evidence_version=prev_mut['target_evidence_version'],
+        confirmation_token=prev_mut['confirmation_token'],
+    )
+    assert dup_m is False and j_mut.id != j_conf.id

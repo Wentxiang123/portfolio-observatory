@@ -300,8 +300,7 @@ def enqueue_research_job(
                     eff_scope_payload['expected_target_evidence_version'] = c_tev
                     eff_scope_payload['confirmation_token'] = c_tok
                     eff_cursor['expected_target_evidence_version'] = c_tev
-                    if allow_fine:
-                        eff_scope_key = f'{eff_scope_key}|tev={c_tev}'
+                    eff_scope_key = f'{eff_scope_key}|force={1 if eff_force else 0}|tev={c_tev}'
                 if input_version is not None and str(input_version).strip():
                     eff_input_version = str(input_version).strip()
                 else:
@@ -330,18 +329,39 @@ def enqueue_research_job(
                 return active_job, True
 
             if not force:
-                done_job = s.scalar(
-                    select(ResearchJob)
-                    .where(
-                        ResearchJob.owner_id == owner_id,
-                        ResearchJob.dedup_key == dedup_key,
-                        ResearchJob.status == 'succeeded',
+                if kind == KIND_ANALYTICS_BACKFILL and has_all_confirm:
+                    # For confirmed backfill jobs, deduplicate succeeded jobs strictly by their
+                    # post-completion `cursor.expected_target_evidence_version` (never initial dedup_key)
+                    # with exact SQL filtering on owner, input_version, scope+policy prefix, and final tev.
+                    scope_policy_prefix = f'{scope_key}|force={1 if eff_force else 0}|tev='
+                    done_job = s.scalar(
+                        select(ResearchJob)
+                        .where(
+                            ResearchJob.owner_id == owner_id,
+                            ResearchJob.kind == KIND_ANALYTICS_BACKFILL,
+                            ResearchJob.input_version == eff_input_version,
+                            ResearchJob.status == 'succeeded',
+                            ResearchJob.scope_key.startswith(scope_policy_prefix, autoescape=True),
+                            ResearchJob.cursor['expected_target_evidence_version'].as_string() == c_tev,
+                        )
+                        .order_by(ResearchJob.created_at.desc())
+                        .limit(1)
                     )
-                    .order_by(ResearchJob.created_at.desc())
-                    .limit(1)
-                )
-                if done_job is not None:
-                    return done_job, True
+                    if done_job is not None:
+                        return done_job, True
+                else:
+                    done_job = s.scalar(
+                        select(ResearchJob)
+                        .where(
+                            ResearchJob.owner_id == owner_id,
+                            ResearchJob.dedup_key == dedup_key,
+                            ResearchJob.status == 'succeeded',
+                        )
+                        .order_by(ResearchJob.created_at.desc())
+                        .limit(1)
+                    )
+                    if done_job is not None:
+                        return done_job, True
 
             new_job = ResearchJob(
                 owner_id=owner_id,
