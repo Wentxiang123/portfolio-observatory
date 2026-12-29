@@ -380,6 +380,22 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     prof_b = confirm_cik_offline(prof_b, '0000999888', 'Acme Holdings (Beta)')
 
     fixed_t1 = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+    # Inject a unified deterministic clock for both job enqueueing and job execution across all stages
+    current_clock = [fixed_t1]
+    orig_enqueue_sec = research_jobs.enqueue_sec_filings_refresh_job
+    orig_run_once = research_jobs.run_research_job_once
+
+    def _enqueue_sec_with_fixed_clock(*args, **kwargs):
+        kwargs.setdefault('clock', lambda: current_clock[0])
+        return orig_enqueue_sec(*args, **kwargs)
+
+    def _run_once_with_fixed_clock(*args, **kwargs):
+        kwargs.setdefault('clock', lambda: current_clock[0])
+        return orig_run_once(*args, **kwargs)
+
+    monkeypatch.setattr(research_jobs, 'enqueue_sec_filings_refresh_job', _enqueue_sec_with_fixed_clock)
+    monkeypatch.setattr(research_jobs, 'run_research_job_once', _run_once_with_fixed_clock)
+
     sample_v1 = _make_sec_submissions(
         cik='0000320193',
         name='Acme Holdings (Alpha)',
@@ -425,6 +441,7 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     )
 
     # 1. First explicit SEC refresh for Profile A
+    current_clock[0] = fixed_t1
     r1 = client.post(
         f'/api/news/profiles/{prof_a["id"]}/sec-refresh',
         json={'lookback_days': 90, 'overlap_days': 7, 'force': True},
@@ -435,7 +452,6 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     ran = research_jobs.run_research_job_once(
         job_id_filter=job1_id,
         fetch_sec_fn=lambda cik: sample_v1,
-        clock=lambda: fixed_t1,
     )
     assert ran is True
 
@@ -460,6 +476,7 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
 
     # 2. Repeat refresh (overlap rescan): same filings deduplicate cleanly, zero new items!
     fixed_t2 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    current_clock[0] = fixed_t2
     r2 = client.post(
         f'/api/news/profiles/{prof_a["id"]}/sec-refresh',
         json={'lookback_days': 90, 'overlap_days': 7, 'force': True},
@@ -469,7 +486,6 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     assert research_jobs.run_research_job_once(
         job_id_filter=job2_id,
         fetch_sec_fn=lambda cik: sample_v1,
-        clock=lambda: fixed_t2,
     )
     j2 = client.get(f'/api/research/jobs/{job2_id}').json()
     assert j2['status'] == 'succeeded'
@@ -480,6 +496,7 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
 
     # 3. Amendment (10-K/A) & Retraction (RW withdrawing the 8-K) arriving in window
     fixed_t3 = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+    current_clock[0] = fixed_t3
     sample_v2 = _make_sec_submissions(
         cik='0000320193',
         name='Acme Holdings (Alpha)',
@@ -522,7 +539,6 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     assert research_jobs.run_research_job_once(
         job_id_filter=job3_id,
         fetch_sec_fn=lambda cik: sample_v2,
-        clock=lambda: fixed_t3,
     )
     j3 = client.get(f'/api/research/jobs/{job3_id}').json()
     assert j3['status'] == 'succeeded'
@@ -564,6 +580,7 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
 
     # 4. HTTP 429 rate-limited refresh: preserves Retry-After and NEVER advances success watermark!
     fixed_t4 = datetime(2027, 1, 3, 12, 0, 0, tzinfo=timezone.utc)
+    current_clock[0] = fixed_t4
     r4 = client.post(
         f'/api/news/profiles/{prof_a["id"]}/sec-refresh',
         json={'lookback_days': 90, 'overlap_days': 7, 'force': True},
@@ -584,7 +601,6 @@ def test_n2_full_sec_refresh_lifecycle_dedup_amendment_retraction_429_and_body_s
     assert research_jobs.run_research_job_once(
         job_id_filter=job4_id,
         fetch_sec_fn=raise_429,
-        clock=lambda: fixed_t4,
     )
     j4 = client.get(f'/api/research/jobs/{job4_id}').json()
     assert j4['status'] == 'queued'
