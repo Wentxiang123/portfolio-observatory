@@ -149,6 +149,16 @@ def get_import_commit_receipt(session, group_id: str) -> dict[str, Any]:
     if acct and acct.currency:
         currencies.add(str(acct.currency).strip().upper())
 
+    # Step 09.3: Include verified statement period month even for zero-trade months so receipt jumps cleanly!
+    stmt_to_str = str(summary.get('statement_to') or '').strip()
+    if len(stmt_to_str) >= 7:
+        st_mon = stmt_to_str[:7]
+        months.add(st_mon)
+        eff_acct_cur = str(summary.get('currency') or (acct.currency if acct else '') or '').strip().upper()
+        if eff_acct_cur:
+            currencies.add(eff_acct_cur)
+            month_cur_pairs.add((st_mon, eff_acct_cur))
+
     # Deterministic ordering strictly by source row_index (then item id)
     commit_items.sort(
         key=lambda ci: (
@@ -239,6 +249,19 @@ def get_import_commit_receipt(session, group_id: str) -> dict[str, Any]:
         'currencies': sorted_currencies,
         'affected_months': sorted_months,
         'month_currency_pairs': sorted_pairs,
+        'statement_period': {
+            'statement_from': summary.get('statement_from'),
+            'statement_to': summary.get('statement_to'),
+            'original_statement_from': summary.get('original_statement_from'),
+            'original_statement_to': summary.get('original_statement_to'),
+            'statement_type': summary.get('statement_type'),
+            'period_basis': summary.get('period_basis'),
+            'cash_reconciled': summary.get('cash_reconciled'),
+            'positions_reconciled': summary.get('positions_reconciled'),
+            'coverage_status': summary.get('coverage_status'),
+            'zero_trade_verified': bool(summary.get('zero_trade_verified')),
+            'promoted_record_only_count': len(summary.get('promoted_record_only_action_ids') or []),
+        },
         'impact_explanation': _build_impact_explanation(write_mode, grp_status, written_cnt, record_only_cnt),
         'items': items_out,
         'actions': {

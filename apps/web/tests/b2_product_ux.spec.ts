@@ -987,3 +987,73 @@ with db.Session.begin() as s:
     await expect(prep.locator('input:checked')).toHaveCount(enabled ? 1 : 0)
   }
 })
+
+test('09: three independent IBKR reports in reverse order, account binding and cash baseline', async ({ page }) => {
+  const dbUrl = process.env.B2_DB_URL?.trim()
+  const py = process.env.B2_PY?.trim()
+  if (!dbUrl || !py) throw new Error('Run with scripts/run_b2_playwright.py')
+  const cwd = path.resolve(process.cwd(), '../../services/api')
+  execFileSync(py, ['-c', `
+from app import db
+with db.Session.begin() as s:
+    for platform in ('IBKR', 'moomoo'):
+        s.add(db.Account(id='step09_'+platform, owner_id='b2_e2e_owner',
+                         name=platform+' E2E 09', platform=platform, currency='USD'))
+`], { cwd, env: { ...process.env, DATABASE_URL: dbUrl, PYTHONPATH: cwd } })
+  const csv = (month: number, name: string) => {
+    const mm = String(month).padStart(2, '0')
+    const label = ['September', 'October', 'November'][month - 9]
+    const start = 1000 - (month - 9) * 101
+    const body = [
+      'Statement,Header,Field Name,Field Value',
+      'Statement,Data,BrokerName,Synthetic Interactive Brokers',
+      'Statement,Data,Title,Activity Statement',
+      `Statement,Data,Period,"${label} 1, 2026 - ${label} ${month === 10 ? 31 : 30}, 2026"`,
+      'Account Information,Header,Field Name,Field Value',
+      'Account Information,Data,Account,U0000009',
+      'Account Information,Data,Base Currency,USD',
+      'Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,Proceeds,Comm/Fee,Code,TradeID',
+      `Trades,Data,Order,Stocks,USD,TEST09,"2026-${mm}-09, 10:15:00",1,100,-100,-1,O,TEST09-${mm}`,
+      'Cash Report,Header,Currency Summary,Currency,Total',
+      `Cash Report,Data,Starting Cash,USD,${start}`,
+      `Cash Report,Data,Ending Cash,USD,${start - 101}`,
+      'Mark-to-Market Performance Summary,Header,Asset Category,Symbol,Prior Quantity,Current Quantity,Prior Price,Current Price',
+      `Mark-to-Market Performance Summary,Data,Stocks,TEST09,${month - 9},${month - 8},100,100`,
+      'Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Cost Price,Close Price',
+      `Open Positions,Data,Summary,Stocks,USD,TEST09,${month - 8},100,100`,
+    ].join('\n')
+    return { name, mimeType: 'text/csv', buffer: Buffer.from(body, 'utf8') }
+  }
+  await page.goto('/#trades?tab=imports')
+  const guide = page.getByLabel('按账户补齐导入向导')
+  await guide.getByRole('button', { name: /moomoo 富途/ }).click()
+  await guide.getByLabel('向导选择目标账户').selectOption('step09_moomoo')
+  await expect(guide).toContainText('英文月结单')
+  await guide.getByRole('button', { name: /IBKR 盈透证券/ }).click()
+  await guide.getByLabel('向导选择目标账户').selectOption('step09_IBKR')
+  await guide.getByRole('button', { name: /补齐正式月结单/ }).click()
+  const preview = page.waitForResponse('**/api/ingestion/multi-month/preview')
+  await guide.locator('input[type=file][multiple]').setInputFiles([
+    csv(11, 'a.csv'), csv(10, 'b.csv'), csv(9, 'c.csv'),
+  ])
+  const response = await preview
+  expect(response.status()).toBe(200)
+  const data = await response.json()
+  expect(data.ordered_items.map((v: { filename: string }) => v.filename)).toEqual(['c.csv', 'b.csv', 'a.csv'])
+  expect(data.account_id).toBe('step09_IBKR')
+  expect(new Set(data.ordered_items.map((v: { source_id: string }) => v.source_id)).size).toBe(3)
+  expect(data.continuous_verified).toBe(false)
+  const multi = guide.getByLabel('多月账单集中核对')
+  await multi.getByRole('button', { name: '打开核对台' }).first().click()
+  const dialog = page.getByRole('dialog', { name: '导入草稿核对台' })
+  await expect(dialog).toContainText('c.csv')
+  await expect(dialog.getByLabel('选择绑定账户')).toHaveValue('step09_IBKR')
+  await expect(dialog.getByLabel('草稿写入模式')).toHaveValue('ledger')
+  await dialog.getByLabel('草稿时间依据').selectOption('manual_override')
+  await dialog.getByLabel('草稿指定时区').selectOption('America/New_York')
+  await dialog.getByLabel('已核实无时区记录原时区').check()
+  await dialog.getByRole('button', { name: '保存并重算' }).click()
+  await dialog.getByRole('button', { name: /确认建立期初现金/ }).click()
+  await dialog.getByRole('button', { name: '确认提交', exact: true }).click()
+  await expect(page.getByLabel('回执账期核验摘要')).toContainText('2026-09-01 ~ 2026-09-30')
+})

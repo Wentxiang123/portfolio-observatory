@@ -120,6 +120,12 @@ class DerivedSnapshotReq(BaseModel):
     currency_hint: str | None = Field(default=None, max_length=20)
 
 
+class MultiMonthPreviewReq(BaseModel):
+    account_id: str = Field(min_length=1, max_length=36)
+    source_ids: list[str] = Field(min_length=1, max_length=12)
+    currency: str | None = Field(default=None, max_length=20)
+
+
 @router.get('/api/ingestion/platforms')
 def api_ingestion_platforms(q: str = Query(default='')):
     require_active_owner()
@@ -708,6 +714,43 @@ def api_ingestion_derive_snapshot(group_id: str, body: DerivedSnapshotReq):
             return create_derived_snapshot_draft(s, group_id, currency_hint=body.currency_hint)
     except CommitConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get('/api/ingestion/accounts/{account_id}/coverage')
+def api_ingestion_account_coverage(
+    account_id: str,
+    currency: str | None = Query(default=None),
+):
+    """Step 09.3 read-only account statement coverage (continuous verified cutoff, gaps & record_only ranges)."""
+    owner = require_active_owner()
+    from .broker_statement import compute_account_statement_coverage
+
+    try:
+        with Session() as s:
+            return compute_account_statement_coverage(s, owner, account_id, currency=currency)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post('/api/ingestion/multi-month/preview')
+def api_ingestion_multi_month_preview(body: MultiMonthPreviewReq):
+    """Step 09.4 multi-month batch ordering & cross-month cash/position continuity preview."""
+    owner = require_active_owner()
+    from .broker_statement import preview_multi_month_statements
+
+    try:
+        with Session() as s:
+            return preview_multi_month_statements(
+                s,
+                owner,
+                body.account_id,
+                body.source_ids,
+                currency=body.currency,
+            )
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

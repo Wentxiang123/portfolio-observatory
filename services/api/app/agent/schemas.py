@@ -44,6 +44,20 @@ class ImportReceiptActions(BaseModel):
     default_currency: str | None = None
 
 
+class ImportReceiptStatementPeriod(BaseModel):
+    statement_from: str | None = None
+    statement_to: str | None = None
+    original_statement_from: str | None = None
+    original_statement_to: str | None = None
+    statement_type: str | None = None
+    period_basis: str | None = None
+    coverage_status: str | None = None
+    cash_reconciled: bool | None = None
+    positions_reconciled: bool | None = None
+    zero_trade_verified: bool = False
+    promoted_record_only_count: int = 0
+
+
 class ImportReceiptResponse(BaseModel):
     commit_group_id: str
     source_id: str
@@ -64,6 +78,7 @@ class ImportReceiptResponse(BaseModel):
     currencies: list[str] = Field(default_factory=list)
     affected_months: list[str] = Field(default_factory=list)
     month_currency_pairs: list[ImportReceiptMonthCurrency] = Field(default_factory=list)
+    statement_period: ImportReceiptStatementPeriod | None = None
     impact_explanation: str
     items: list[ImportReceiptItem] = Field(default_factory=list)
     actions: ImportReceiptActions

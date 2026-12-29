@@ -140,10 +140,17 @@ def verify_parse_version(
     existing_suspected_index: dict[tuple[str, str, str], list[dict[str, Any]]],
     closing_balances: dict[str, Any] | None = None,
     opening_balances: dict[str, Any] | None = None,
+    opening_positions: dict[str, dict[str, Any]] | None = None,
+    closing_positions: dict[str, dict[str, Any]] | None = None,
+    existing_account_positions: dict[str, Decimal] | None = None,
+    statement_period: dict[str, Any] | None = None,
     has_manual_edits: bool = False,
     selected_account_currency: str | None = None,
     existing_account_cash: Decimal | None = None,
     has_existing_ledger_events: bool = False,
+    has_continuous_verified_prior_history: bool = False,
+    period_start_utc: Any = None,
+    period_end_utc: Any = None,
     ambiguous_columns: list[dict[str, Any]] | None = None,
     extractor_hard_blocks: list[dict[str, Any]] | None = None,
     manifest_version: int = 0,
@@ -324,6 +331,13 @@ def verify_parse_version(
             row_issues.append(msg)
             hard_blocks.append({'code': 'timezone_unconfirmed', 'row_index': row_idx, 'message': msg})
 
+        if eff_mode == 'ledger' and kind != 'OPENING' and period_start_utc is not None and period_end_utc is not None and utc_dt is not None:
+            occ_check = utc_dt if getattr(utc_dt, 'tzinfo', None) is not None else utc_dt.replace(tzinfo=timezone.utc)
+            if occ_check < period_start_utc or occ_check >= period_end_utc:
+                msg = f'第 {row_idx} 行交易时间不在当前账单账期范围内，禁止混入当期严格账本。'
+                row_issues.append(msg)
+                hard_blocks.append({'code': 'out_of_statement_period', 'row_index': row_idx, 'message': msg})
+
         # Fee rules (missing fee != zero!)
         fee_val = _d(r.get('fee'))
         fee_missing = bool(r.get('fee_missing')) or fee_val is None
@@ -478,9 +492,6 @@ def verify_parse_version(
                     'message': f'换汇配对 {fx_pid} 两端币种相同，无法核验换汇。',
                 })
 
-    if not included_trades:
-        hard_blocks.append({'code': 'no_trade_rows', 'message': '当前没有纳入提交的有效交易行。'})
-
     # Multi-currency atomic ledger guard + account currency match
     if eff_mode == 'ledger' and len(trade_currencies) > 1:
         hard_blocks.append({
@@ -551,6 +562,126 @@ def verify_parse_version(
         balance_checks['status'] = 'unverifiable'
         balance_checks['reconciled'] = False
         balance_checks['reason'] = '缺少期初或期末余额，无法自动平账（严禁标记为已平账）。'
+
+    # 4b. Step 09.2 separate securities position reconciliation (NEVER masked by reconciled cash!)
+    qty_tol = Decimal('0.000001')
+    target_pos_cur = (selected_account_currency or '').strip().upper()
+    pos_checks: dict[str, Any] = {
+        'status': 'unverifiable',
+        'reconciled': False,
+        'symbols': {},
+    }
+    cl_pos_for_cur: dict[str, Any] = {}
+    if isinstance(closing_positions, dict):
+        if target_pos_cur and isinstance(closing_positions.get(target_pos_cur), dict):
+            cl_pos_for_cur = dict(closing_positions[target_pos_cur])
+        elif not target_pos_cur and len(closing_positions) == 1:
+            sole_cur = next(iter(closing_positions.keys()))
+            target_pos_cur = str(sole_cur).strip().upper()
+            if isinstance(closing_positions[sole_cur], dict):
+                cl_pos_for_cur = dict(closing_positions[sole_cur])
+    op_pos_for_cur: dict[str, Any] = {}
+    if isinstance(opening_positions, dict) and target_pos_cur and isinstance(opening_positions.get(target_pos_cur), dict):
+        op_pos_for_cur = dict(opening_positions[target_pos_cur])
+
+    has_explicit_opening_pos = isinstance(opening_positions, dict)
+    has_unknown_cur_pos = isinstance(closing_positions, dict) and 'UNKNOWN' in closing_positions
+    has_closing_pos_section = (
+        isinstance(closing_positions, dict)
+        and (
+            (target_pos_cur and target_pos_cur in closing_positions)
+            or (not target_pos_cur and len(closing_positions) > 0)
+        )
+    )
+    traded_syms_for_cur = {
+        sym for (c, sym), qd in qty_delta_by_sym.items()
+        if (not target_pos_cur or c == target_pos_cur) and qd != 0
+    }
+    existing_pos_map = {str(k).strip().upper(): v for k, v in (existing_account_positions or {}).items()}
+    all_pos_syms = sorted(set(cl_pos_for_cur.keys()) | set(op_pos_for_cur.keys()) | traded_syms_for_cur | set(existing_pos_map.keys()))
+
+    if has_unknown_cur_pos:
+        pos_checks['status'] = 'unverifiable'
+        pos_checks['reconciled'] = False
+        pos_checks['reason'] = '存在无法确定币种的期末持仓标的（禁止静默归入首个现金币种），证券数量待核。'
+    elif has_closing_pos_section:
+        pos_all_ok = True
+        any_unverifiable = False
+        for sym in all_pos_syms:
+            cl_q = _d(cl_pos_for_cur.get(sym)) if sym in cl_pos_for_cur else Decimal(0)
+            # ONLY accept opening quantity when backed by EXPLICIT opening_positions evidence OR
+            # continuous verified prior ledger history (NEVER assume 0 just because cash==0!)
+            if sym in op_pos_for_cur:
+                op_q = _d(op_pos_for_cur.get(sym))
+            elif has_explicit_opening_pos:
+                op_q = Decimal(0)
+            elif has_continuous_verified_prior_history:
+                op_q = existing_pos_map.get(sym, Decimal(0))
+            else:
+                op_q = None
+            delta_q = qty_delta_by_sym.get((target_pos_cur, sym), Decimal(0)) if target_pos_cur else Decimal(0)
+            if op_q is None or cl_q is None:
+                pos_checks['symbols'][sym] = {
+                    'status': 'unverifiable',
+                    'opening': str(op_q) if op_q is not None else None,
+                    'delta': str(delta_q),
+                    'closing': str(cl_q) if cl_q is not None else None,
+                    'diff': None,
+                }
+                pos_all_ok = False
+                any_unverifiable = True
+                continue
+            p_diff = (op_q + delta_q) - cl_q
+            p_ok = abs(p_diff) <= qty_tol
+            if not p_ok:
+                pos_all_ok = False
+                warnings.append({
+                    'code': 'position_mismatch',
+                    'symbol': sym,
+                    'message': f'{sym} 证券持仓核对差异：期初 {op_q} + 净变动 {delta_q} ≠ 期末 {cl_q}（差额 {p_diff}）。',
+                })
+                if eff_mode == 'ledger':
+                    hard_blocks.append({
+                        'code': 'position_mismatch',
+                        'symbol': sym,
+                        'message': f'严格账本阻断：{sym} 期初数量+变动与期末持仓不平（差额 {p_diff}），即使现金已平也禁止标为完整对账。',
+                    })
+            pos_checks['symbols'][sym] = {
+                'status': 'reconciled' if p_ok else 'mismatch',
+                'opening': str(op_q),
+                'delta': str(delta_q),
+                'closing': str(cl_q),
+                'expected_closing': str(op_q + delta_q),
+                'diff': str(p_diff),
+            }
+        pos_checks['status'] = 'reconciled' if pos_all_ok else ('unverifiable' if any_unverifiable and not any(v['status'] == 'mismatch' for v in pos_checks['symbols'].values()) else 'mismatch')
+        pos_checks['reconciled'] = pos_all_ok
+        if any_unverifiable:
+            pos_checks['reason'] = '缺少期初持仓数量证据且无连续已核历史可推导，证券数量暂为待核（不可标为完整对账）。'
+    else:
+        pos_checks['status'] = 'unverifiable'
+        pos_checks['reconciled'] = False
+        pos_checks['reason'] = '账单未提供期末持仓数量核验节，证券数量暂为待核（不可凭现金平账直接判完整）。'
+
+    balance_checks['positions'] = pos_checks
+    balance_checks['positions_reconciled'] = bool(pos_checks['reconciled'])
+
+    # Step 09.3: Allow zero-trade month commit ONLY when formal statement period, cash, AND securities positions are ALL verified!
+    has_valid_stmt_period = bool(
+        isinstance(statement_period, dict)
+        and statement_period.get('statement_from')
+        and statement_period.get('statement_to')
+    )
+    zero_trade_verified = bool(
+        not included_trades
+        and eff_mode == 'ledger'
+        and balance_checks.get('reconciled')
+        and pos_checks.get('reconciled')
+        and has_valid_stmt_period
+    )
+    balance_checks['zero_trade_verified'] = zero_trade_verified
+    if not included_trades and not zero_trade_verified:
+        hard_blocks.append({'code': 'no_trade_rows', 'message': '当前没有纳入提交的有效交易行。'})
 
     # M1a-R: Strict ledger MUST have verified opening + closing balance reconciliation AND continuity with existing account cash!
     if eff_mode == 'ledger':

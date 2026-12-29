@@ -2265,6 +2265,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ingestion/accounts/{account_id}/coverage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Api Ingestion Account Coverage
+         * @description Step 09.3 read-only account statement coverage (continuous verified cutoff, gaps & record_only ranges).
+         */
+        get: operations["api_ingestion_account_coverage_api_ingestion_accounts__account_id__coverage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ingestion/multi-month/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Api Ingestion Multi Month Preview
+         * @description Step 09.4 multi-month batch ordering & cross-month cash/position continuity preview.
+         */
+        post: operations["api_ingestion_multi_month_preview_api_ingestion_multi_month_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/research/jobs/fx-history": {
         parameters: {
             query?: never;
@@ -5553,11 +5593,43 @@ export interface components {
             affected_months?: string[];
             /** Month Currency Pairs */
             month_currency_pairs?: components["schemas"]["ImportReceiptMonthCurrency"][];
+            statement_period?: components["schemas"]["ImportReceiptStatementPeriod"] | null;
             /** Impact Explanation */
             impact_explanation: string;
             /** Items */
             items?: components["schemas"]["ImportReceiptItem"][];
             actions: components["schemas"]["ImportReceiptActions"];
+        };
+        /** ImportReceiptStatementPeriod */
+        ImportReceiptStatementPeriod: {
+            /** Statement From */
+            statement_from?: string | null;
+            /** Statement To */
+            statement_to?: string | null;
+            /** Original Statement From */
+            original_statement_from?: string | null;
+            /** Original Statement To */
+            original_statement_to?: string | null;
+            /** Statement Type */
+            statement_type?: string | null;
+            /** Period Basis */
+            period_basis?: string | null;
+            /** Coverage Status */
+            coverage_status?: string | null;
+            /** Cash Reconciled */
+            cash_reconciled?: boolean | null;
+            /** Positions Reconciled */
+            positions_reconciled?: boolean | null;
+            /**
+             * Zero Trade Verified
+             * @default false
+             */
+            zero_trade_verified: boolean;
+            /**
+             * Promoted Record Only Count
+             * @default 0
+             */
+            promoted_record_only_count: number;
         };
         /** LedgerExclusionInput */
         LedgerExclusionInput: {
@@ -6351,6 +6423,15 @@ export interface components {
              * @default 情景模拟仅作假设性敏感度测算，不构成未来收益预测；同一份本金在所选口径下仅承受一次冲击，现金默认不动。
              */
             disclosure: string;
+        };
+        /** MultiMonthPreviewReq */
+        MultiMonthPreviewReq: {
+            /** Account Id */
+            account_id: string;
+            /** Source Ids */
+            source_ids: string[];
+            /** Currency */
+            currency?: string | null;
         };
         /** NewAccount */
         NewAccount: {
@@ -12137,6 +12218,72 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DerivedSnapshotReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_account_coverage_api_ingestion_accounts__account_id__coverage_get: {
+        parameters: {
+            query?: {
+                currency?: string | null;
+            };
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_ingestion_multi_month_preview_api_ingestion_multi_month_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MultiMonthPreviewReq"];
             };
         };
         responses: {

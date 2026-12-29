@@ -77,13 +77,16 @@ def check_cross_file_duplicate(
         same_cur = str(hit.get('currency') or '').strip().upper() == cur
         hit_qty = _d(hit.get('quantity'))
         hit_px = _d(hit.get('price'))
+        hit_fee = _d(hit.get('fee'))
+        cand_fee = _d(cand.get('fee'))
         hit_ts = _utc_sec(hit.get('occurred_at'))
         same_qty = (qty is not None and hit_qty is not None and qty == hit_qty)
         same_px = (px is not None and hit_px is not None and px == hit_px)
-        same_ts = (ts_sec is None or hit_ts is None or ts_sec == hit_ts)
-        if same_sym and same_cur and same_qty and same_px and same_ts:
+        same_fee = (hit_fee is None or cand_fee is None or hit_fee == cand_fee)
+        same_ts = (ts_sec is not None and hit_ts is not None and ts_sec == hit_ts)
+        if same_sym and same_cur and same_qty and same_px and same_fee and same_ts:
             return 'exact', f'外部编号 {ext_ref} 与已有生效记录完全一致。'
-        return 'conflict', f'外部编号 {ext_ref} 与已有记录内容冲突（标的/数量/价格或时间不同）。'
+        return 'conflict', f'外部编号 {ext_ref} 与已有记录内容冲突（标的/数量/价格/费用或时间不同）。'
 
     # No reliable `external_ref`: ONLY hint suspected duplicate on same (symbol, currency, kind) + same UTC date & qty/price.
     # NEVER auto-skip or auto-merge!

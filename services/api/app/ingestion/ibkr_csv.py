@@ -540,6 +540,9 @@ def parse_ibkr_activity_csv_text(text: str, *, tz_spec: str | None = None) -> di
     distinct_accounts: set[str] = set()
     opening_balances: dict[str, str] = {}
     closing_balances: dict[str, str] = {}
+    opening_positions: dict[str, dict[str, str]] = {}
+    closing_positions: dict[str, dict[str, str]] = {}
+    has_explicit_opening_pos_section = False
     explicit_cash_report_currencies: set[str] = set()
     base_summary_opening: tuple[int, Decimal] | None = None
     base_summary_closing: tuple[int, Decimal] | None = None
@@ -946,6 +949,42 @@ def parse_ibkr_activity_csv_text(text: str, *, tz_spec: str | None = None) -> di
             })
             continue
 
+        if sec_key in {'mtm', 'open_positions'} and rec_type in {'data', '数据'}:
+            col_map = {hdrs[i].strip().lower(): (vals[i].strip() if i < len(vals) else '') for i in range(len(hdrs))}
+            disc_p = (col_map.get('datadiscriminator') or col_map.get('数据鉴别器') or '').strip().lower()
+            pos_cur = (col_map.get('currency') or col_map.get('货币') or col_map.get('币种') or '').strip().upper()
+            pos_sym = preserve_raw_symbol(col_map.get('symbol') or col_map.get('代码') or col_map.get('标的') or '')
+            if sec_key == 'open_positions':
+                pos_qty = parse_decimal_opt(col_map.get('quantity') or col_map.get('数量'))
+                if disc_p in {'', 'summary', '汇总', '总计'} and pos_sym and pos_cur and re.fullmatch(r'[A-Z]{2,10}', pos_cur) and pos_qty is not None:
+                    closing_positions.setdefault(pos_cur, {})[pos_sym] = str(pos_qty)
+                    observed_non_summary_currencies.add(pos_cur)
+                rows.append(_empty_row(
+                    row_index=row_index, line_no=line_no, sec_raw=sec_raw, disc=rec_type or 'summary',
+                    cols=cols, role='verification',
+                    role_reason=f'IBKR 期末持仓核验行（{pos_sym} {pos_qty} {pos_cur}）' if (pos_sym and pos_qty is not None) else f'IBKR 辅助/摘要分段（{sec_raw}），不重复计入成交或现金。',
+                    raw_data={'currency': pos_cur, 'symbol': pos_sym, 'quantity': str(pos_qty) if pos_qty is not None else ''},
+                ))
+                continue
+            # Mark-to-Market Performance Summary: extract Prior Quantity (opening_positions) & Current Quantity
+            cat_m = (col_map.get('asset category') or col_map.get('资产分类') or '').strip().lower()
+            prior_q = parse_decimal_opt(col_map.get('prior quantity') or col_map.get('先前数量') or col_map.get('期初数量'))
+            curr_q = parse_decimal_opt(col_map.get('current quantity') or col_map.get('当前数量') or col_map.get('期末数量'))
+            if cat_m in {'stocks', '股票', 'equity and index options', 'etfs', ''} and pos_sym and prior_q is not None:
+                has_explicit_opening_pos_section = True
+                eff_cur_m = pos_cur or (str(account_meta.get('Base Currency') or account_meta.get('基础货币') or '').strip().upper() if len(observed_non_summary_currencies) <= 1 else '')
+                if eff_cur_m and re.fullmatch(r'[A-Z]{2,10}', eff_cur_m):
+                    opening_positions.setdefault(eff_cur_m, {})[pos_sym] = str(prior_q)
+                    if curr_q is not None and pos_sym not in closing_positions.get(eff_cur_m, {}):
+                        closing_positions.setdefault(eff_cur_m, {})[pos_sym] = str(curr_q)
+            rows.append(_empty_row(
+                row_index=row_index, line_no=line_no, sec_raw=sec_raw, disc=rec_type or 'summary',
+                cols=cols, role='verification',
+                role_reason=f'IBKR 盯市表现期初/期末数量核验（{pos_sym} {prior_q}→{curr_q}）' if (pos_sym and prior_q is not None) else f'IBKR 辅助/摘要分段（{sec_raw}），不重复计入成交或现金。',
+                raw_data={'currency': pos_cur, 'symbol': pos_sym, 'prior_quantity': str(prior_q) if prior_q is not None else '', 'current_quantity': str(curr_q) if curr_q is not None else ''},
+            ))
+            continue
+
         if sec_key in _SUMMARY_SECTIONS:
             rows.append(_empty_row(
                 row_index=row_index, line_no=line_no, sec_raw=sec_raw, disc=rec_type or 'summary',
@@ -1020,6 +1059,15 @@ def parse_ibkr_activity_csv_text(text: str, *, tz_spec: str | None = None) -> di
     if distinct_accounts:
         notes.append('已读取账户信息提示，请在核对台手动绑定目标账户（系统不自动创建或猜测账户）。')
 
+    from .broker_statement import parse_statement_period
+
+    raw_period = statement_meta.get('Period') or statement_meta.get('时期') or statement_meta.get('期间')
+    stmt_period = parse_statement_period(
+        raw_period,
+        timezone_hint=tz_hint_iana or tz_hint,
+        period_basis='statement_header',
+    )
+
     return {
         'extractor_layer': 'L2',
         'extractor_name': extractor_name,
@@ -1029,8 +1077,14 @@ def parse_ibkr_activity_csv_text(text: str, *, tz_spec: str | None = None) -> di
         'notes': notes,
         'opening_balances': opening_balances or None,
         'closing_balances': closing_balances or None,
+        'opening_positions': opening_positions if (opening_positions or has_explicit_opening_pos_section) else None,
+        'closing_positions': closing_positions or None,
+        'statement_period': stmt_period,
         'metadata_summary': {
             'statement_meta': statement_meta,
+            'statement_period_parsed': stmt_period,
+            'opening_positions': opening_positions if (opening_positions or has_explicit_opening_pos_section) else None,
+            'closing_positions': closing_positions or None,
             'account_hint': {
                 k: v for k, v in account_meta.items()
                 if k.lower() in {'account type', 'base currency', '账户类型', '基础货币'}

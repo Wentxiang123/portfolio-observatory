@@ -639,6 +639,55 @@ def parse_moomoo_english_statement_pages(
         )
         parsed_trades.append(pending_trade)
 
+    # Extract Beginning Positions (handles `Total Number: 0` empty-position proof & multiline entries!)
+    beginning_positions: dict[str, dict[str, Any]] = {}
+    expected_beg_pos_count: int | None = None
+    in_beg_pos = False
+    pending_beg_pos: dict[str, Any] | None = None
+    for pno, txt in enumerate(page_texts, 1):
+        for raw_line in (txt or '').splitlines():
+            line = raw_line.strip()
+            if line == 'Beginning Positions':
+                in_beg_pos = True
+                pending_beg_pos = None
+                continue
+            if not in_beg_pos:
+                continue
+            if line in {'Trades - Securities', 'Changes in Cash', 'Ending Positions'}:
+                in_beg_pos = False
+                pending_beg_pos = None
+                continue
+            m_tot = re.match(r'^Total Number:\s*(\d+)', line)
+            if m_tot:
+                expected_beg_pos_count = int(m_tot.group(1))
+                in_beg_pos = False
+                pending_beg_pos = None
+                continue
+            if _is_noise_line(line) or line.startswith('Symbol Exchange/Market'):
+                continue
+            m_pos = _POS_ROW_RE.search(line)
+            if m_pos:
+                pending_beg_pos = {
+                    'currency': m_pos.group('cur').upper(),
+                    'market': m_pos.group('market').upper(),
+                    'quantity': _dec(m_pos.group('total')) or D(0),
+                    'closing_price': _dec(m_pos.group('close_px')),
+                    'market_value': _dec(m_pos.group('mkt_val')),
+                    'page': pno,
+                }
+                continue
+            if pending_beg_pos is not None:
+                m_sym = _POS_SYMBOL_RE.match(line)
+                if m_sym and len(line.split()) == 1:
+                    sym = m_sym.group('symbol').upper()
+                    beginning_positions[sym] = pending_beg_pos
+                    pending_beg_pos = None
+
+    if expected_beg_pos_count is not None and len(beginning_positions) != expected_beg_pos_count:
+        reconciliation_issues.append(
+            f'期初持仓笔数不平：解析 {len(beginning_positions)} 项 vs 账单 Total Number {expected_beg_pos_count} 项。'
+        )
+
     # Extract Ending Positions (handles multiline names & ticker symbol on the line AFTER the numeric row!)
     ending_positions: dict[str, dict[str, Any]] = {}
     expected_end_pos_count: int | None = None
@@ -970,6 +1019,18 @@ def parse_moomoo_english_statement_pages(
         payload['cash_changes'] = cash_changes
     if closing_balances:
         payload['closing_balances'] = closing_balances
+    if ending_positions or expected_end_pos_count is not None:
+        payload['ending_positions'] = {
+            sym: {'currency': v['currency'], 'quantity': _fmt_d(v['quantity'])}
+            for sym, v in ending_positions.items()
+        }
+        payload['ending_positions_found'] = expected_end_pos_count is not None or bool(ending_positions)
+    if beginning_positions or expected_beg_pos_count is not None:
+        payload['beginning_positions'] = {
+            sym: {'currency': v['currency'], 'quantity': _fmt_d(v['quantity'])}
+            for sym, v in beginning_positions.items()
+        }
+        payload['beginning_positions_found'] = expected_beg_pos_count is not None or bool(beginning_positions)
     if rows:
         raw_close_candidates = [
             r.get('evidence', {}).get('raw_local_dt')

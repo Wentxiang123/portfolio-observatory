@@ -84,7 +84,13 @@ def _norm_kind(raw: Any) -> str:
     return s
 
 
-def _build_existing_lookup(session, owner: str, account_id: str | None) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str, str], list[dict[str, Any]]]]:
+def _build_existing_lookup(
+    session,
+    owner: str,
+    account_id: str | None,
+    *,
+    ignore_record_only: bool = False,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str, str], list[dict[str, Any]]]]:
     """Build live lookup preferring active records over retracted ones (supports re-import of retracted refs!)."""
     by_ref_active: dict[tuple[str, str], dict[str, Any]] = {}
     by_ref_retracted: dict[tuple[str, str], dict[str, Any]] = {}
@@ -101,6 +107,7 @@ def _build_existing_lookup(session, owner: str, account_id: str | None) -> tuple
                 'kind': ev.kind,
                 'quantity': ev.quantity,
                 'price': ev.price,
+                'fee': ev.fee,
                 'occurred_at': ev.occurred_at,
             }
             if ev.active:
@@ -111,6 +118,8 @@ def _build_existing_lookup(session, owner: str, account_id: str | None) -> tuple
 
     for act in load_position_actions(session, owner):
         if account_id and str(act.get('account_id') or '') not in {'', account_id}:
+            continue
+        if ignore_record_only and bool(act.get('record_only')):
             continue
         raw_t = str(act.get('action_type') or '').upper()
         norm_k = _norm_kind(raw_t)
@@ -623,9 +632,13 @@ def _extract_source_rows(
 
     if suffix == '.pdf':
         from ..adapters import parse_file
+        from .broker_statement import adapt_moomoo_pdf_bundle
+
         legacy_payload = parse_file(path, currency_hint or 'USD', platform_hint)
         summ = legacy_payload.get('statement_summary') or {}
         parser_name = str(summ.get('parser') or 'pdf_generic')
+        if parser_name == 'moomoo_english_pdf':
+            return adapt_moomoo_pdf_bundle(legacy_payload, tz_spec=tz_spec)
         l1_cert = parser_name in {'okx_unified_pdf', 'moomoo_english_pdf'}
         rows = []
         for idx, r in enumerate(legacy_payload.get('rows') or [], 1):
@@ -748,10 +761,32 @@ def _persist_parse_version(
         resolve_platform_hint(src.platform_display)['legacy_platform'],
         src.currency_hint,
     )
-    by_ref, suspected = _build_existing_lookup(session, owner, src.selected_account_id)
+    by_ref, suspected = _build_existing_lookup(
+        session,
+        owner,
+        src.selected_account_id,
+        ignore_record_only=(src.selected_mode == 'ledger'),
+    )
+    meta_in = dict(extracted.get('metadata_summary') or {})
+    stmt_period_in = extracted.get('statement_period') or meta_in.get('statement_period_parsed')
+    closing_pos_in = extracted.get('closing_positions') or meta_in.get('closing_positions')
+    opening_pos_in = extracted.get('opening_positions') or meta_in.get('opening_positions')
+
+    from .broker_statement import has_continuous_verified_prior_history, statement_period_utc_bounds
+
+    eff_period_tz = (
+        (src.timezone_spec if src.timezone_mode == 'manual_override' else None)
+        or meta_in.get('timezone_hint_iana')
+        or (stmt_period_in.get('timezone') if isinstance(stmt_period_in, dict) else None)
+    )
+    period_start_utc, period_end_utc = statement_period_utc_bounds(stmt_period_in, tz_spec=eff_period_tz)
+
     sel_acct_cur: str | None = None
     existing_cash: Any = None
+    existing_positions: dict[str, Any] = {}
     has_existing_evs = False
+    has_any_active_evs = False
+    has_cont_prior_hist = False
     if src.selected_account_id:
         from decimal import Decimal as _Dec
         from datetime import timezone as _tz
@@ -759,6 +794,30 @@ def _persist_parse_version(
         sel_acct = session.scalar(select(Account).where(Account.id == src.selected_account_id, Account.owner_id == owner))
         if sel_acct is not None:
             sel_acct_cur = sel_acct.currency
+            all_acct_evs = list(
+                session.scalars(
+                    select(Event).where(Event.owner_id == owner, Event.account_id == sel_acct.id, Event.active == 1)
+                )
+            )
+            has_any_active_evs = bool(all_acct_evs)
+            has_cont_prior_hist = has_continuous_verified_prior_history(
+                session,
+                owner,
+                sel_acct.id,
+                sel_acct.currency,
+                stmt_period_in.get('statement_from') if isinstance(stmt_period_in, dict) else None,
+            )
+            # Opening baseline events strictly BEFORE period_start_utc, PLUS any OPENING event already
+            # established for this exact period (so same-month partial-overlap backfill sees opening cash!).
+            baseline_rows = []
+            for e in all_acct_evs:
+                ev_utc = e.occurred_at.astimezone(_tz.utc)
+                if period_start_utc is None:
+                    baseline_rows.append(e)
+                elif ev_utc < period_start_utc:
+                    baseline_rows.append(e)
+                elif period_end_utc is not None and e.kind == 'OPENING' and period_start_utc <= ev_utc < period_end_utc:
+                    baseline_rows.append(e)
             active_evs = [
                 {
                     'source_id': e.source_id,
@@ -771,11 +830,20 @@ def _persist_parse_version(
                     'fee': str(e.fee),
                     'fee_currency': e.fee_currency,
                 }
-                for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.account_id == sel_acct.id, Event.active == 1))
+                for e in baseline_rows
             ]
             has_existing_evs = bool(active_evs)
             try:
-                existing_cash = _Dec(str(_compute(active_evs, {}, sel_acct.currency)['cash'])) if active_evs else _Dec(0)
+                if active_evs:
+                    dom_st = _compute(active_evs, {}, sel_acct.currency)
+                    existing_cash = _Dec(str(dom_st['cash']))
+                    for _p in (dom_st.get('positions') or []):
+                        if isinstance(_p, dict) and _p.get('symbol'):
+                            _q = parse_decimal_opt(_p.get('quantity'))
+                            if _q is not None and _q != 0:
+                                existing_positions[str(_p['symbol']).strip().upper()] = _q
+                else:
+                    existing_cash = _Dec(0)
             except Exception:
                 existing_cash = None
     elif src.new_account_spec and src.new_account_spec.get('currency'):
@@ -783,7 +851,6 @@ def _persist_parse_version(
         sel_acct_cur = str(src.new_account_spec['currency']).upper()
         existing_cash = _Dec(0)
 
-    meta_in = dict(extracted.get('metadata_summary') or {})
     review_snap_cur = str(meta_in.get('review_snapshot_currency') or '').strip().upper() or None
     if src.selected_mode == 'manual_snapshot' and not review_snap_cur and sel_acct_cur:
         review_snap_cur = str(sel_acct_cur).strip().upper() or None
@@ -832,10 +899,17 @@ def _persist_parse_version(
         existing_suspected_index=suspected,
         closing_balances=extracted.get('closing_balances'),
         opening_balances=extracted.get('opening_balances'),
+        opening_positions=opening_pos_in,
+        closing_positions=closing_pos_in,
+        existing_account_positions=existing_positions or None,
+        statement_period=stmt_period_in,
         has_manual_edits=bool(manual_edits),
         selected_account_currency=sel_acct_cur,
         existing_account_cash=existing_cash,
         has_existing_ledger_events=has_existing_evs,
+        has_continuous_verified_prior_history=has_cont_prior_hist,
+        period_start_utc=period_start_utc,
+        period_end_utc=period_end_utc,
         ambiguous_columns=meta_in.get('ambiguous_columns'),
         extractor_hard_blocks=meta_in.get('extractor_hard_blocks'),
         manifest_version=int(src.package_manifest_version or 0),
@@ -850,12 +924,19 @@ def _persist_parse_version(
     if src.selected_mode == 'ledger' and sel_acct_cur and not has_existing_evs:
         preview = verdict_info['impact_preview']
         conflict = bool(src.selected_account_id and _opening_conflict(session, owner, src.selected_account_id))
+        if has_any_active_evs and preview['opening_seed_by_currency']:
+            verdict_info['hard_blocks'].append({
+                'code': 'duplicate_opening_baseline',
+                'message': '目标账户已有更晚账期的账本流水，禁止向前补录时插入第二个期初现金基线（防双倍期初）；请先撤回更晚账期或按时间顺序导入。',
+            })
+            verdict_info['verdict'] = 'blocked'
+            verdict_info['auto_commit_eligible'] = False
         if conflict and preview['opening_seed_by_currency']:
             verdict_info['hard_blocks'].append({'code': 'opening_conflict', 'message': '账户已有手填持仓、持仓操作或在途定投，不能建立期初现金。'})
             verdict_info['verdict'] = 'blocked'
             verdict_info['auto_commit_eligible'] = False
         opening = parse_decimal_opt((extracted.get('opening_balances') or {}).get(sel_acct_cur))
-        if (not conflict and not preview['opening_seed_by_currency'] and opening is not None and opening > 0
+        if (not conflict and not has_any_active_evs and not preview['opening_seed_by_currency'] and opening is not None and opening > 0
                 and any(b['code'] == 'strict_opening_mismatch' for b in verdict_info['hard_blocks'])):
             preview['seed_currency'] = sel_acct_cur
 
@@ -884,6 +965,9 @@ def _persist_parse_version(
             'review_expected_manual_snapshot_ids': expected_snap_ids,
             'opening_balances': extracted.get('opening_balances'),
             'closing_balances': extracted.get('closing_balances'),
+            'opening_positions': opening_pos_in,
+            'closing_positions': closing_pos_in,
+            'statement_period_parsed': stmt_period_in,
             'impact_preview': verdict_info['impact_preview'],
             'auto_commit_eligible': verdict_info['auto_commit_eligible'],
         },
@@ -1047,7 +1131,9 @@ def create_source_draft(
         )
         .order_by(ImportSource.created_at.desc())
     )
-    if existing:
+    # If the same file was previously committed as `record_only`, preserve that original record intact
+    # and allow deriving a fresh draft so the user can promote/upgrade it to strict `ledger`!
+    if existing and not (existing.status == 'committed' and existing.selected_mode == 'record_only'):
         detail = get_source_detail(session, existing.id)
         return {**detail, 'reused_existing': True}
 

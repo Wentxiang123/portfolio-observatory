@@ -6237,6 +6237,97 @@
         }
       }
     },
+    "/api/ingestion/accounts/{account_id}/coverage": {
+      "get": {
+        "summary": "Api Ingestion Account Coverage",
+        "description": "Step 09.3 read-only account statement coverage (continuous verified cutoff, gaps & record_only ranges).",
+        "operationId": "api_ingestion_account_coverage_api_ingestion_accounts__account_id__coverage_get",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Account Id"
+            }
+          },
+          {
+            "name": "currency",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Currency"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ingestion/multi-month/preview": {
+      "post": {
+        "summary": "Api Ingestion Multi Month Preview",
+        "description": "Step 09.4 multi-month batch ordering & cross-month cash/position continuity preview.",
+        "operationId": "api_ingestion_multi_month_preview_api_ingestion_multi_month_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MultiMonthPreviewReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/research/jobs/fx-history": {
       "post": {
         "tags": [
@@ -14728,6 +14819,16 @@
             "type": "array",
             "title": "Month Currency Pairs"
           },
+          "statement_period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportReceiptStatementPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "impact_explanation": {
             "type": "string",
             "title": "Impact Explanation"
@@ -14756,6 +14857,121 @@
           "actions"
         ],
         "title": "ImportReceiptResponse"
+      },
+      "ImportReceiptStatementPeriod": {
+        "properties": {
+          "statement_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement From"
+          },
+          "statement_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement To"
+          },
+          "original_statement_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Statement From"
+          },
+          "original_statement_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Statement To"
+          },
+          "statement_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement Type"
+          },
+          "period_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Period Basis"
+          },
+          "coverage_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coverage Status"
+          },
+          "cash_reconciled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cash Reconciled"
+          },
+          "positions_reconciled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Positions Reconciled"
+          },
+          "zero_trade_verified": {
+            "type": "boolean",
+            "title": "Zero Trade Verified",
+            "default": false
+          },
+          "promoted_record_only_count": {
+            "type": "integer",
+            "title": "Promoted Record Only Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "ImportReceiptStatementPeriod"
       },
       "LedgerExclusionInput": {
         "properties": {
@@ -16777,6 +16993,43 @@
           "post_total_with_cash"
         ],
         "title": "MultiAssetScenarioResponse"
+      },
+      "MultiMonthPreviewReq": {
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Account Id"
+          },
+          "source_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 12,
+            "minItems": 1,
+            "title": "Source Ids"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_id",
+          "source_ids"
+        ],
+        "title": "MultiMonthPreviewReq"
       },
       "NewAccount": {
         "properties": {

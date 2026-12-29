@@ -10,6 +10,7 @@ import {
   type RowLocator,
 } from './M2PackagePanel'
 import { ImportReceiptCard } from '../review/ImportReceiptCard'
+import { BrokerGuidedImportPanel, type GuidedContext } from './BrokerGuidedImportPanel'
 
 type PlatformSuggestion = {
   platform_id: string
@@ -149,9 +150,24 @@ type SourceDetail = SourceSummary & {
   warnings: Array<{ code: string; row_index?: number; message: string }>
   account_candidates: AccountCandidate[]
   all_accounts?: AccountCandidate[]
-  balance_checks: { status?: string; reconciled?: boolean; reason?: string; currencies?: Record<string, {
-    status: string; opening?: string; delta?: string; expected_closing?: string; closing?: string; diff: string | null
-  }> }
+  balance_checks: {
+    status?: string
+    reconciled?: boolean
+    positions_reconciled?: boolean
+    zero_trade_verified?: boolean
+    reason?: string
+    currencies?: Record<string, {
+      status: string; opening?: string; delta?: string; expected_closing?: string; closing?: string; diff: string | null
+    }>
+    positions?: {
+      status?: string
+      reconciled?: boolean
+      reason?: string
+      symbols?: Record<string, {
+        status: string; opening?: string | null; delta?: string; expected_closing?: string; closing?: string | null; diff: string | null
+      }>
+    }
+  }
   rows: SourceRow[]
 }
 
@@ -223,6 +239,8 @@ export function IngestionWorkbench({
   const [uploading, setUploading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [detail, setDetail] = useState<SourceDetail | null>(null)
+  const [guidedRefreshNonce, setGuidedRefreshNonce] = useState(0)
+  const guidedCtxRef = useRef<GuidedContext | null>(null)
   const [evidenceFilter, setEvidenceFilter] = useState<'actionable' | 'all' | 'trade' | 'verification' | 'excluded' | 'unresolved'>('actionable')
   const [showAllBlocks, setShowAllBlocks] = useState(false)
   const [localError, setLocalError] = useState('')
@@ -276,11 +294,17 @@ export function IngestionWorkbench({
   const applyDetail = useCallback((d: SourceDetail) => {
     activeSourceIdRef.current = d.id
     setDetail(d)
-    setRevAccountId(d.selected_account_id || '')
+    const gCtx = guidedCtxRef.current
+    const canPreFillFromGuide = Boolean(
+      gCtx && !d.selected_account_id && !d.new_account_spec?.confirm_create && !['committed', 'retracted', 'cancelled'].includes(d.status) && d.latest_version_no <= 1,
+    )
+    const availAccounts = d.all_accounts && d.all_accounts.length > 0 ? d.all_accounts : d.account_candidates
+    const guidedAcctValid = Boolean(canPreFillFromGuide && gCtx?.accountId && availAccounts.some((a) => a.id === gCtx.accountId))
+    setRevAccountId(d.selected_account_id || (guidedAcctValid && gCtx ? gCtx.accountId : ''))
     setRevCreateNew(Boolean(d.new_account_spec?.confirm_create))
     setRevNewName(d.new_account_spec?.name || (d.platform_display ? `${d.platform_display} · ${d.currency_hint || 'USD'}` : ''))
     setRevNewCurrency(d.new_account_spec?.currency || d.currency_hint || 'USD')
-    setRevMode(d.selected_mode || 'record_only')
+    setRevMode(d.selected_mode && d.selected_mode !== 'record_only' ? d.selected_mode : (canPreFillFromGuide && gCtx ? gCtx.mode : (d.selected_mode || 'record_only')))
     setRevTzMode(d.timezone_mode || 'auto')
     setRevTzSpec(
       d.timezone_spec
@@ -611,6 +635,7 @@ export function IngestionWorkbench({
         })
       }
       await openSource(updated.id)
+      setGuidedRefreshNonce((n) => n + 1)
       onNotice(res.already_committed ? '该草稿此前已提交，未重复写入（已展示提交回执）。' : `一键入账成功（新增 ${res.committed_count ?? 0} 条记录，请查看下方回执）。`)
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '一键核验并提交失败')
@@ -661,6 +686,7 @@ export function IngestionWorkbench({
         })
       }
       await openSource(detail.id)
+      setGuidedRefreshNonce((n) => n + 1)
       onNotice(res.already_committed ? '该草稿此前已提交，未重复写入（已展示提交回执）。' : `提交成功（新增 ${res.committed_count ?? 0} 条记录，请查看回执）。`)
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '提交失败')
@@ -692,6 +718,7 @@ export function IngestionWorkbench({
     try {
       await api(`/ingestion/commit-groups/${encodeURIComponent(groupId)}/retract`, {})
       setLastReceipt(null)
+      setGuidedRefreshNonce((n) => n + 1)
       closeModal(true)
       await sourcesQuery.refetch()
       await invalidatePortfolioQueries(ownerKey)
@@ -785,6 +812,21 @@ export function IngestionWorkbench({
           刷新草稿
         </button>
       </div>
+
+      <BrokerGuidedImportPanel
+        ownerKey={ownerKey}
+        refreshNonce={guidedRefreshNonce}
+        sources={sources}
+        onGuidedContextChange={(ctx) => {
+          guidedCtxRef.current = ctx
+          setPlatformHint(ctx.platformHint)
+          if (ctx.currency) setCurrencyHint(ctx.currency)
+        }}
+        onSourcesUploaded={async () => {
+          await sourcesQuery.refetch()
+        }}
+        onOpenSource={(sid) => void openSource(sid)}
+      />
 
       <M2PackageCreatorBar
         onCreated={(sid) => {
@@ -1510,6 +1552,23 @@ export function IngestionWorkbench({
                   {revMode === 'ledger' && Object.entries(detail.balance_checks?.currencies ?? {}).map(([cur, b]) => (
                     <span key={cur} style={{ display: 'block' }}>{cur} 期初 {b.opening ?? '—'} · 期内净变动 {b.delta ?? '—'} · 预计期末 {b.expected_closing ?? '—'} · 账单期末 {b.closing ?? '—'} · 差额 {b.diff ?? '—'}</span>
                   ))}
+                  {revMode === 'ledger' && detail.balance_checks?.positions && (
+                    <span aria-label="证券持仓核验" style={{ display: 'block', marginTop: 2 }}>
+                      证券持仓核验：{detail.balance_checks.positions.status === 'reconciled'
+                        ? '已平账'
+                        : detail.balance_checks.positions.status === 'mismatch'
+                          ? '存在差异（已阻断完整对账）'
+                          : `待核（${detail.balance_checks.positions.reason || '缺少期初或期末持仓证据'}）`}
+                      {Object.entries(detail.balance_checks.positions.symbols ?? {}).length > 0 && (
+                        <>
+                          {' · '}
+                          {Object.entries(detail.balance_checks.positions.symbols ?? {})
+                            .map(([sym, p]) => `${sym}: 期初 ${p.opening ?? '缺失'} + 变动 ${p.delta ?? '0'} vs 期末 ${p.closing ?? '缺失'}`)
+                            .join('；')}
+                        </>
+                      )}
+                    </span>
+                  )}
                   余额核验：{detail.balance_checks?.status === 'reconciled'
                     ? '已平账'
                     : detail.balance_checks?.status === 'mismatch'

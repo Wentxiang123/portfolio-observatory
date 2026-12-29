@@ -159,6 +159,35 @@ export function ImportReceiptCard({
         {r.affected_months.length > 0 && <span>涉及月份：<b>{r.affected_months.join('、')}</b></span>}
       </div>
 
+      {r.statement_period && (r.statement_period.statement_from || r.statement_period.statement_to) && (
+        <div
+          aria-label="回执账期核验摘要"
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 12, marginBottom: 10 }}
+        >
+          <span className="pill">
+            账期：{r.statement_period.statement_from ?? '—'} ~ {r.statement_period.statement_to ?? '—'}
+          </span>
+          {r.statement_period.cash_reconciled !== null && r.statement_period.cash_reconciled !== undefined && (
+            <span className={`pill ${r.statement_period.cash_reconciled ? 'green' : 'warn'}`}>
+              现金{r.statement_period.cash_reconciled ? '已核平' : '未核平'}
+            </span>
+          )}
+          {r.statement_period.positions_reconciled !== null && r.statement_period.positions_reconciled !== undefined && (
+            <span className={`pill ${r.statement_period.positions_reconciled ? 'green' : 'warn'}`}>
+              证券持仓{r.statement_period.positions_reconciled ? '已核平' : '待核/不平'}
+            </span>
+          )}
+          {r.statement_period.zero_trade_verified && (
+            <span className="pill green">无交易已核对月</span>
+          )}
+          {(r.statement_period.promoted_record_only_count ?? 0) > 0 && (
+            <span className="pill">
+              已自动替代原仅记录 {r.statement_period.promoted_record_only_count} 笔（不双计）
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="action-group" style={{ flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
         {!r.is_retracted && r.actions.can_view_trades && r.batch_id && onInspectBatchTrades && (
           <button

@@ -400,7 +400,12 @@ def commit_source_draft(
                 )
 
     rows = [ar for ar in all_pv_rows if ar.role == 'trade' and bool(ar.included)]
-    if not rows:
+    allow_zero_trade_pre = bool(
+        eff_mode == 'ledger'
+        and isinstance(pv.balance_checks, dict)
+        and pv.balance_checks.get('zero_trade_verified') is True
+    )
+    if not rows and not allow_zero_trade_pre:
         raise ValueError('没有纳入提交的有效交易行。')
 
     # Re-verify every row inside the locked transaction!
@@ -426,7 +431,12 @@ def commit_source_draft(
             raise ValueError(f'第 {r.row_index} 行手续费币种 {r.fee_currency} 与成交币种 {r.trade_currency} 不一致，禁止异币直接入账。')
 
     # 4. In-lock live deduplication by (owner_id, account_id, external_ref, kind)!
-    live_by_ref, live_suspected = _build_existing_lookup(session, owner, target_acct.id)
+    live_by_ref, live_suspected = _build_existing_lookup(
+        session,
+        owner,
+        target_acct.id,
+        ignore_record_only=(eff_mode == 'ledger'),
+    )
     seen_in_commit: set[tuple[str, str]] = set()
     rows_to_write: list[ImportSourceRow] = []
     skipped_exact_count = 0
@@ -448,6 +458,7 @@ def commit_source_draft(
                 'trade_currency': r.trade_currency,
                 'quantity': r.quantity,
                 'price': r.price,
+                'fee': r.fee,
                 'occurred_at_utc': r.occurred_at_utc,
                 'raw_occurred_at': r.raw_occurred_at,
             },
@@ -461,7 +472,13 @@ def commit_source_draft(
             continue
         rows_to_write.append(r)
 
-    if not rows_to_write:
+    zero_trade_verified = bool(
+        eff_mode == 'ledger'
+        and isinstance(pv.balance_checks, dict)
+        and pv.balance_checks.get('zero_trade_verified') is True
+        and skipped_exact_count == 0
+    )
+    if not rows_to_write and not zero_trade_verified:
         raise CommitConflictError('所有交易行均已存在于目标账户（重复提交已拦截，未创建空批次）。')
 
     req_fp = _request_fingerprint(
@@ -660,9 +677,39 @@ def commit_source_draft(
                 )
 
     else:
-        # Strict ledger mode: verify exact balance continuity + opening balance match with existing account events!
-        existing_evs = [
-            {
+        # Strict ledger mode: use the statement's actual timezone `[start, end)` bounds
+        # so back-filling / partial-overlap same-month re-uploads see opening baseline cleanly
+        # AND `post_state` reconciles `opening_baseline + in_period_existing + new_rows`!
+        from .broker_statement import statement_period_utc_bounds
+
+        pv_meta = pv.metadata_summary or {}
+        sp_meta = pv_meta.get('statement_period_parsed') if isinstance(pv_meta.get('statement_period_parsed'), dict) else {}
+        eff_period_tz = (
+            (src.timezone_spec if src.timezone_mode == 'manual_override' else None)
+            or pv_meta.get('timezone_hint_iana')
+            or sp_meta.get('timezone')
+        )
+        period_start_utc, period_end_utc = statement_period_utc_bounds(sp_meta, tz_spec=eff_period_tz)
+
+        all_existing_ev_rows = list(
+            session.scalars(select(Event).where(Event.owner_id == owner, Event.account_id == target_acct.id, Event.active == 1))
+        )
+        opening_baseline_rows = []
+        in_period_rows = []
+        for e in all_existing_ev_rows:
+            ev_utc = e.occurred_at.astimezone(timezone.utc)
+            if period_start_utc is None:
+                opening_baseline_rows.append(e)
+            elif ev_utc < period_start_utc:
+                opening_baseline_rows.append(e)
+            elif period_end_utc is not None and period_start_utc <= ev_utc < period_end_utc:
+                if e.kind == 'OPENING':
+                    opening_baseline_rows.append(e)
+                else:
+                    in_period_rows.append(e)
+
+        def _ev_to_dict(e: Event) -> dict[str, Any]:
+            return {
                 'source_id': e.source_id,
                 'occurred_at': e.occurred_at.astimezone(timezone.utc).isoformat(),
                 'kind': e.kind,
@@ -673,12 +720,12 @@ def commit_source_draft(
                 'fee': str(e.fee),
                 'fee_currency': e.fee_currency,
             }
-            for e in session.scalars(select(Event).where(Event.owner_id == owner, Event.account_id == target_acct.id, Event.active == 1))
-        ]
+
+        existing_evs = [_ev_to_dict(e) for e in opening_baseline_rows]
+        in_period_evs = [_ev_to_dict(e) for e in in_period_rows]
         acct_cur_u = target_acct.currency.upper()
         cur_tol = _currency_tolerance(acct_cur_u)
         prev_cash = Decimal(str(compute(existing_evs, {}, target_acct.currency)['cash'])) if existing_evs else Decimal(0)
-        pv_meta = pv.metadata_summary or {}
         op_map = pv_meta.get('opening_balances') or {}
         cl_map = pv_meta.get('closing_balances') or {}
         if acct_cur_u not in op_map or acct_cur_u not in cl_map:
@@ -697,8 +744,13 @@ def commit_source_draft(
             raise ValueError('同一批次只能有一条期初现金基线。')
         if batch_opening_cash > 0 and _opening_conflict(session, owner, target_acct.id):
             raise ValueError('目标账户存在手填持仓、持仓操作或在途定投，请重新核对。')
-        if batch_opening_cash > 0 and existing_evs:
-            raise ValueError('严格账本阻断：目标账户已有历史账本流水，禁止重复写入期初现金（OPENING）基线。')
+        any_existing_ev_id = session.scalar(
+            select(Event.id)
+            .where(Event.owner_id == owner, Event.account_id == target_acct.id, Event.active == 1)
+            .limit(1)
+        )
+        if batch_opening_cash > 0 and (existing_evs or any_existing_ev_id is not None):
+            raise ValueError('严格账本阻断：目标账户已有历史或更晚账期账本流水，禁止重复写入第二个期初现金（OPENING）基线以防双倍期初。')
         eff_prev_cash = prev_cash + batch_opening_cash
         if abs(op_v - eff_prev_cash) > cur_tol:
             raise ValueError(f'严格账本阻断：期初余额 {op_v} 与账户当前账本现金 {eff_prev_cash} {acct_cur_u} 不衔接。')
@@ -727,13 +779,28 @@ def commit_source_draft(
             })
             new_rows_obj.append(r)
 
-        if new_event_dicts:
-            post_state = compute(existing_evs + new_event_dicts, {}, target_acct.currency)
-            post_cash = Decimal(str(post_state['cash']))
-            if abs(post_cash - cl_v) > cur_tol:
-                raise ValueError(
-                    f'严格账本阻断：compute 计算后的实际现金 {post_cash} 与期末余额 {cl_v} {acct_cur_u} 不一致（容差 {cur_tol}）。'
-                )
+        post_all_evs = existing_evs + in_period_evs + new_event_dicts
+        post_state = compute(post_all_evs, {}, target_acct.currency) if post_all_evs else {'cash': Decimal(0), 'positions': []}
+        post_cash = Decimal(str(post_state['cash']))
+        if abs(post_cash - cl_v) > cur_tol:
+            raise ValueError(
+                f'严格账本阻断：compute 计算后的实际现金 {post_cash} 与期末余额 {cl_v} {acct_cur_u} 不一致（容差 {cur_tol}）。'
+            )
+        cl_pos_map = (pv_meta.get('closing_positions') or {}).get(acct_cur_u) if isinstance(pv_meta.get('closing_positions'), dict) else None
+        if isinstance(cl_pos_map, dict):
+            qty_tol = Decimal('0.000001')
+            post_holdings: dict[str, Decimal] = {}
+            for _p in (post_state.get('positions') or []):
+                if isinstance(_p, dict) and _p.get('symbol'):
+                    post_holdings[str(_p['symbol']).strip().upper()] = Decimal(str(_p.get('quantity') or 0))
+            all_h_syms = set(cl_pos_map.keys()) | set(post_holdings.keys())
+            for h_sym in sorted(all_h_syms):
+                exp_q = Decimal(str(cl_pos_map.get(h_sym, '0')))
+                act_q = post_holdings.get(h_sym, Decimal(0))
+                if abs(act_q - exp_q) > qty_tol:
+                    raise ValueError(
+                        f'严格账本阻断：标的 {h_sym} 实际期末持仓 {act_q} 与账单期末持仓 {exp_q} 不一致（即使现金已平也禁止入账）。'
+                    )
 
         for r, ev_d in zip(new_rows_obj, new_event_dicts):
             rd = r.raw_data if isinstance(r.raw_data, dict) else {}
@@ -787,6 +854,72 @@ def commit_source_draft(
                 status='active',
             ))
             committed_count += 1
+
+        # Step 09.2: Strict 1-to-1 exact promotion of matching active `record_only` actions to ledger!
+        # Requires exact UTC timestamp (to second), account, symbol, currency, kind, qty, price, fee,
+        # and consistent external_ref; ambiguous multi-matches are NEVER auto-superseded!
+        promoted_ro_ids: list[str] = []
+        if new_rows_obj:
+            actions_all = load_position_actions(session, owner)
+            actions_dirty = False
+            used_act_ids: set[str] = set()
+            for r, ev_d in zip(new_rows_obj, new_event_dicts):
+                if r.kind not in {'BUY', 'SELL'}:
+                    continue
+                r_ref = (r.external_ref or '').strip()
+                r_sym = str(r.symbol or '').strip().upper()
+                r_cur = str(r.trade_currency or '').strip().upper()
+                r_qty = Decimal(str(ev_d['quantity']))
+                r_px = Decimal(str(ev_d['price']))
+                r_fee = Decimal(str(ev_d['fee']))
+                r_dt = datetime.fromisoformat(ev_d['occurred_at']).astimezone(timezone.utc).replace(microsecond=0)
+
+                exact_cands: list[dict[str, Any]] = []
+                for act in actions_all:
+                    aid_str = str(act.get('id') or '')
+                    if not aid_str or aid_str in used_act_ids:
+                        continue
+                    if not act.get('record_only') or act.get('reverted') or act.get('user_reverted_at'):
+                        continue
+                    if str(act.get('account_id') or '') != target_acct.id:
+                        continue
+                    a_kind = 'BUY' if str(act.get('action_type') or '').lower().startswith('buy') else 'SELL'
+                    if a_kind != r.kind:
+                        continue
+                    if str(act.get('symbol') or '').strip().upper() != r_sym:
+                        continue
+                    if str(act.get('currency') or '').strip().upper() != r_cur:
+                        continue
+                    if abs(Decimal(str(act.get('quantity') or 0)) - r_qty) > Decimal('0.000001'):
+                        continue
+                    if abs(Decimal(str(act.get('price') or 0)) - r_px) > Decimal('0.0001'):
+                        continue
+                    if not act.get('fee_missing') and act.get('fee') not in (None, ''):
+                        if abs(Decimal(str(act.get('fee'))) - r_fee) > Decimal('0.01'):
+                            continue
+                    a_ref = str(act.get('external_ref') or '').strip()
+                    if r_ref and a_ref and r_ref != a_ref:
+                        continue
+                    try:
+                        a_dt = datetime.fromisoformat(str(act.get('occurred_at') or '').replace('Z', '+00:00')).astimezone(timezone.utc).replace(microsecond=0)
+                    except ValueError:
+                        continue
+                    if a_dt != r_dt:
+                        continue
+                    exact_cands.append(act)
+
+                if len(exact_cands) == 1:
+                    chosen = exact_cands[0]
+                    cid_str = str(chosen['id'])
+                    used_act_ids.add(cid_str)
+                    chosen['reverted'] = True
+                    chosen['superseded_by_commit_group_id'] = grp.id
+                    chosen['superseded_by_ledger_batch_id'] = legacy_batch.id
+                    promoted_ro_ids.append(cid_str)
+                    actions_dirty = True
+            if actions_dirty:
+                save_position_actions(session, owner, actions_all)
+
         if committed_count > 0:
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
             earliest_occ = min((r.occurred_at_utc for r in new_rows_obj if r.occurred_at_utc is not None), default=None)
@@ -804,14 +937,45 @@ def commit_source_draft(
     for ci in commit_items:
         session.add(ci)
 
+    pv_meta_fin = pv.metadata_summary if isinstance(pv.metadata_summary, dict) else {}
+    sp_fin = pv_meta_fin.get('statement_period_parsed') if isinstance(pv_meta_fin.get('statement_period_parsed'), dict) else {}
+    bc_fin = pv.balance_checks if isinstance(pv.balance_checks, dict) else {}
+    cash_rec_fin = bool(bc_fin.get('reconciled')) if eff_mode == 'ledger' else None
+    pos_rec_fin = (
+        bool(bc_fin.get('positions_reconciled'))
+        if (eff_mode == 'ledger' and isinstance(bc_fin.get('positions'), dict))
+        else None
+    )
+    has_valid_sp_fin = bool(sp_fin.get('statement_from') and sp_fin.get('statement_to'))
+    if eff_mode == 'ledger' and cash_rec_fin and pos_rec_fin and has_valid_sp_fin:
+        cov_status_fin = 'complete'
+    elif eff_mode == 'ledger' and cash_rec_fin:
+        cov_status_fin = 'partial'
+    elif eff_mode == 'record_only':
+        cov_status_fin = 'observe_only'
+    else:
+        cov_status_fin = 'pending_review'
+
     summary = {
         'committed_count': committed_count,
         'skipped_exact_count': skipped_exact_count,
         'account_id': target_acct.id,
         'account_name': target_acct.name,
+        'currency': target_acct.currency.upper(),
         'created_account': created_account,
         'batch_id': legacy_batch.id,
         'write_mode': eff_mode,
+        'statement_from': sp_fin.get('statement_from'),
+        'statement_to': sp_fin.get('statement_to'),
+        'original_statement_from': sp_fin.get('statement_from'),
+        'original_statement_to': sp_fin.get('statement_to'),
+        'statement_type': sp_fin.get('statement_type') or ('trade_only' if eff_mode == 'record_only' else 'unknown'),
+        'period_basis': sp_fin.get('period_basis') or 'unknown',
+        'cash_reconciled': cash_rec_fin,
+        'positions_reconciled': pos_rec_fin,
+        'coverage_status': cov_status_fin,
+        'zero_trade_verified': zero_trade_verified,
+        'promoted_record_only_action_ids': locals().get('promoted_ro_ids', []),
         'request_fingerprint': req_fp,
         'new_account_spec': preview_new_spec,
     }
@@ -891,6 +1055,32 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
     stamp = now().isoformat()
 
     if grp.write_mode == 'ledger':
+        # Guard against retracting an earlier overlapping same-period ledger group while a later
+        # supplemental/partial-overlap ledger group for the same period is still committed!
+        grp_summ = grp.summary if isinstance(grp.summary, dict) else {}
+        grp_sf = str(grp_summ.get('statement_from') or '').strip()
+        grp_st = str(grp_summ.get('statement_to') or '').strip()
+        if grp.account_id and grp_sf and grp_st:
+            other_ledger_grps = list(
+                session.scalars(
+                    select(ImportCommitGroup).where(
+                        ImportCommitGroup.owner_id == owner,
+                        ImportCommitGroup.account_id == grp.account_id,
+                        ImportCommitGroup.write_mode == 'ledger',
+                        ImportCommitGroup.status == 'committed',
+                        ImportCommitGroup.id != grp.id,
+                    )
+                )
+            )
+            for og in other_ledger_grps:
+                og_s = og.summary if isinstance(og.summary, dict) else {}
+                og_sf = str(og_s.get('statement_from') or '').strip()
+                og_st = str(og_s.get('statement_to') or '').strip()
+                if og_sf and og_st and og_sf <= grp_st and grp_sf <= og_st and og.created_at >= grp.created_at:
+                    raise CommitConflictError(
+                        f'存在同账期更晚提交的补录批次（{og.id[:8]}），请先撤销更晚的补录提交组，防止剩余批次形成假完整账期。'
+                    )
+
         # Guard against downstream dependent sells/events!
         acct = session.get(Account, grp.account_id)
         if acct is not None and grp.batch_id:
@@ -923,6 +1113,25 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
                 e.source_id = f'{orig_sid[:160]}__ret_{e.id[:8]}'
                 e.active = 0
                 _v3r.sync_ledger_event_v3(session, e)
+            # Step 09.2: Restore ONLY `record_only` actions superseded by this group (NEVER resurrect user-retracted!)
+            promoted_ids = set(
+                str(x) for x in ((grp.summary or {}).get('promoted_record_only_action_ids') or []) if x
+            )
+            if promoted_ids:
+                actions_all = load_position_actions(session, owner)
+                restored_any = False
+                for act in actions_all:
+                    if (
+                        str(act.get('id') or '') in promoted_ids
+                        and act.get('superseded_by_commit_group_id') == grp.id
+                        and not act.get('user_reverted_at')
+                    ):
+                        act['reverted'] = False
+                        act.pop('superseded_by_commit_group_id', None)
+                        act.pop('superseded_by_ledger_batch_id', None)
+                        restored_any = True
+                if restored_any:
+                    save_position_actions(session, owner, actions_all)
             ledger_state.value = {'n': int(ledger_state.value.get('n') or 0) + 1}
             if retracted_dts:
                 from ..analytics.backfill import try_record_recalc_invalidation
@@ -1013,10 +1222,13 @@ def retract_commit_group(session, group_id: str) -> dict[str, Any]:
         target_ids = {i.target_id for i in items if i.target_kind == 'record_only'}
         changed = False
         for act in actions:
-            if (act.get('id') in target_ids or act.get('commit_group_id') == grp.id) and not act.get('reverted'):
+            if act.get('id') in target_ids or act.get('commit_group_id') == grp.id:
                 act['reverted'] = True
                 act['reverted_at'] = stamp
+                act['user_reverted_at'] = stamp
                 act['revert_reason'] = 'commit_group_retracted'
+                act.pop('superseded_by_commit_group_id', None)
+                act.pop('superseded_by_ledger_batch_id', None)
                 changed = True
         if changed:
             save_position_actions(session, owner, actions)
