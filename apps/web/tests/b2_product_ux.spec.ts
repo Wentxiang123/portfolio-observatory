@@ -913,3 +913,77 @@ with db.Session.begin() as s:
   await expect(box).toContainText('BRK-X')
   await expect(box).not.toContainText('BRK-B')
 })
+
+test('08.4–08.5: cached holding estimate stays separate from actual P&L at 390px', async ({ page }) => {
+  const dbUrl = process.env.B2_DB_URL?.trim()
+  const py = process.env.B2_PY?.trim()
+  if (!dbUrl || !py) throw new Error('Run with scripts/run_b2_playwright.py')
+  const cwd = path.resolve(process.cwd(), '../../services/api')
+  execFileSync(py, ['-c', `
+from app import db, market_sessions
+from app.analytics import price_evidence as pe
+from datetime import datetime, date, timezone, timedelta
+from decimal import Decimal
+from uuid import uuid4
+owner, acct, bid = 'b2_e2e_owner', 'step084', str(uuid4())
+with db.Session.begin() as s:
+    s.add(db.Account(id=acct, owner_id=owner, name='IBKR 084', platform='IBKR', currency='USD'))
+    s.add(db.Instrument(owner_id=owner, account_id=acct, symbol='HOLD B', currency='USD',
+                        asset_type='stock', market='US', provider_symbol='HOLD-B', enabled=1))
+    s.add(db.Batch(id=bid, owner_id=owner, account_id=acct, filename='084.csv',
+                   sha256=uuid4().hex, storage_key='084.csv', status='committed', version=1, payload={}))
+    for day, kind, sym, qty, px in [(24,'OPENING','USD',1000,1), (25,'BUY','HOLD B',2,100)]:
+        s.add(db.Event(id=str(uuid4()), owner_id=owner, account_id=acct, batch_id=bid,
+                       source_id='step084_'+kind, occurred_at=datetime(2026,2,day,16,tzinfo=timezone.utc),
+                       kind=kind, symbol=sym, currency='USD', quantity=qty, price=px,
+                       fee=0, fee_currency='USD', active=1, evidence={}))
+    bars = []
+    d = date(2026,2,25)
+    while d <= date(2026,3,31):
+        session = market_sessions.get_session_bounds_utc('US', d)
+        if session:
+            bars.append(pe.PriceBarRecord(market='US', symbol='HOLD-B', currency='USD',
+                trading_date=d, business_date_bj=d, close_price=Decimal('105' if d.month == 3 else '100'),
+                price_basis='unadjusted_close', source='synthetic', is_official=True, is_estimated=False,
+                available_at=session.close_utc))
+        d += timedelta(days=1)
+    pe.persist_price_bars(s, bars)
+    key = 'ledger:'+owner
+    row = s.get(db.Setting, key)
+    s.merge(db.Setting(key=key, value={'n': (row.value.get('n',0) if row else 0)+1}))
+`], { cwd, env: { ...process.env, DATABASE_URL: dbUrl, PYTHONPATH: cwd } })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/#analytics?tab=review&month=2026-03&currency=USD')
+  await expect(page.getByRole('button', { name: /区间净损益 —/ })).toBeVisible()
+  const panel = page.getByLabel('持有期估算', { exact: true })
+  await expect(panel).toContainText('HOLD B')
+  await expect(panel).toContainText(/\+10(?:\.0+)?\b/)
+  await expect(panel).toContainText('2026-03-31')
+  await expect(panel).toContainText('未知')
+  await expect(page.getByRole('button', { name: /区间净损益 —/ })).toBeVisible()
+  await page.goto('/#settings')
+  const prep = page.getByLabel('行情与公开消息自动准备', { exact: true })
+  await expect(prep).toContainText('来源未接入')
+  const toggles = prep.getByRole('checkbox')
+  expect(await toggles.count()).toBeGreaterThanOrEqual(6)
+  await expect(prep.locator('input:checked')).toHaveCount(0)
+  await expect(prep.locator('input:disabled').first()).toBeVisible()
+  expect(await prep.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  const checked = page.waitForResponse('**/api/system/auto-prep/run')
+  await prep.getByRole('button', { name: '立即检查已启用来源' }).click()
+  const skipped = await checked
+  expect(skipped.status()).toBe(200)
+  expect((await skipped.json()).executed_sources).toEqual([])
+  // Only enable the local calendar. Network-backed sources must stay off.
+  const calendar = prep.getByRole('checkbox', { name: /宏观日程/ })
+  for (const enabled of [true, false]) {
+    const saved = page.waitForResponse('**/api/system/auto-prep/sources/*')
+    await calendar.click()
+    const response = await saved
+    expect(response.request().method()).toBe('PUT')
+    expect(response.request().postDataJSON()).toEqual({ enabled })
+    expect(response.status()).toBe(200)
+    await expect(calendar).toBeChecked({ checked: enabled })
+    await expect(prep.locator('input:checked')).toHaveCount(enabled ? 1 : 0)
+  }
+})

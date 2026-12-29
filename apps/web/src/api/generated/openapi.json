@@ -4520,6 +4520,67 @@
         }
       }
     },
+    "/api/analytics/holding-estimate": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "Analytics Holding Estimate",
+        "description": "Step 08.4 read-only Holding-Period Estimate (never writes daily closes or formal returns).",
+        "operationId": "analytics_holding_estimate_api_analytics_holding_estimate_get",
+        "parameters": [
+          {
+            "name": "currency",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Currency"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "From"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldingEstimateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/portfolio/live-pnl/subportfolio": {
       "get": {
         "summary": "Api Get Portfolio Live Subportfolio",
@@ -7046,6 +7107,100 @@
           }
         }
       }
+    },
+    "/api/system/auto-prep": {
+      "get": {
+        "tags": [
+          "auto-prep"
+        ],
+        "summary": "Api Get Auto Prep Status",
+        "operationId": "api_get_auto_prep_status_api_system_auto_prep_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoPrepStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/auto-prep/sources/{source_key}": {
+      "put": {
+        "tags": [
+          "auto-prep"
+        ],
+        "summary": "Api Toggle Auto Prep Source",
+        "operationId": "api_toggle_auto_prep_source_api_system_auto_prep_sources__source_key__put",
+        "parameters": [
+          {
+            "name": "source_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoPrepSourceToggleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoPrepStatusResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/auto-prep/run": {
+      "post": {
+        "tags": [
+          "auto-prep"
+        ],
+        "summary": "Api Run Auto Prep Now",
+        "operationId": "api_run_auto_prep_now_api_system_auto_prep_run_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoPrepRunResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7523,6 +7678,249 @@
           "data"
         ],
         "title": "AttributionResponse"
+      },
+      "AutoPrepRunResponse": {
+        "properties": {
+          "ran": {
+            "type": "boolean",
+            "title": "Ran"
+          },
+          "deduplicated": {
+            "type": "boolean",
+            "title": "Deduplicated",
+            "default": false
+          },
+          "executed_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Executed Sources"
+          },
+          "skipped_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skipped Sources"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AutoPrepStatusResponse"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ran",
+          "status"
+        ],
+        "title": "AutoPrepRunResponse"
+      },
+      "AutoPrepSourceStatus": {
+        "properties": {
+          "source_key": {
+            "type": "string",
+            "title": "Source Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "availability_status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "source_not_connected",
+              "deferred_step_13",
+              "deferred_step_14"
+            ],
+            "title": "Availability Status"
+          },
+          "freshness_status": {
+            "type": "string",
+            "enum": [
+              "not_enabled",
+              "never_updated",
+              "queued",
+              "up_to_date",
+              "no_events",
+              "stale",
+              "failed",
+              "rate_limited",
+              "source_not_connected"
+            ],
+            "title": "Freshness Status"
+          },
+          "freshness_label": {
+            "type": "string",
+            "title": "Freshness Label"
+          },
+          "last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success At"
+          },
+          "last_attempt_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Attempt At"
+          },
+          "coverage_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coverage Until"
+          },
+          "last_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error Code"
+          },
+          "last_error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error Message"
+          },
+          "backoff_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backoff Until"
+          },
+          "next_allowed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Allowed At"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "title": "Consecutive Failures",
+            "default": 0
+          },
+          "maintained_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maintained At"
+          },
+          "items_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Items Count"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_key",
+          "label",
+          "availability_status",
+          "freshness_status",
+          "freshness_label"
+        ],
+        "title": "AutoPrepSourceStatus"
+      },
+      "AutoPrepSourceToggleRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "AutoPrepSourceToggleRequest"
+      },
+      "AutoPrepStatusResponse": {
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/AutoPrepSourceStatus"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "macro_calendar_maintained_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Macro Calendar Maintained At"
+          },
+          "privacy_notice": {
+            "type": "string",
+            "title": "Privacy Notice",
+            "default": "各来源默认关闭；仅在显式启用后请求必要的公开代码与日期，不外发账户、持仓数量、交易或账单。自动准备仅更新公开价格/消息缓存，绝不替用户覆盖或写入历史日结。"
+          }
+        },
+        "type": "object",
+        "title": "AutoPrepStatusResponse"
       },
       "B3ReadSwitchReq": {
         "properties": {
@@ -13370,6 +13768,439 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HoldingEstimateComparison": {
+        "properties": {
+          "estimated_price_pnl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Price Pnl"
+          },
+          "actual_net_pnl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actual Net Pnl"
+          },
+          "actual_price_pnl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actual Price Pnl"
+          },
+          "holdings_change_impact": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdings Change Impact"
+          },
+          "confirmed_dividends_and_fees": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed Dividends And Fees"
+          },
+          "unexplained_diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unexplained Diff"
+          },
+          "comparison_note": {
+            "type": "string",
+            "title": "Comparison Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HoldingEstimateComparison"
+      },
+      "HoldingEstimateConfirmedFlows": {
+        "properties": {
+          "dividends": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dividends"
+          },
+          "interest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interest"
+          },
+          "withholding_tax": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Withholding Tax"
+          },
+          "fees": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fees"
+          }
+        },
+        "type": "object",
+        "title": "HoldingEstimateConfirmedFlows"
+      },
+      "HoldingEstimateItem": {
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "title": "Account Id"
+          },
+          "account_name": {
+            "type": "string",
+            "title": "Account Name"
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform"
+          },
+          "symbol": {
+            "type": "string",
+            "title": "Symbol"
+          },
+          "provider_symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Symbol"
+          },
+          "market": {
+            "type": "string",
+            "title": "Market"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "estimated",
+              "observe_only"
+            ],
+            "title": "Status"
+          },
+          "degrade_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degrade Reason"
+          },
+          "start_quantity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Quantity"
+          },
+          "end_quantity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Quantity"
+          },
+          "anchor_price_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor Price Date"
+          },
+          "anchor_close": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor Close"
+          },
+          "end_price_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Price Date"
+          },
+          "end_close": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Close"
+          },
+          "price_change_pct": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price Change Pct"
+          },
+          "estimated_price_pnl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Price Pnl"
+          },
+          "has_ex_dividend": {
+            "type": "boolean",
+            "title": "Has Ex Dividend",
+            "default": false
+          },
+          "market_end_status": {
+            "type": "string",
+            "title": "Market End Status",
+            "default": "trading_day"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Notes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_id",
+          "account_name",
+          "platform",
+          "symbol",
+          "market",
+          "currency",
+          "status"
+        ],
+        "title": "HoldingEstimateItem"
+      },
+      "HoldingEstimateResponse": {
+        "properties": {
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "to": {
+            "type": "string",
+            "title": "To"
+          },
+          "report_status": {
+            "type": "string",
+            "enum": [
+              "reconciled",
+              "holding_estimate",
+              "observe_only"
+            ],
+            "title": "Report Status"
+          },
+          "report_status_label": {
+            "type": "string",
+            "title": "Report Status Label"
+          },
+          "holdings_basis_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holdings Basis Date"
+          },
+          "price_as_of_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price As Of Date"
+          },
+          "statement_verified_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement Verified Until"
+          },
+          "unconfirmed_items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unconfirmed Items"
+          },
+          "covered_estimate_subtotal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Covered Estimate Subtotal"
+          },
+          "covered_symbol_count": {
+            "type": "integer",
+            "title": "Covered Symbol Count",
+            "default": 0
+          },
+          "degraded_symbol_count": {
+            "type": "integer",
+            "title": "Degraded Symbol Count",
+            "default": 0
+          },
+          "missing_symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Symbols"
+          },
+          "confirmed_flows": {
+            "$ref": "#/components/schemas/HoldingEstimateConfirmedFlows"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/HoldingEstimateItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "actual_vs_estimate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HoldingEstimateComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disclaimer": {
+            "type": "string",
+            "title": "Disclaimer",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "currency",
+          "from",
+          "to",
+          "report_status",
+          "report_status_label",
+          "confirmed_flows"
+        ],
+        "title": "HoldingEstimateResponse"
       },
       "ImportCommitRequest": {
         "properties": {

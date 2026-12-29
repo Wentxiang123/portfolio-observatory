@@ -1629,6 +1629,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/analytics/holding-estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analytics Holding Estimate
+         * @description Step 08.4 read-only Holding-Period Estimate (never writes daily closes or formal returns).
+         */
+        get: operations["analytics_holding_estimate_api_analytics_holding_estimate_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/portfolio/live-pnl/subportfolio": {
         parameters: {
             query?: never;
@@ -2534,6 +2554,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/auto-prep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Get Auto Prep Status */
+        get: operations["api_get_auto_prep_status_api_system_auto_prep_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/auto-prep/sources/{source_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Api Toggle Auto Prep Source */
+        put: operations["api_toggle_auto_prep_source_api_system_auto_prep_sources__source_key__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/auto-prep/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Api Run Auto Prep Now */
+        post: operations["api_run_auto_prep_now_api_system_auto_prep_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2732,6 +2803,90 @@ export interface components {
             /** Evidence Refs */
             evidence_refs?: components["schemas"]["EvidenceRef"][];
             data: components["schemas"]["AttributionData"];
+        };
+        /** AutoPrepRunResponse */
+        AutoPrepRunResponse: {
+            /** Ran */
+            ran: boolean;
+            /**
+             * Deduplicated
+             * @default false
+             */
+            deduplicated: boolean;
+            /** Executed Sources */
+            executed_sources?: string[];
+            /** Skipped Sources */
+            skipped_sources?: string[];
+            status: components["schemas"]["AutoPrepStatusResponse"];
+        };
+        /** AutoPrepSourceStatus */
+        AutoPrepSourceStatus: {
+            /** Source Key */
+            source_key: string;
+            /** Label */
+            label: string;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Availability Status
+             * @enum {string}
+             */
+            availability_status: "available" | "source_not_connected" | "deferred_step_13" | "deferred_step_14";
+            /**
+             * Freshness Status
+             * @enum {string}
+             */
+            freshness_status: "not_enabled" | "never_updated" | "queued" | "up_to_date" | "no_events" | "stale" | "failed" | "rate_limited" | "source_not_connected";
+            /** Freshness Label */
+            freshness_label: string;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Last Attempt At */
+            last_attempt_at?: string | null;
+            /** Coverage Until */
+            coverage_until?: string | null;
+            /** Last Error Code */
+            last_error_code?: string | null;
+            /** Last Error Message */
+            last_error_message?: string | null;
+            /** Backoff Until */
+            backoff_until?: string | null;
+            /** Next Allowed At */
+            next_allowed_at?: string | null;
+            /**
+             * Consecutive Failures
+             * @default 0
+             */
+            consecutive_failures: number;
+            /** Maintained At */
+            maintained_at?: string | null;
+            /** Items Count */
+            items_count?: number | null;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
+        /** AutoPrepSourceToggleRequest */
+        AutoPrepSourceToggleRequest: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** AutoPrepStatusResponse */
+        AutoPrepStatusResponse: {
+            /** Sources */
+            sources?: components["schemas"]["AutoPrepSourceStatus"][];
+            /** Macro Calendar Maintained At */
+            macro_calendar_maintained_at?: string | null;
+            /**
+             * Privacy Notice
+             * @default 各来源默认关闭；仅在显式启用后请求必要的公开代码与日期，不外发账户、持仓数量、交易或账单。自动准备仅更新公开价格/消息缓存，绝不替用户覆盖或写入历史日结。
+             */
+            privacy_notice: string;
         };
         /** B3ReadSwitchReq */
         B3ReadSwitchReq: {
@@ -5021,6 +5176,136 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** HoldingEstimateComparison */
+        HoldingEstimateComparison: {
+            /** Estimated Price Pnl */
+            estimated_price_pnl?: string | null;
+            /** Actual Net Pnl */
+            actual_net_pnl?: string | null;
+            /** Actual Price Pnl */
+            actual_price_pnl?: string | null;
+            /** Holdings Change Impact */
+            holdings_change_impact?: string | null;
+            /** Confirmed Dividends And Fees */
+            confirmed_dividends_and_fees?: string | null;
+            /** Unexplained Diff */
+            unexplained_diff?: string | null;
+            /**
+             * Comparison Note
+             * @default
+             */
+            comparison_note: string;
+        };
+        /** HoldingEstimateConfirmedFlows */
+        HoldingEstimateConfirmedFlows: {
+            /** Dividends */
+            dividends?: string | null;
+            /** Interest */
+            interest?: string | null;
+            /** Withholding Tax */
+            withholding_tax?: string | null;
+            /** Fees */
+            fees?: string | null;
+        };
+        /** HoldingEstimateItem */
+        HoldingEstimateItem: {
+            /** Account Id */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Platform */
+            platform: string;
+            /** Symbol */
+            symbol: string;
+            /** Provider Symbol */
+            provider_symbol?: string | null;
+            /** Market */
+            market: string;
+            /** Currency */
+            currency: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "estimated" | "observe_only";
+            /** Degrade Reason */
+            degrade_reason?: string | null;
+            /** Start Quantity */
+            start_quantity?: string | null;
+            /** End Quantity */
+            end_quantity?: string | null;
+            /** Anchor Price Date */
+            anchor_price_date?: string | null;
+            /** Anchor Close */
+            anchor_close?: string | null;
+            /** End Price Date */
+            end_price_date?: string | null;
+            /** End Close */
+            end_close?: string | null;
+            /** Price Change Pct */
+            price_change_pct?: string | null;
+            /** Estimated Price Pnl */
+            estimated_price_pnl?: string | null;
+            /**
+             * Has Ex Dividend
+             * @default false
+             */
+            has_ex_dividend: boolean;
+            /**
+             * Market End Status
+             * @default trading_day
+             */
+            market_end_status: string;
+            /** Notes */
+            notes?: string[];
+        };
+        /** HoldingEstimateResponse */
+        HoldingEstimateResponse: {
+            /** Currency */
+            currency: string;
+            /** From */
+            from: string;
+            /** To */
+            to: string;
+            /**
+             * Report Status
+             * @enum {string}
+             */
+            report_status: "reconciled" | "holding_estimate" | "observe_only";
+            /** Report Status Label */
+            report_status_label: string;
+            /** Holdings Basis Date */
+            holdings_basis_date?: string | null;
+            /** Price As Of Date */
+            price_as_of_date?: string | null;
+            /** Statement Verified Until */
+            statement_verified_until?: string | null;
+            /** Unconfirmed Items */
+            unconfirmed_items?: string[];
+            /** Covered Estimate Subtotal */
+            covered_estimate_subtotal?: string | null;
+            /**
+             * Covered Symbol Count
+             * @default 0
+             */
+            covered_symbol_count: number;
+            /**
+             * Degraded Symbol Count
+             * @default 0
+             */
+            degraded_symbol_count: number;
+            /** Missing Symbols */
+            missing_symbols?: string[];
+            confirmed_flows: components["schemas"]["HoldingEstimateConfirmedFlows"];
+            /** Items */
+            items?: components["schemas"]["HoldingEstimateItem"][];
+            actual_vs_estimate?: components["schemas"]["HoldingEstimateComparison"] | null;
+            /**
+             * Disclaimer
+             * @default
+             */
+            disclaimer: string;
         };
         /** ImportCommitRequest */
         ImportCommitRequest: {
@@ -10710,6 +10995,39 @@ export interface operations {
             };
         };
     };
+    analytics_holding_estimate_api_analytics_holding_estimate_get: {
+        parameters: {
+            query: {
+                currency: string;
+                from: string;
+                to: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HoldingEstimateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     api_get_portfolio_live_subportfolio_api_portfolio_live_pnl_subportfolio_get: {
         parameters: {
             query?: {
@@ -12335,6 +12653,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_get_auto_prep_status_api_system_auto_prep_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoPrepStatusResponse"];
+                };
+            };
+        };
+    };
+    api_toggle_auto_prep_source_api_system_auto_prep_sources__source_key__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                source_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoPrepSourceToggleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoPrepStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_run_auto_prep_now_api_system_auto_prep_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoPrepRunResponse"];
                 };
             };
         };

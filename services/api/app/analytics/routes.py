@@ -17,6 +17,7 @@ from ..research_jobs import (
 from ..research_profiles import require_active_owner
 from .backfill import preview_backfill
 from .data_health import build_data_health
+from .holding_estimate import compute_holding_estimate
 from .lookthrough import (
     delete_private_constituents,
     import_private_constituents,
@@ -53,6 +54,7 @@ from .schemas import (
     DataHealthResponse,
     EvidenceMetricFilter,
     EvidenceResponse,
+    HoldingEstimateResponse,
     LookthroughQueryParams,
     LookthroughResponse,
     MultiAssetScenarioRequest,
@@ -414,3 +416,30 @@ def analytics_data_health(
         raise
     except Exception:
         raise HTTPException(status_code=500, detail='数据健康诊断暂时不可用，请稍后重试。') from None
+
+
+@router.get('/holding-estimate', response_model=HoldingEstimateResponse)
+def analytics_holding_estimate(
+    request: Request,
+    currency: str = Query(...),
+    date_from: str = Query(..., alias='from'),
+    date_to: str = Query(..., alias='to'),
+) -> HoldingEstimateResponse:
+    """Step 08.4 read-only Holding-Period Estimate (never writes daily closes or formal returns)."""
+    owner = require_active_owner()
+    try:
+        from datetime import date as _date
+
+        d_from = _date.fromisoformat(date_from)
+        d_to = _date.fromisoformat(date_to)
+    except ValueError:
+        raise HTTPException(status_code=422, detail='日期格式须为 YYYY-MM-DD。') from None
+    if d_from > d_to:
+        raise HTTPException(status_code=422, detail='起始日期不能晚于结束日期。')
+    try:
+        payload = compute_holding_estimate(owner, currency=currency, date_from=d_from, date_to=d_to)
+        return HoldingEstimateResponse.model_validate(payload)
+    except (HTTPException, OperationalError, SATimeoutError):
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail='持有期估算暂时不可用，请稍后重试。') from None

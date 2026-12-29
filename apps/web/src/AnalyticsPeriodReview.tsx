@@ -27,6 +27,7 @@ import {
 } from './periodReviewDates'
 import { qk } from './queries'
 import { DataHealthPanel } from './features/review/DataHealthPanel'
+import { HoldingEstimatePanel, type HoldingEstimateResponse } from './features/review/HoldingEstimatePanel'
 import {
   clampTrialRangeToReviewPeriod,
   extractJobSymbolReports,
@@ -963,6 +964,16 @@ export function AnalyticsPeriodReview({
     staleTime: 15_000,
   })
 
+  const holdingEstimateQuery = useQuery({
+    queryKey: qk.analyticsHoldingEstimate(ownerKey, activeCurrency, bounds.from, bounds.to, refreshNonce),
+    enabled: isRangeValid && Boolean(activeCurrency),
+    queryFn: () =>
+      api<HoldingEstimateResponse>(
+        `/analytics/holding-estimate?from=${encodeURIComponent(bounds.from)}&to=${encodeURIComponent(bounds.to)}&currency=${encodeURIComponent(activeCurrency)}`,
+      ),
+    staleTime: 15_000,
+  })
+
   const handleRunHealthTrialBackfill = (dFrom?: string | null, dTo?: string | null) => {
     if (previewLoading) return
     const clamped = clampTrialRangeToReviewPeriod(
@@ -1540,7 +1551,25 @@ export function AnalyticsPeriodReview({
                     <span className="pill warn">历史缺口 {historicalGapDates.length} 天</span>
                   )}
                   {todayPendingDates.length > 0 && (
-                    <span className="pill">今日待结算 {todayPendingDates.length} 天</span>
+                    <>
+                      <span className="pill">今日待结算 {todayPendingDates.length} 天</span>
+                      {defaultBfBounds.to && defaultBfBounds.to < effectiveTodayBj && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ padding: '2px 8px', fontSize: 12 }}
+                          onClick={() => {
+                            const yDay = defaultBfBounds.to
+                            setGranularity('custom')
+                            setCustomFrom(bounds.from <= yDay ? bounds.from : yDay)
+                            setCustomTo(yDay)
+                            bumpScopeEpoch()
+                          }}
+                        >
+                          查看截至昨日
+                        </button>
+                      )}
+                    </>
                   )}
                   {todayAnomalyDates.length > 0 && (
                     <span className="pill warn">今日异常/待核对 {todayAnomalyDates.length} 天</span>
@@ -2289,6 +2318,13 @@ export function AnalyticsPeriodReview({
               }}
               onRunTrialBackfill={handleRunHealthTrialBackfill}
               onOpenImports={onOpenImports}
+            />
+
+            {/* Step 08.4 Holding-Period Estimate Panel (read-only, never writes daily closes) */}
+            <HoldingEstimatePanel
+              data={holdingEstimateQuery.data ?? null}
+              loading={holdingEstimateQuery.isPending}
+              error={holdingEstimateQuery.error instanceof Error ? holdingEstimateQuery.error.message : ''}
             />
 
             {/* Gaps & Repair Entry Panel */}

@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
 import { apiGet } from './api/typed'
+import { AutoPrepPanel } from './features/system/AutoPrepPanel'
 import { invalidatePortfolioQueries, qk } from './queries'
 
 type SettingsTab = 'general' | 'audit' | 'diagnostics'
@@ -478,6 +479,8 @@ export function SystemStatusPage({
               )}
             </div>
           </div>
+
+          <AutoPrepPanel ownerKey={ownerKey} onNotice={onNotice} onError={onError} />
 
           <div className="panel-card">
             <div className="section-heading">

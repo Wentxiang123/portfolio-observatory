@@ -101,6 +101,10 @@ def run_loop(
             if stop.is_set():
                 break
             market_sessions.emit_daily_calendar_alerts_if_needed(now_bj.date())
+            if stop.is_set():
+                break
+            from . import auto_prep
+            auto_prep.trigger_background_auto_prep(resolve_local_owner(), stop=stop)
         except Exception:
             pass
         if stop.is_set():

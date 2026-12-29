@@ -26,6 +26,7 @@ from .research_jobs import router as research_jobs_router
 from .news_events import router as news_events_router
 from .news_sources import router as news_sources_router
 from .agent.routes import router as agent_router
+from .auto_prep import router as auto_prep_router
 from .calendar_scheduler import calendar_lifespan
 from .manual_holdings import (
     CashBalanceInput, save_cash_balance,
@@ -1824,3 +1825,4 @@ app.include_router(research_jobs_router,dependencies=local_access)
 app.include_router(news_events_router,dependencies=local_access)
 app.include_router(news_sources_router,dependencies=local_access)
 app.include_router(agent_router,dependencies=local_access)
+app.include_router(auto_prep_router,dependencies=local_access)

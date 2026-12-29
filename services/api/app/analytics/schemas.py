@@ -896,6 +896,68 @@ class DataHealthResponse(BaseModel):
     action_items: list[BackfillActionItem] = Field(default_factory=list)
 
 
+class HoldingEstimateConfirmedFlows(BaseModel):
+    dividends: str | None = None
+    interest: str | None = None
+    withholding_tax: str | None = None
+    fees: str | None = None
+
+
+class HoldingEstimateItem(BaseModel):
+    account_id: str
+    account_name: str
+    platform: str
+    symbol: str
+    provider_symbol: str | None = None
+    market: str
+    currency: str
+    status: Literal['estimated', 'observe_only']
+    degrade_reason: str | None = None
+    start_quantity: str | None = None
+    end_quantity: str | None = None
+    anchor_price_date: str | None = None
+    anchor_close: str | None = None
+    end_price_date: str | None = None
+    end_close: str | None = None
+    price_change_pct: str | None = None
+    estimated_price_pnl: str | None = None
+    has_ex_dividend: bool = False
+    market_end_status: str = 'trading_day'
+    notes: list[str] = Field(default_factory=list)
+
+
+class HoldingEstimateComparison(BaseModel):
+    estimated_price_pnl: str | None = None
+    actual_net_pnl: str | None = None
+    actual_price_pnl: str | None = None
+    holdings_change_impact: str | None = None
+    confirmed_dividends_and_fees: str | None = None
+    unexplained_diff: str | None = None
+    comparison_note: str = ''
+
+
+class HoldingEstimateResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    currency: str
+    date_from: str = Field(alias='from')
+    date_to: str = Field(alias='to')
+    report_status: Literal['reconciled', 'holding_estimate', 'observe_only']
+    report_status_label: str
+    holdings_basis_date: str | None = None
+    price_as_of_date: str | None = None
+    statement_verified_until: str | None = None
+    unconfirmed_items: list[str] = Field(default_factory=list)
+    covered_estimate_subtotal: str | None = None
+    covered_symbol_count: int = 0
+    degraded_symbol_count: int = 0
+    missing_symbols: list[str] = Field(default_factory=list)
+    confirmed_flows: HoldingEstimateConfirmedFlows
+    items: list[HoldingEstimateItem] = Field(default_factory=list)
+    actual_vs_estimate: HoldingEstimateComparison | None = None
+    disclaimer: str = ''
+
+
 # ---------------------------------------------------------------------------
 # A5: Look-through Constituents, Multi-Asset Scenario & 250-Day Volatility
 # ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ export const qk = {
   trades: (owner: string, params: Record<string, unknown>) =>
     ['owner', ownerScope(owner), 'trades', params] as const,
   systemStatus: (owner: string) => ['owner', ownerScope(owner), 'system-status'] as const,
+  autoPrep: (owner: string) => ['owner', ownerScope(owner), 'auto-prep'] as const,
   analyticsScopes: (owner: string) => ['owner', ownerScope(owner), 'analytics-scopes'] as const,
   analyticsMonth: (
     owner: string,
@@ -69,6 +70,14 @@ export const qk = {
     refreshNonce: number,
   ) =>
     ['owner', ownerScope(owner), 'analytics-data-health', currency, dateFrom, dateTo, refreshNonce] as const,
+  analyticsHoldingEstimate: (
+    owner: string,
+    currency: string,
+    dateFrom: string,
+    dateTo: string,
+    refreshNonce: number,
+  ) =>
+    ['owner', ownerScope(owner), 'analytics-holding-estimate', currency, dateFrom, dateTo, refreshNonce] as const,
   monthlyHighlights: (
     owner: string,
     dateFrom: string,
