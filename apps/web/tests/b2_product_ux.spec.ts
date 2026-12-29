@@ -156,6 +156,9 @@ test('B2 UX: overview convergence, unified trades nav/deep-links/back-forward, a
   expect(legacyParams.has('focus_group_id')).toBe(false)
   const legacyBatch = legacyParams.get('focus_batch_id')
   expect(legacyBatch).toBeTruthy()
+  const legacyCard = page.getByRole('region', { name: /重点交易/ })
+  await expect(legacyCard).toContainText('TSLA')
+  await expect(legacyCard).toContainText('本次导入')
   await page.goBack()
   await expect(page).toHaveURL(/#trades\?tab=imports$/)
   await batchRow.getByRole('button', { name: '查看交易记录' }).click()
@@ -629,6 +632,66 @@ elif mode == 'foreign_fee':
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
   expect((await refreshedScopes).ok()).toBe(true)
   expect(dashboardRequests).toBe(0)
+})
+
+test('8B-Lite: current month without reconciled attribution, batch focus, replay and 390px', async ({ page }) => {
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
+  const month = today.slice(0, 7)
+  await page.goto('/#trades?tab=imports')
+  await page.getByLabel('账单平台来源').selectOption('moomoo')
+  await page.getByLabel('账单计价币').selectOption('USD')
+  await page.getByLabel('选择账单文件').setInputFiles({
+    name: 'current_review.csv',
+    mimeType: 'text/csv',
+    buffer: csvBuffer([['current-ro', today + 'T00:00:00+08:00', 'BUY', 'NVDA', 'USD', '2', '30', '0', 'USD']]),
+  })
+  const dialog = page.getByRole('dialog', { name: '核对账单' })
+  await dialog.getByLabel('入账模式').selectOption('record_only')
+  await dialog.getByRole('button', { name: '保存核对并预览' }).click()
+  await dialog.getByRole('button', { name: '确认入账' }).click()
+  await expect(page).toHaveURL(/#trades$/)
+  await page.getByRole('tab', { name: /导入批次/ }).click()
+  const row = page.locator('.batch-list > div', { hasText: 'current_review.csv' }).first()
+  // Pin only the clock-dependent coverage classification. Trades, snapshot and highlights use the isolated API.
+  await page.route('**/api/analytics/coverage?**', async (route) => {
+    const response = await route.fetch()
+    const coverage = await response.json()
+    expect(coverage.data.today_bj).toBe(today)
+    coverage.data.today_pending_dates = [today]
+    coverage.data.today_anomaly_dates = []
+    await route.fulfill({ response, json: coverage })
+  })
+  const loaded = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.pathname === '/api/agent/reviews/monthly-highlights' && url.searchParams.has('snapshot_id')
+  })
+  await row.getByRole('button', { name: '复盘 ' + month }).click()
+  const highlightsResponse = await loaded
+  expect(highlightsResponse.status()).toBe(200)
+  const result = await highlightsResponse.json()
+  expect(result.snapshot_id).toBe(new URL(highlightsResponse.url()).searchParams.get('snapshot_id'))
+  await expect(page.getByText('今日待结算 1 天', { exact: true })).toBeVisible()
+  expect(result.date_to).toBe(today)
+  expect(result.attribution_reliable).toBe(false)
+  expect(result.highlights[0]).toMatchObject({ symbol: 'NVDA', from_focus_import: true, source_kind: 'record_only' })
+  await page.setViewportSize({ width: 390, height: 844 })
+  const card = page.getByRole('region', { name: /重点交易/ })
+  await expect(card).toContainText('NVDA')
+  await expect(card).toContainText('仅记录')
+  await expect(card).toContainText('当月归因暂不可用')
+  const refresh = page.waitForResponse('**/api/agent/reviews/monthly-highlights?**')
+  await card.getByRole('button', { name: '刷新重点交易' }).click()
+  expect((await refresh).ok()).toBe(true)
+  await card.getByRole('button', { name: /NVDA \+7 交易日回放/ }).click()
+  await expect(card.getByRole('region', { name: /NVDA \+7 交易日回放详情/ })).toContainText('收盘')
+  const overflow = await card.evaluate((el) =>
+    Math.max(el.scrollWidth - el.clientWidth, el.getBoundingClientRect().right - innerWidth),
+  )
+  expect(overflow).toBeLessThanOrEqual(1)
+  await card.getByRole('button', { name: '查看 NVDA 交易记录' }).click()
+  await expect(page).toHaveURL(/#trades\?batch_id=/)
+  expect(new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('batch_id')).toBe(result.focus_batch_id)
+  await expect(page.locator('tbody tr', { hasText: 'NVDA' })).toHaveCount(1)
 })
 
 test('N1 news events: read-only event list, traceable evidence detail, safe link & 390px', async ({ page }) => {

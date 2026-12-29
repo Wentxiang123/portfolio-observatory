@@ -61,6 +61,28 @@ export const qk = {
     ['owner', ownerScope(owner), 'analytics-lookthrough', currency, asOf] as const,
   analyticsVolatility: (owner: string, currency: string) =>
     ['owner', ownerScope(owner), 'analytics-volatility', currency] as const,
+  monthlyHighlights: (
+    owner: string,
+    dateFrom: string,
+    dateTo: string,
+    currency: string,
+    focusGroupId: string | null,
+    focusBatchId: string | null,
+    snapshotId: string,
+    refreshNonce: number,
+  ) =>
+    [
+      'owner',
+      ownerScope(owner),
+      'monthly-highlights',
+      dateFrom,
+      dateTo,
+      currency,
+      focusGroupId ?? '',
+      focusBatchId ?? '',
+      snapshotId,
+      refreshNonce,
+    ] as const,
   researchJob: (owner: string, jobId: string) =>
     ['owner', ownerScope(owner), 'research-job', jobId] as const,
 }

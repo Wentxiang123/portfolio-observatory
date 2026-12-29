@@ -6862,6 +6862,115 @@
           }
         }
       }
+    },
+    "/api/agent/reviews/monthly-highlights": {
+      "get": {
+        "summary": "Api Agent Monthly Highlights",
+        "operationId": "api_agent_monthly_highlights_api_agent_reviews_monthly_highlights_get",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "From"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "To"
+            }
+          },
+          {
+            "name": "currency",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 10,
+              "title": "Currency"
+            }
+          },
+          {
+            "name": "focus_group_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Focus Group Id"
+            }
+          },
+          {
+            "name": "focus_batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Focus Batch Id"
+            }
+          },
+          {
+            "name": "snapshot_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Snapshot Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthlyHighlightsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -14794,6 +14903,313 @@
         ],
         "title": "MetricAvailability"
       },
+      "MonthlyHighlightTrade": {
+        "properties": {
+          "trade_id": {
+            "type": "string",
+            "title": "Trade Id"
+          },
+          "source_kind": {
+            "type": "string",
+            "enum": [
+              "ledger",
+              "position_action",
+              "record_only",
+              "dca"
+            ],
+            "title": "Source Kind"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ],
+            "title": "Action"
+          },
+          "symbol": {
+            "type": "string",
+            "title": "Symbol"
+          },
+          "market": {
+            "type": "string",
+            "title": "Market"
+          },
+          "market_symbol": {
+            "type": "string",
+            "title": "Market Symbol"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "occurred_at_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred At Bj"
+          },
+          "occurred_date_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred Date Bj"
+          },
+          "time_precision": {
+            "type": "string",
+            "enum": [
+              "datetime",
+              "date",
+              "unknown"
+            ],
+            "title": "Time Precision",
+            "default": "unknown"
+          },
+          "quantity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quantity"
+          },
+          "price": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price"
+          },
+          "notional": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notional"
+          },
+          "fee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee"
+          },
+          "fee_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Currency"
+          },
+          "fee_missing": {
+            "type": "boolean",
+            "title": "Fee Missing",
+            "default": false
+          },
+          "from_focus_import": {
+            "type": "boolean",
+            "title": "From Focus Import",
+            "default": false
+          },
+          "commit_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Group Id"
+          },
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "selection_tier": {
+            "type": "integer",
+            "title": "Selection Tier"
+          },
+          "selection_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Selection Reasons"
+          },
+          "replays": {
+            "items": {
+              "$ref": "#/components/schemas/TradeReplayItem"
+            },
+            "type": "array",
+            "title": "Replays"
+          },
+          "event_links": {
+            "items": {
+              "$ref": "#/components/schemas/TradeEventLink"
+            },
+            "type": "array",
+            "title": "Event Links"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trade_id",
+          "source_kind",
+          "action",
+          "symbol",
+          "market",
+          "market_symbol",
+          "currency",
+          "selection_tier"
+        ],
+        "title": "MonthlyHighlightTrade"
+      },
+      "MonthlyHighlightsResponse": {
+        "properties": {
+          "date_from": {
+            "type": "string",
+            "title": "Date From"
+          },
+          "date_to": {
+            "type": "string",
+            "title": "Date To"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "fetched_at": {
+            "type": "string",
+            "title": "Fetched At"
+          },
+          "snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Id"
+          },
+          "attribution_reliable": {
+            "type": "boolean",
+            "title": "Attribution Reliable",
+            "default": false
+          },
+          "attribution_status": {
+            "type": "string",
+            "title": "Attribution Status",
+            "default": "unavailable"
+          },
+          "focus_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Focus Group Id"
+          },
+          "focus_batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Focus Batch Id"
+          },
+          "total_trades": {
+            "type": "integer",
+            "title": "Total Trades",
+            "default": 0
+          },
+          "selected_count": {
+            "type": "integer",
+            "title": "Selected Count",
+            "default": 0
+          },
+          "max_highlights": {
+            "type": "integer",
+            "title": "Max Highlights",
+            "default": 8
+          },
+          "excluded_in_transit_count": {
+            "type": "integer",
+            "title": "Excluded In Transit Count",
+            "default": 0
+          },
+          "highlights": {
+            "items": {
+              "$ref": "#/components/schemas/MonthlyHighlightTrade"
+            },
+            "type": "array",
+            "title": "Highlights"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date_from",
+          "date_to",
+          "currency",
+          "fetched_at"
+        ],
+        "title": "MonthlyHighlightsResponse"
+      },
       "MultiAssetScenarioRequest": {
         "properties": {
           "currency": {
@@ -18449,6 +18865,256 @@
         },
         "type": "object",
         "title": "SourceReviewReq"
+      },
+      "TradeEventLink": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "default": ""
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type",
+            "default": ""
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": ""
+          },
+          "match_path": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "lookthrough",
+              "macro"
+            ],
+            "title": "Match Path"
+          },
+          "match_label": {
+            "type": "string",
+            "title": "Match Label",
+            "default": ""
+          },
+          "timing_relation": {
+            "type": "string",
+            "enum": [
+              "published_before_trade",
+              "published_after_trade",
+              "order_uncertain"
+            ],
+            "title": "Timing Relation"
+          },
+          "timing_label": {
+            "type": "string",
+            "title": "Timing Label",
+            "default": ""
+          },
+          "is_scheduled_future": {
+            "type": "boolean",
+            "title": "Is Scheduled Future",
+            "default": false
+          },
+          "is_retracted": {
+            "type": "boolean",
+            "title": "Is Retracted",
+            "default": false
+          },
+          "is_revised_post_trade": {
+            "type": "boolean",
+            "title": "Is Revised Post Trade",
+            "default": false
+          },
+          "published_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published At"
+          },
+          "timestamp_precision": {
+            "type": "string",
+            "enum": [
+              "datetime",
+              "date",
+              "unknown"
+            ],
+            "title": "Timestamp Precision",
+            "default": "unknown"
+          },
+          "timestamp_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timestamp Basis"
+          },
+          "official_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Official Url"
+          },
+          "day_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Day Offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "title",
+          "match_path",
+          "timing_relation"
+        ],
+        "title": "TradeEventLink"
+      },
+      "TradeReplayItem": {
+        "properties": {
+          "horizon_trading_days": {
+            "type": "integer",
+            "title": "Horizon Trading Days"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "not_matured",
+              "missing_price",
+              "basis_mismatch",
+              "unknown_anchor"
+            ],
+            "title": "Status"
+          },
+          "anchor_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor Date"
+          },
+          "target_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Date"
+          },
+          "anchor_close": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor Close"
+          },
+          "target_close": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Close"
+          },
+          "return_pct": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Return Pct"
+          },
+          "price_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price Basis"
+          },
+          "anchor_price_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor Price Basis"
+          },
+          "target_price_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Price Basis"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "horizon_trading_days",
+          "status"
+        ],
+        "title": "TradeReplayItem"
       },
       "ValidationError": {
         "properties": {

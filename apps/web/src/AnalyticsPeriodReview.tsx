@@ -27,6 +27,7 @@ import {
 } from './periodReviewDates'
 import { qk } from './queries'
 import { ImportReceiptCard } from './features/review/ImportReceiptCard'
+import { MonthlyHighlightsCard } from './features/review/MonthlyHighlightsCard'
 
 type AnalyticsScopesResponse = components['schemas']['AnalyticsScopesResponse']
 type AttributionResponse = components['schemas']['AttributionResponse']
@@ -284,7 +285,8 @@ export type AnalyticsPeriodReviewProps = {
     focusBatchId?: string | null
   }) => void
   onOpenCalendar: () => void
-  onOpenPositions?: () => void
+  onOpenPositions?: (symbol?: string) => void
+  onOpenNews?: () => void
   onOpenImports: () => void
   onOpenManualQuote: () => void
   onOpenInsights: (currency?: string) => void
@@ -300,6 +302,7 @@ export function AnalyticsPeriodReview({
   onSyncReviewRoute,
   onOpenCalendar,
   onOpenPositions,
+  onOpenNews,
   onOpenImports,
   onOpenManualQuote,
   onOpenInsights,
@@ -2761,6 +2764,22 @@ export function AnalyticsPeriodReview({
           </div>
         )}
       </section>
+
+      <MonthlyHighlightsCard
+        ownerKey={ownerKey}
+        dateFrom={bounds.from}
+        dateTo={bounds.to}
+        currency={activeCurrency}
+        focusGroupId={focusGroupId}
+        focusBatchId={focusBatchId}
+        snapshotId={snapshotId}
+        refreshNonce={refreshNonce}
+        enabled={scopesQuery.isFetched && isRangeValid}
+        onOpenDateEvidence={(isoDate) => openDrilldown('all', isoDate)}
+        onOpenTradeFilter={onOpenTradeFilter}
+        onOpenSymbol={(sym) => onOpenPositions?.(sym)}
+        onOpenNews={onOpenNews}
+      />
     </div>
   )
 }

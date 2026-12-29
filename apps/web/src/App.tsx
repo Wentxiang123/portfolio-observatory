@@ -1151,7 +1151,8 @@ function App() {
                     })
                   }}
                   onOpenCalendar={() => navigate('calendar')}
-                  onOpenPositions={() => openPositions()}
+                  onOpenPositions={(sym) => openPositions(sym)}
+                  onOpenNews={() => navigate('news')}
                   onOpenImports={() => navigate('trades', { tab: 'imports' })}
                   onOpenManualQuote={() => setShowManualQuoteModal(true)}
                   onOpenInsights={(cur) => openInsights(cur)}

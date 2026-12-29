@@ -744,6 +744,8 @@ def ingest_sec_filings_batch(
             'filing_date': rec.filing_date.isoformat(),
             'index_url': rec.index_url,
             'body_status': 'not_fetched',
+            'timestamp_precision': getattr(rec, 'timestamp_precision', 'date'),
+            'timestamp_basis': getattr(rec, 'timestamp_basis', 'sec_filing_date_only'),
         }
         if rec.report_date:
             item_payload['report_date'] = rec.report_date
@@ -752,6 +754,23 @@ def ingest_sec_filings_batch(
         if rec.items:
             item_payload['items'] = list(rec.items)
 
+        # Compat for already-stored legacy naive SEC rows: reuse prior published_at only when an
+        # existing v1 NewsItem matches the old naive UTC timestamp, avoiding digest conflicts/fake revisions.
+        eff_pub_at = rec.published_at
+        legacy_naive_dt = getattr(rec, 'legacy_naive_published_at', None)
+        if legacy_naive_dt is not None:
+            ex_ni = session.scalar(
+                select(NewsItem).where(
+                    NewsItem.source == SEC_SOURCE,
+                    NewsItem.external_id == rec.accession_number,
+                    NewsItem.content_version == 1,
+                )
+            )
+            if ex_ni is not None and ex_ni.published_at is not None:
+                ex_pub = _utc(ex_ni.published_at)
+                if ex_pub == legacy_naive_dt:
+                    eff_pub_at = ex_pub
+
         ni, ni_created = ingest_public_news_evidence(
             session,
             source=SEC_SOURCE,
@@ -759,7 +778,7 @@ def ingest_sec_filings_batch(
             canonical_url=rec.canonical_url,
             title=rec.title,
             summary=rec.summary,
-            published_at=rec.published_at,
+            published_at=eff_pub_at,
             fetched_at=stamp,
             evidence_locator=rec.evidence_locator(),
             parser_version=SEC_PARSER_VERSION,
@@ -787,6 +806,8 @@ def ingest_sec_filings_batch(
             'base_form': rec.base_form,
             'latest_form': rec.form,
             'filing_date': rec.filing_date.isoformat(),
+            'timestamp_precision': getattr(rec, 'timestamp_precision', 'date'),
+            'timestamp_basis': getattr(rec, 'timestamp_basis', 'sec_filing_date_only'),
         }
         if rec.report_date:
             ev_payload['report_date'] = rec.report_date

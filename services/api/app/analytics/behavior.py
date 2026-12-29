@@ -22,7 +22,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
-from typing import Any
+from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -167,21 +167,176 @@ class _ClosedLotSlice:
     fee_unconverted_currencies: tuple[str, ...] = ()
 
 
-def _nth_valid_trading_day(market: str, start_day: date, n: int) -> date:
-    """Return the `n`-th valid trading day strictly AFTER `start_day` for `market`."""
+def _nth_valid_trading_day_strict(market: str, start_day: date, n: int) -> date | None:
+    """Return the `n`-th valid trading day strictly AFTER `start_day` for `market`.
+
+    For non-CRYPTO markets, uses `is_trading_day_detailed` and returns `None` immediately on
+    `calendar_degraded`, `calendar_out_of_bounds`, or exception (never counting degraded days
+    or falling back to natural calendar days).
+    """
     mkt = pe.normalize_market_code(market)
     if mkt == 'CRYPTO':
         return start_day + timedelta(days=n)
     count = 0
     cur = start_day
-    # Upper safety bound to prevent infinite loops if calendar data ends far in future
     for _ in range(n * 4 + 30):
         cur += timedelta(days=1)
-        if market_sessions.is_trading_day(mkt, cur):
+        try:
+            det = market_sessions.is_trading_day_detailed(mkt, cur)
+        except Exception:
+            return None
+        if det.get('calendar_degraded') or det.get('calendar_out_of_bounds'):
+            return None
+        if det.get('is_trading_day'):
             count += 1
             if count >= n:
                 return cur
+    return None
+
+
+def _nth_valid_trading_day(market: str, start_day: date, n: int) -> date:
+    """Return the `n`-th valid trading day strictly AFTER `start_day` for `market`."""
+    res = _nth_valid_trading_day_strict(market, start_day, n)
+    if res is not None:
+        return res
     return start_day + timedelta(days=n)
+
+
+@dataclass(frozen=True)
+class SingleTradeReplayResult:
+    horizon_trading_days: int
+    status: Literal['available', 'not_matured', 'missing_price', 'basis_mismatch', 'unknown_anchor']
+    anchor_date: date | None = None
+    target_date: date | None = None
+    anchor_close: str | None = None
+    target_close: str | None = None
+    return_pct: str | None = None
+    price_basis: str | None = None
+    anchor_price_basis: str | None = None
+    target_price_basis: str | None = None
+    note: str = ''
+
+
+def compute_single_trade_replay(
+    *,
+    market: str,
+    occurred_at: datetime | None,
+    occurred_date: date | None,
+    horizon_trading_days: int,
+    sym_bars: Mapping[date, db.HistoricalPriceBar],
+    today_bj: date,
+    is_in_transit: bool = False,
+) -> SingleTradeReplayResult:
+    """Pure single-trade +N valid trading-day close-to-close replay (never reads future prices).
+
+    Returns one of 5 explicit statuses:
+      - `available`: consistent price_basis, both anchor & target close > 0, target_date <= today_bj
+      - `not_matured`: target_date > today_bj
+      - `missing_price`: anchor or target bar missing or non-positive
+      - `basis_mismatch`: anchor and target bars have different `price_basis`
+      - `unknown_anchor`: missing trade date, in-transit trade, or trading calendar failure for non-crypto
+    """
+    if is_in_transit or occurred_date is None:
+        return SingleTradeReplayResult(
+            horizon_trading_days=horizon_trading_days,
+            status='unknown_anchor',
+            note='无法确定有效成交交易日或在途未成交，暂不回放。',
+        )
+
+    mkt = pe.normalize_market_code(market)
+    trade_anchor = occurred_date
+    if occurred_at is not None and mkt != 'CRYPTO':
+        try:
+            # Strictly use exchange-local date when exact timestamp is known; never silently substitute BJ next-day bar!
+            trade_anchor = occurred_at.astimezone(pe.market_timezone(mkt)).date()
+        except Exception:
+            return SingleTradeReplayResult(
+                horizon_trading_days=horizon_trading_days,
+                status='unknown_anchor',
+                note='无法转换交易所时区以确定成交锚点日。',
+            )
+
+    if mkt != 'CRYPTO':
+        try:
+            anchor_det = market_sessions.is_trading_day_detailed(mkt, trade_anchor)
+        except Exception:
+            return SingleTradeReplayResult(
+                horizon_trading_days=horizon_trading_days,
+                status='unknown_anchor',
+                anchor_date=trade_anchor,
+                note='交易日历不可用，无法验证成交锚点日。',
+            )
+        if (
+            anchor_det.get('calendar_degraded')
+            or anchor_det.get('calendar_out_of_bounds')
+            or not anchor_det.get('is_trading_day')
+        ):
+            return SingleTradeReplayResult(
+                horizon_trading_days=horizon_trading_days,
+                status='unknown_anchor',
+                anchor_date=trade_anchor,
+                note='成交锚点日非有效交易日或日历降级/越界，暂不回放。',
+            )
+
+    # For non-crypto markets, verify calendar is accessible and compute target trading day strictly
+    target_d = _nth_valid_trading_day_strict(mkt, trade_anchor, horizon_trading_days)
+    if target_d is None:
+        return SingleTradeReplayResult(
+            horizon_trading_days=horizon_trading_days,
+            status='unknown_anchor',
+            anchor_date=trade_anchor,
+            note='交易日历不可用，无法确定目标有效交易日（不按自然日凑数）。',
+        )
+
+    if target_d > today_bj:
+        return SingleTradeReplayResult(
+            horizon_trading_days=horizon_trading_days,
+            status='not_matured',
+            anchor_date=trade_anchor,
+            target_date=target_d,
+            note=f'尚未到达 +{horizon_trading_days} 个有效交易日（目标日 {target_d.isoformat()}）。',
+        )
+
+    b0 = sym_bars.get(trade_anchor)
+    b1 = sym_bars.get(target_d)
+    if b0 is None or b1 is None or b0.close_price <= 0 or b1.close_price <= 0:
+        return SingleTradeReplayResult(
+            horizon_trading_days=horizon_trading_days,
+            status='missing_price',
+            anchor_date=trade_anchor,
+            target_date=target_d,
+            note='缺少成交日或目标日历史收盘价缓存。',
+        )
+
+    basis0 = str(b0.price_basis or '').strip()
+    basis1 = str(b1.price_basis or '').strip()
+    if not basis0 or not basis1 or basis0 != basis1:
+        return SingleTradeReplayResult(
+            horizon_trading_days=horizon_trading_days,
+            status='basis_mismatch',
+            anchor_date=trade_anchor,
+            target_date=target_d,
+            anchor_close=_fmt_dec(b0.close_price),
+            target_close=_fmt_dec(b1.close_price),
+            anchor_price_basis=basis0 or None,
+            target_price_basis=basis1 or None,
+            note=f'起止日价格复权口径缺失或不一致（{basis0 or "空"} vs {basis1 or "空"}）。',
+        )
+
+    ret = (b1.close_price - b0.close_price) / b0.close_price
+    return SingleTradeReplayResult(
+        horizon_trading_days=horizon_trading_days,
+        status='available',
+        anchor_date=trade_anchor,
+        target_date=target_d,
+        anchor_close=_fmt_dec(b0.close_price),
+        target_close=_fmt_dec(b1.close_price),
+        return_pct=_fmt_dec(ret, 6),
+        price_basis=basis0,
+        anchor_price_basis=basis0,
+        target_price_basis=basis1,
+        note='仅反映标的成交后收盘走势，不等同于含手续费的个人成交盈亏。',
+    )
 
 
 def _build_group_metrics(
@@ -841,27 +996,22 @@ def compute_behavior_checkup(
                 for tr in act_trades:
                     assert tr.occurred_date is not None
                     sym_bars = bars_cache.get((tr.market, tr.market_symbol), {})
-                    trade_anchor = tr.occurred_date
-                    if tr.occurred_at is not None and tr.market != 'CRYPTO':
-                        ex_date = tr.occurred_at.astimezone(pe.market_timezone(tr.market)).date()
-                        if ex_date in sym_bars or (trade_anchor not in sym_bars):
-                            trade_anchor = ex_date
-                    target_d = _nth_valid_trading_day(tr.market, trade_anchor, horizon)
-                    if target_d > today_bj:
+                    rep = compute_single_trade_replay(
+                        market=tr.market,
+                        occurred_at=tr.occurred_at,
+                        occurred_date=tr.occurred_date,
+                        horizon_trading_days=horizon,
+                        sym_bars=sym_bars,
+                        today_bj=today_bj,
+                    )
+                    if rep.status == 'not_matured':
                         unmatured += 1
-                        continue
-                    b0 = sym_bars.get(trade_anchor)
-                    b1 = sym_bars.get(target_d)
-                    if b0 is None or b1 is None or b0.close_price <= 0 or b1.close_price <= 0:
+                    elif rep.status == 'available' and rep.return_pct is not None:
+                        evaluated_rets.append(Decimal(rep.return_pct))
+                        if rep.price_basis:
+                            bases_used.add(rep.price_basis)
+                    else:
                         missing_px += 1
-                        continue
-                    # Enforce consistent price basis between trade day and horizon day!
-                    if b0.price_basis != b1.price_basis:
-                        missing_px += 1
-                        continue
-                    ret = (b1.close_price - b0.close_price) / b0.close_price
-                    evaluated_rets.append(ret)
-                    bases_used.add(str(b0.price_basis))
 
                 avg_r: str | None = None
                 med_r: str | None = None

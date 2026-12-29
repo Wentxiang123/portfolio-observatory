@@ -2496,6 +2496,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/reviews/monthly-highlights": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Agent Monthly Highlights */
+        get: operations["api_agent_monthly_highlights_api_agent_reviews_monthly_highlights_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -5659,6 +5676,122 @@ export interface components {
             /** Reason Codes */
             reason_codes?: string[];
         };
+        /** MonthlyHighlightTrade */
+        MonthlyHighlightTrade: {
+            /** Trade Id */
+            trade_id: string;
+            /**
+             * Source Kind
+             * @enum {string}
+             */
+            source_kind: "ledger" | "position_action" | "record_only" | "dca";
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "buy" | "sell";
+            /** Symbol */
+            symbol: string;
+            /** Market */
+            market: string;
+            /** Market Symbol */
+            market_symbol: string;
+            /** Currency */
+            currency: string;
+            /** Occurred At Bj */
+            occurred_at_bj?: string | null;
+            /** Occurred Date Bj */
+            occurred_date_bj?: string | null;
+            /**
+             * Time Precision
+             * @default unknown
+             * @enum {string}
+             */
+            time_precision: "datetime" | "date" | "unknown";
+            /** Quantity */
+            quantity?: string | null;
+            /** Price */
+            price?: string | null;
+            /** Notional */
+            notional?: string | null;
+            /** Fee */
+            fee?: string | null;
+            /** Fee Currency */
+            fee_currency?: string | null;
+            /**
+             * Fee Missing
+             * @default false
+             */
+            fee_missing: boolean;
+            /**
+             * From Focus Import
+             * @default false
+             */
+            from_focus_import: boolean;
+            /** Commit Group Id */
+            commit_group_id?: string | null;
+            /** Batch Id */
+            batch_id?: string | null;
+            /** Source Id */
+            source_id?: string | null;
+            /** Selection Tier */
+            selection_tier: number;
+            /** Selection Reasons */
+            selection_reasons?: string[];
+            /** Replays */
+            replays?: components["schemas"]["TradeReplayItem"][];
+            /** Event Links */
+            event_links?: components["schemas"]["TradeEventLink"][];
+        };
+        /** MonthlyHighlightsResponse */
+        MonthlyHighlightsResponse: {
+            /** Date From */
+            date_from: string;
+            /** Date To */
+            date_to: string;
+            /** Currency */
+            currency: string;
+            /** Fetched At */
+            fetched_at: string;
+            /** Snapshot Id */
+            snapshot_id?: string | null;
+            /**
+             * Attribution Reliable
+             * @default false
+             */
+            attribution_reliable: boolean;
+            /**
+             * Attribution Status
+             * @default unavailable
+             */
+            attribution_status: string;
+            /** Focus Group Id */
+            focus_group_id?: string | null;
+            /** Focus Batch Id */
+            focus_batch_id?: string | null;
+            /**
+             * Total Trades
+             * @default 0
+             */
+            total_trades: number;
+            /**
+             * Selected Count
+             * @default 0
+             */
+            selected_count: number;
+            /**
+             * Max Highlights
+             * @default 8
+             */
+            max_highlights: number;
+            /**
+             * Excluded In Transit Count
+             * @default 0
+             */
+            excluded_in_transit_count: number;
+            /** Highlights */
+            highlights?: components["schemas"]["MonthlyHighlightTrade"][];
+        };
         /** MultiAssetScenarioRequest */
         MultiAssetScenarioRequest: {
             /** Currency */
@@ -6993,6 +7126,108 @@ export interface components {
              * @default
              */
             edit_reason: string;
+        };
+        /** TradeEventLink */
+        TradeEventLink: {
+            /** Event Id */
+            event_id: string;
+            /** Title */
+            title: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Event Type
+             * @default
+             */
+            event_type: string;
+            /**
+             * Source
+             * @default
+             */
+            source: string;
+            /**
+             * Match Path
+             * @enum {string}
+             */
+            match_path: "direct" | "lookthrough" | "macro";
+            /**
+             * Match Label
+             * @default
+             */
+            match_label: string;
+            /**
+             * Timing Relation
+             * @enum {string}
+             */
+            timing_relation: "published_before_trade" | "published_after_trade" | "order_uncertain";
+            /**
+             * Timing Label
+             * @default
+             */
+            timing_label: string;
+            /**
+             * Is Scheduled Future
+             * @default false
+             */
+            is_scheduled_future: boolean;
+            /**
+             * Is Retracted
+             * @default false
+             */
+            is_retracted: boolean;
+            /**
+             * Is Revised Post Trade
+             * @default false
+             */
+            is_revised_post_trade: boolean;
+            /** Published At */
+            published_at?: string | null;
+            /**
+             * Timestamp Precision
+             * @default unknown
+             * @enum {string}
+             */
+            timestamp_precision: "datetime" | "date" | "unknown";
+            /** Timestamp Basis */
+            timestamp_basis?: string | null;
+            /** Official Url */
+            official_url?: string | null;
+            /** Day Offset */
+            day_offset?: number | null;
+        };
+        /** TradeReplayItem */
+        TradeReplayItem: {
+            /** Horizon Trading Days */
+            horizon_trading_days: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "available" | "not_matured" | "missing_price" | "basis_mismatch" | "unknown_anchor";
+            /** Anchor Date */
+            anchor_date?: string | null;
+            /** Target Date */
+            target_date?: string | null;
+            /** Anchor Close */
+            anchor_close?: string | null;
+            /** Target Close */
+            target_close?: string | null;
+            /** Return Pct */
+            return_pct?: string | null;
+            /** Price Basis */
+            price_basis?: string | null;
+            /** Anchor Price Basis */
+            anchor_price_basis?: string | null;
+            /** Target Price Basis */
+            target_price_basis?: string | null;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -11840,6 +12075,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportReceiptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_agent_monthly_highlights_api_agent_reviews_monthly_highlights_get: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+                currency: string;
+                focus_group_id?: string | null;
+                focus_batch_id?: string | null;
+                snapshot_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonthlyHighlightsResponse"];
                 };
             };
             /** @description Validation Error */

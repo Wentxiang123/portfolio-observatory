@@ -2002,6 +2002,8 @@ def refresh_cn_fund_disclosures(
                     'fund_code': code,
                     'cn_fund_category': cat,
                     'original_evidence_url': 'https://eid.csrc.gov.cn/fund/disclose/index.html',
+                    'timestamp_precision': 'date',
+                    'timestamp_basis': 'fund_estimated_date',
                 },
             )
             if created:
@@ -2020,7 +2022,12 @@ def refresh_cn_fund_disclosures(
                 summary=rec['summary'] or f'公募基金 {code} {CN_FUND_ALLOWLISTED_CATEGORIES[cat]}公告。',
                 occurred_at=pub_dt,
                 tags=['cn_fund', cat],
-                payload={'cn_fund_category': cat, 'fund_code': code},
+                payload={
+                    'cn_fund_category': cat,
+                    'fund_code': code,
+                    'timestamp_precision': 'date',
+                    'timestamp_basis': 'fund_estimated_date',
+                },
                 evidence_links=[(ni.id, 'primary', True)],
             )
 

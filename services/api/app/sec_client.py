@@ -374,24 +374,35 @@ def fetch_sec_entity_metadata(
     return parse_sec_entity_metadata(cik, raw)
 
 
-def _parse_sec_timestamp(acceptance_raw: Any, filing_date_raw: Any) -> tuple[date, datetime]:
+def _parse_sec_timestamp(
+    acceptance_raw: Any,
+    filing_date_raw: Any,
+) -> tuple[date, datetime, str, str, datetime | None]:
+    """Parse SEC filing timestamp with explicit precision & basis.
+
+    - Explicit timezone on `acceptanceDateTime` -> `(filing_d, utc_dt, 'datetime', 'sec_acceptance_datetime', None)`.
+    - Naive `acceptanceDateTime` -> NEW records strictly use `filing_date` midnight UTC with
+      `('date', 'sec_filing_date_only')` (never forcing naive time as UTC), while returning
+      `legacy_naive_utc` so `ingest_sec_filings_batch` can stay compatible with already-stored
+      legacy rows without causing v1 digest conflicts or fake revisions.
+    - Missing/invalid `acceptanceDateTime` -> `filing_date` midnight UTC with `('date', 'sec_filing_date_only', None)`.
+    """
     fd_str = str(filing_date_raw or '').strip()
     if not _ISO_DATE_RE.fullmatch(fd_str):
         raise ValueError(f'无效的 SEC 申报日期：{fd_str[:30]}')
     filing_d = date.fromisoformat(fd_str)
+    midnight_utc = datetime(filing_d.year, filing_d.month, filing_d.day, 0, 0, 0, tzinfo=timezone.utc)
     acc_str = str(acceptance_raw or '').strip()
     if acc_str:
         norm = acc_str[:-1] + '+00:00' if acc_str.endswith('Z') else acc_str
         try:
             dt = datetime.fromisoformat(norm)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            else:
-                dt = dt.astimezone(timezone.utc)
-            return filing_d, dt
+            if dt.tzinfo is not None:
+                return filing_d, dt.astimezone(timezone.utc), 'datetime', 'sec_acceptance_datetime', None
+            return filing_d, midnight_utc, 'date', 'sec_filing_date_only', dt.replace(tzinfo=timezone.utc)
         except ValueError:
             pass
-    return filing_d, datetime(filing_d.year, filing_d.month, filing_d.day, 0, 0, 0, tzinfo=timezone.utc)
+    return filing_d, midnight_utc, 'date', 'sec_filing_date_only', None
 
 
 def _classify_sec_form(
@@ -441,6 +452,9 @@ class SecFilingRecord:
     amends_accession: str | None
     retracted_accession: str | None
     target_form: str | None
+    timestamp_precision: str = 'date'
+    timestamp_basis: str = 'sec_filing_date_only'
+    legacy_naive_published_at: datetime | None = None
 
     @property
     def title(self) -> str:
@@ -570,7 +584,7 @@ def parse_sec_submissions_filings(
 
         try:
             acc = validate_accession_number(accessions[idx])
-            filing_d, pub_dt = _parse_sec_timestamp(
+            filing_d, pub_dt, ts_prec, ts_basis, legacy_naive_dt = _parse_sec_timestamp(
                 acceptance_dts[idx] if idx < len(acceptance_dts) else None,
                 filing_dates[idx],
             )
@@ -628,6 +642,9 @@ def parse_sec_submissions_filings(
                 amends_accession=amends_acc,
                 retracted_accession=retracted_acc,
                 target_form=t_form or None,
+                timestamp_precision=ts_prec,
+                timestamp_basis=ts_basis,
+                legacy_naive_published_at=legacy_naive_dt,
             )
         )
 

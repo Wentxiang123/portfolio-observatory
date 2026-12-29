@@ -143,7 +143,26 @@ test('M1b UI: IBKR experimental review + multi-section manual column mapping rec
   expect(commitJson.committed_count).toBe(2)
   expect(commitJson.commit_group_id).toBeTruthy()
   await expect(dialog.getByRole('button', { name: '查看本次交易' })).toBeVisible()
+  const highlights = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return url.pathname === '/api/agent/reviews/monthly-highlights' &&
+      url.searchParams.get('focus_group_id') === commitJson.commit_group_id
+  })
   await dialog.getByRole('button', { name: '复盘 2026-10' }).click()
+  const response = await highlights
+  expect(response.status()).toBe(200)
+  const result = await response.json()
+  expect(result.highlights).toHaveLength(2)
+  for (const trade of result.highlights) {
+    expect(trade.from_focus_import).toBe(true)
+    expect(trade.source_kind).toBe('record_only')
+    expect(trade.selection_reasons).toEqual(expect.arrayContaining(['本次导入', '仅记录']))
+    expect(trade.replays).toHaveLength(2)
+  }
+  const card = page.getByRole('region', { name: /重点交易/ })
+  await expect(card).toContainText('AAPL')
+  await expect(card).toContainText('MSFT')
+  await expect(card).toContainText('本次导入')
   await expect(page).toHaveURL(/#analytics\?/)
   const reviewParams = new URLSearchParams(new URL(page.url()).hash.split('?')[1])
   expect(reviewParams.get('month')).toBe('2026-10')
@@ -161,6 +180,8 @@ test('M1b UI: IBKR experimental review + multi-section manual column mapping rec
   await expect(page.getByLabel('复盘月份')).toHaveValue('2026-09')
   await expect(focusedReceipt).toBeHidden()
   await expect(page).not.toHaveURL(/focus_group_id=/)
+  await expect(card).toBeVisible()
+  await expect(card).not.toContainText(/AAPL|MSFT|本次导入/)
 
   expect(forbiddenHits).toEqual([])
   expect(pageErrors).toEqual([])
