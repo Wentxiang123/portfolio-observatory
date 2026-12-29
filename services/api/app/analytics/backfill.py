@@ -1276,6 +1276,7 @@ def replay_daily_close_range(
             standalone_fees = Decimal(0)
             withholding_tax = Decimal(0)
             day_trades_by_akey: dict[str, list[tuple[str, Decimal, Decimal, Decimal]]] = defaultdict(list)
+            day_trade_ev_keys_by_akey: dict[str, list[str]] = defaultdict(list)
 
             # Check paired internal transfers by transfer_group_id so portfolio net_flow cancels out
             transfer_groups: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
@@ -1336,6 +1337,8 @@ def replay_daily_close_range(
                         share_delta = qty - ((_to_dec(ev.fee) or Decimal(0)) if str(ev.fee_currency or '').upper() == sym else Decimal(0))
                         shares[ak] = max(Decimal(0), shares[ak] + share_delta)
                         day_trades_by_akey[ak].append(('BUY', share_delta, px, fee))
+                        if fee > 0:
+                            day_trade_ev_keys_by_akey[ak].append(f'ev:{ev.id}')
                 elif ev.kind == 'SELL':
                     gross = qty * px
                     cash_bal += gross - fee
@@ -1344,6 +1347,8 @@ def replay_daily_close_range(
                         ak = akey_by_sym[sym]
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px, fee))
+                        if fee > 0:
+                            day_trade_ev_keys_by_akey[ak].append(f'ev:{ev.id}')
                 elif ev.kind in {'TRANSFER_IN', 'TRANSFER_OUT'}:
                     sign = Decimal(1) if ev.kind == 'TRANSFER_IN' else Decimal(-1)
                     if sym == cur:
@@ -1434,6 +1439,8 @@ def replay_daily_close_range(
                         ak = akey_by_sym[sym]
                         shares[ak] = max(Decimal(0), shares[ak] + qty)
                         day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                        if fee > 0 and act.get('id'):
+                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
                 elif at == 'buy_cash':
                     cash_bal -= amt + fee
                     trade_fees += fee
@@ -1443,6 +1450,8 @@ def replay_daily_close_range(
                         ak = akey_by_sym[sym]
                         shares[ak] = max(Decimal(0), shares[ak] + qty)
                         day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                        if fee > 0 and act.get('id'):
+                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
                 elif at == 'sell_withdraw':
                     flow_amt = -max(Decimal(0), amt - fee)
                     net_flow += flow_amt
@@ -1464,6 +1473,8 @@ def replay_daily_close_range(
                         ak = akey_by_sym[sym]
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                        if fee > 0 and act.get('id'):
+                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
                 elif at == 'sell_cash':
                     if is_transit:
                         in_transit_bal += max(Decimal(0), amt - fee)
@@ -1474,6 +1485,8 @@ def replay_daily_close_range(
                         ak = akey_by_sym[sym]
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                        if fee > 0 and act.get('id'):
+                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
 
             day_external_flows.sort(key=lambda f: str(f.get('occurred_at') or ''))
 
@@ -1578,7 +1591,10 @@ def replay_daily_close_range(
                 close_v = (q_close * end_px) if (need_close_px and end_px is not None) else Decimal(0)
                 # Compute asset mark-to-market price PnL excluding principal inflows/outflows (including trade fees!)
                 net_trade_cash_for_asset = Decimal(0)
+                embedded_fee_for_asset = Decimal(0)
                 for t_kind, t_qty, t_px, t_fee in trades_today:
+                    if t_fee > 0:
+                        embedded_fee_for_asset += t_fee
                     if t_kind == 'BUY':
                         net_trade_cash_for_asset += t_qty * t_px + t_fee
                     else:
@@ -1610,6 +1626,11 @@ def replay_daily_close_range(
                     'end_price': _fmt_dec(end_px),
                     'pnl': _fmt_dec(asset_pnl),
                     'market_value': _fmt_dec(close_v),
+                    'fee_attribution_version': 1,
+                    'fee_basis': 'embedded_trade_fee' if embedded_fee_for_asset > 0 else 'zero_fee',
+                    'embedded_cash_fee': _fmt_dec(embedded_fee_for_asset) or '0',
+                    'separate_ledger_cash_fee': '0',
+                    'fee_evidence_keys': sorted(set(day_trade_ev_keys_by_akey.get(akey, []))),
                     'status': a_status,
                     'source': res_today.source,
                     'price_basis': res_today.price_basis,
@@ -1672,6 +1693,7 @@ def replay_daily_close_range(
                 'schema': pnl_calendar.CALENDAR_SCHEMA_VERSION,
                 'granularity': GRANULARITY_DAILY_CLOSE,
                 'data_source': DATA_SOURCE_DAILY_BACKFILL,
+                'fee_attribution_version': 1,
                 'calculation_version': CALCULATION_VERSION,
                 'ledger_version': ledger_version,
                 'input_version': input_version,

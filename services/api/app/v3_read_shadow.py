@@ -48,7 +48,7 @@ GRADUATION_TARGET_DAYS = 7
 LEGACY_UNVERSIONED_COMPARISON_VERSION = 0
 DOMAIN_COMPARISON_VERSIONS: dict[str, int] = {
     'trades': 1,
-    'daily_pnl': 1,
+    'daily_pnl': 2,
     'history_curves': 0,
     'live_today': 0,
 }

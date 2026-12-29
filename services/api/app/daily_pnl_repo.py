@@ -72,6 +72,11 @@ _VERSION_FIELDS: tuple[str, ...] = (
     'schema',
     'calculation_version',
     'ledger_version',
+    'fee_attribution_version',
+)
+_DAY_SOURCE_STR_FIELDS: tuple[str, ...] = (
+    'granularity',
+    'data_source',
 )
 
 
@@ -499,7 +504,7 @@ def compare_daily_pnl_datasets(
                     'v3': _parse_int_opt(vdoc.get(ifld)),
                 })
 
-        # 4. Version metadata (schema, calculation_version, ledger_version)
+        # 4. Version & source metadata (schema, calculation_version, ledger_version, fee_attribution_version, granularity, data_source)
         for vfld in _VERSION_FIELDS:
             if _parse_int_opt(ldoc.get(vfld)) != _parse_int_opt(vdoc.get(vfld)):
                 add_diff({
@@ -508,6 +513,19 @@ def compare_daily_pnl_datasets(
                     'field': vfld,
                     'legacy': _parse_int_opt(ldoc.get(vfld)),
                     'v3': _parse_int_opt(vdoc.get(vfld)),
+                })
+        for sfld in _DAY_SOURCE_STR_FIELDS:
+            l_s = ldoc.get(sfld) if sfld in ldoc else None
+            v_s = vdoc.get(sfld) if sfld in vdoc else None
+            l_norm = str(l_s).strip() if isinstance(l_s, str) else l_s
+            v_norm = str(v_s).strip() if isinstance(v_s, str) else v_s
+            if (sfld in ldoc) != (sfld in vdoc) or l_norm != v_norm:
+                add_diff({
+                    'kind': 'field_mismatch',
+                    'key': bkey,
+                    'field': sfld,
+                    'legacy': l_norm if sfld in ldoc else '<missing>',
+                    'v3': v_norm if sfld in vdoc else '<missing>',
                 })
 
         # 5. Asset set & per-asset amounts/nulls/quality
@@ -605,6 +623,51 @@ def compare_daily_pnl_datasets(
                     'field': 'valuation_tier',
                     'legacy': la.get('valuation_tier'),
                     'v3': va.get('valuation_tier'),
+                })
+            # 6. 8.0 Fee attribution fields (strictly distinguish missing vs null vs 0 / [])
+            for a_str_fld in ('fee_basis',):
+                l_pres = a_str_fld in la
+                v_pres = a_str_fld in va
+                l_v = la.get(a_str_fld)
+                v_v = va.get(a_str_fld)
+                if l_pres != v_pres or (str(l_v).strip() if isinstance(l_v, str) else l_v) != (str(v_v).strip() if isinstance(v_v, str) else v_v):
+                    add_diff({
+                        'kind': 'asset_fee_mismatch',
+                        'key': akey,
+                        'field': a_str_fld,
+                        'legacy': l_v if l_pres else '<missing>',
+                        'v3': v_v if v_pres else '<missing>',
+                    })
+            if ('fee_attribution_version' in la) != ('fee_attribution_version' in va) or _parse_int_opt(la.get('fee_attribution_version')) != _parse_int_opt(va.get('fee_attribution_version')):
+                add_diff({
+                    'kind': 'asset_fee_mismatch',
+                    'key': akey,
+                    'field': 'fee_attribution_version',
+                    'legacy': _parse_int_opt(la.get('fee_attribution_version')) if 'fee_attribution_version' in la else '<missing>',
+                    'v3': _parse_int_opt(va.get('fee_attribution_version')) if 'fee_attribution_version' in va else '<missing>',
+                })
+            for a_dec_fld in ('embedded_cash_fee', 'separate_ledger_cash_fee'):
+                l_pres = a_dec_fld in la
+                v_pres = a_dec_fld in va
+                if l_pres != v_pres or not _dec_equal_opt(la.get(a_dec_fld), va.get(a_dec_fld)):
+                    add_diff({
+                        'kind': 'asset_fee_mismatch',
+                        'key': akey,
+                        'field': a_dec_fld,
+                        'legacy': _fmt_dec_opt(la.get(a_dec_fld)) if l_pres else '<missing>',
+                        'v3': _fmt_dec_opt(va.get(a_dec_fld)) if v_pres else '<missing>',
+                    })
+            l_ev_pres = 'fee_evidence_keys' in la
+            v_ev_pres = 'fee_evidence_keys' in va
+            l_ev = sorted(str(x) for x in la['fee_evidence_keys']) if (l_ev_pres and isinstance(la.get('fee_evidence_keys'), list)) else la.get('fee_evidence_keys')
+            v_ev = sorted(str(x) for x in va['fee_evidence_keys']) if (v_ev_pres and isinstance(va.get('fee_evidence_keys'), list)) else va.get('fee_evidence_keys')
+            if l_ev_pres != v_ev_pres or l_ev != v_ev:
+                add_diff({
+                    'kind': 'asset_fee_mismatch',
+                    'key': akey,
+                    'field': 'fee_evidence_keys',
+                    'legacy': l_ev if l_ev_pres else '<missing>',
+                    'v3': v_ev if v_ev_pres else '<missing>',
                 })
 
     return {

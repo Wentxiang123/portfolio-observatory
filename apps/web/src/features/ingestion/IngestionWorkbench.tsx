@@ -9,6 +9,7 @@ import {
   type PackageAttachment,
   type RowLocator,
 } from './M2PackagePanel'
+import { ImportReceiptCard } from '../review/ImportReceiptCard'
 
 type PlatformSuggestion = {
   platform_id: string
@@ -200,6 +201,8 @@ export function IngestionWorkbench({
   onFocusSource,
   onClearFocusSource,
   onInspectBatchTrades,
+  onOpenPositions,
+  onOpenReviewMonth,
   onNotice,
   onError,
   onChanged,
@@ -209,6 +212,8 @@ export function IngestionWorkbench({
   onFocusSource?: (sourceId: string) => void
   onClearFocusSource?: () => void
   onInspectBatchTrades?: (batchId: string) => void
+  onOpenPositions?: () => void
+  onOpenReviewMonth?: (params: { month?: string; currency?: string; focusGroupId: string }) => void
   onNotice: (msg: string) => void
   onError: (msg: string) => void
   onChanged?: () => Promise<void>
@@ -222,6 +227,7 @@ export function IngestionWorkbench({
   const [showAllBlocks, setShowAllBlocks] = useState(false)
   const [localError, setLocalError] = useState('')
   const [highlightedLocator, setHighlightedLocator] = useState<RowLocator | null>(null)
+  const [lastReceipt, setLastReceipt] = useState<{ sourceId: string; groupId: string; alreadyCommitted: boolean } | null>(null)
 
   // Review draft state
   const [revAccountId, setRevAccountId] = useState('')
@@ -585,7 +591,7 @@ export function IngestionWorkbench({
         return
       }
       const idem = `ing_${updated.id}_v${updated.latest_version_no}_${updated.preview_digest.slice(-10)}`
-      const res = await api<{ ok: boolean; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
+      const res = await api<{ ok: boolean; commit_group_id?: string; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
         `/ingestion/sources/${encodeURIComponent(updated.id)}/commit`,
         {
           version_no: updated.latest_version_no,
@@ -594,14 +600,18 @@ export function IngestionWorkbench({
           mode: updated.selected_mode,
         },
       )
-      closeModal(!res.batch_id || !onInspectBatchTrades)
       await sourcesQuery.refetch()
       await invalidatePortfolioQueries(ownerKey)
       await onChanged?.()
-      onNotice(res.already_committed ? '该草稿此前已提交，未重复写入。' : `一键入账成功（新增 ${res.committed_count ?? 0} 条记录）。`)
-      if (res.batch_id && onInspectBatchTrades) {
-        onInspectBatchTrades(res.batch_id)
+      if (res.commit_group_id) {
+        setLastReceipt({
+          sourceId: updated.id,
+          groupId: res.commit_group_id,
+          alreadyCommitted: Boolean(res.already_committed),
+        })
       }
+      await openSource(updated.id)
+      onNotice(res.already_committed ? '该草稿此前已提交，未重复写入（已展示提交回执）。' : `一键入账成功（新增 ${res.committed_count ?? 0} 条记录，请查看下方回执）。`)
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '一键核验并提交失败')
     } finally {
@@ -624,7 +634,7 @@ export function IngestionWorkbench({
           ? (detail.metadata_summary?.review_excluded_row_indices ??
               detail.rows.filter((r) => !r.included || r.role !== 'trade').map((r) => r.row_index))
           : undefined
-      const res = await api<{ ok: boolean; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
+      const res = await api<{ ok: boolean; commit_group_id?: string; batch_id?: string; committed_count?: number; already_committed?: boolean }>(
         `/ingestion/sources/${encodeURIComponent(detail.id)}/commit`,
         {
           version_no: detail.latest_version_no,
@@ -640,23 +650,18 @@ export function IngestionWorkbench({
             : {}),
         },
       )
-      const isMixedPkg =
-        detail.source_kind === 'package' &&
-        detail.selected_mode !== 'manual_snapshot' &&
-        (detail.metadata_summary?.statement_kind === 'mixed' ||
-          detail.rows.some((r) => r.kind === 'HOLDING_SNAPSHOT'))
       await sourcesQuery.refetch()
       await invalidatePortfolioQueries(ownerKey)
       await onChanged?.()
-      onNotice(res.already_committed ? '该草稿此前已提交，未重复写入。' : `提交成功（新增 ${res.committed_count ?? 0} 条记录）。`)
-      if (isMixedPkg) {
-        await openSource(detail.id)
-      } else {
-        closeModal(!res.batch_id || !onInspectBatchTrades)
-        if (res.batch_id && onInspectBatchTrades) {
-          onInspectBatchTrades(res.batch_id)
-        }
+      if (res.commit_group_id) {
+        setLastReceipt({
+          sourceId: detail.id,
+          groupId: res.commit_group_id,
+          alreadyCommitted: Boolean(res.already_committed),
+        })
       }
+      await openSource(detail.id)
+      onNotice(res.already_committed ? '该草稿此前已提交，未重复写入（已展示提交回执）。' : `提交成功（新增 ${res.committed_count ?? 0} 条记录，请查看回执）。`)
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : '提交失败')
     } finally {
@@ -686,6 +691,7 @@ export function IngestionWorkbench({
     setLocalError('')
     try {
       await api(`/ingestion/commit-groups/${encodeURIComponent(groupId)}/retract`, {})
+      setLastReceipt(null)
       closeModal(true)
       await sourcesQuery.refetch()
       await invalidatePortfolioQueries(ownerKey)
@@ -880,6 +886,31 @@ export function IngestionWorkbench({
 
             <div className="modal-body ingestion-modal-body">
               {localError && <div className="error" role="alert">{localError}</div>}
+
+              {(() => {
+                const receiptGroupId =
+                  (lastReceipt?.sourceId === detail.id ? lastReceipt.groupId : null) ||
+                  detail.active_commit_group_id
+                if (!receiptGroupId || detail.status === 'cancelled') return null
+                return (
+                  <ImportReceiptCard
+                    groupId={receiptGroupId}
+                    alreadyCommitted={Boolean(lastReceipt?.sourceId === detail.id && lastReceipt.alreadyCommitted)}
+                    onInspectBatchTrades={(bid) => {
+                      closeModal(false)
+                      onInspectBatchTrades?.(bid)
+                    }}
+                    onOpenPositions={() => {
+                      closeModal(false)
+                      onOpenPositions?.()
+                    }}
+                    onOpenReviewMonth={(params) => {
+                      closeModal(false)
+                      onOpenReviewMonth?.(params)
+                    }}
+                  />
+                )
+              })()}
 
               {canOneClickSetup && (
                 <div

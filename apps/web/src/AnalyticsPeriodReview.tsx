@@ -26,6 +26,7 @@ import {
   type ReviewGranularity,
 } from './periodReviewDates'
 import { qk } from './queries'
+import { ImportReceiptCard } from './features/review/ImportReceiptCard'
 
 type AnalyticsScopesResponse = components['schemas']['AnalyticsScopesResponse']
 type AttributionResponse = components['schemas']['AttributionResponse']
@@ -274,7 +275,16 @@ export type AnalyticsPeriodReviewProps = {
   ownerKey: string
   initialMonth?: string | null
   initialCurrency?: string | null
+  focusGroupId?: string | null
+  focusBatchId?: string | null
+  onSyncReviewRoute?: (params: {
+    month?: string | null
+    currency?: string | null
+    focusGroupId?: string | null
+    focusBatchId?: string | null
+  }) => void
   onOpenCalendar: () => void
+  onOpenPositions?: () => void
   onOpenImports: () => void
   onOpenManualQuote: () => void
   onOpenInsights: (currency?: string) => void
@@ -285,7 +295,11 @@ export function AnalyticsPeriodReview({
   ownerKey,
   initialMonth,
   initialCurrency,
+  focusGroupId = null,
+  focusBatchId = null,
+  onSyncReviewRoute,
   onOpenCalendar,
+  onOpenPositions,
   onOpenImports,
   onOpenManualQuote,
   onOpenInsights,
@@ -314,6 +328,47 @@ export function AnalyticsPeriodReview({
   const [benchmarkOpt, setBenchmarkOpt] = useState<BenchmarkOption>('')
   const [scopeEpoch, setScopeEpoch] = useState(0)
   const [refreshNonce, setRefreshNonce] = useState(0)
+  const prevRouteSyncRef = useRef({
+    initialMonth: initialMonth ?? null,
+    initialCurrency: initialCurrency ?? null,
+    focusGroupId: focusGroupId ?? null,
+    focusBatchId: focusBatchId ?? null,
+  })
+  useEffect(() => {
+    const prev = prevRouteSyncRef.current
+    const nextMonth = initialMonth ?? null
+    const nextCurrency = initialCurrency ?? null
+    const nextFg = focusGroupId ?? null
+    const nextFb = focusBatchId ?? null
+    const focusEntered = Boolean(
+      (nextFg && nextFg !== prev.focusGroupId) || (nextFb && nextFb !== prev.focusBatchId),
+    )
+    const monthChanged = nextMonth !== prev.initialMonth && Boolean(nextMonth && MONTH_RE.test(nextMonth))
+    const currencyChanged =
+      nextCurrency !== prev.initialCurrency &&
+      Boolean(nextCurrency && CURRENCY_RE.test(nextCurrency.toUpperCase()))
+
+    prevRouteSyncRef.current = {
+      initialMonth: nextMonth,
+      initialCurrency: nextCurrency,
+      focusGroupId: nextFg,
+      focusBatchId: nextFb,
+    }
+
+    if (focusEntered || monthChanged || currencyChanged) {
+      if (monthChanged && nextMonth) {
+        setManualMonth(nextMonth)
+        setManualWeekAnchor('')
+      }
+      if (currencyChanged && nextCurrency) {
+        setManualCurrency(nextCurrency.toUpperCase())
+      }
+      if (focusEntered) {
+        setGranularity('month')
+      }
+      setScopeEpoch((n) => n + 1)
+    }
+  }, [initialMonth, initialCurrency, focusGroupId, focusBatchId])
   const trialSeqRef = useRef(0)
   const gapPanelRef = useRef<HTMLElement | null>(null)
   const [backfillState, setBackfillState] = useState<{
@@ -933,11 +988,22 @@ export function AnalyticsPeriodReview({
   )
   const warnings = activeEnvelope?.warnings ?? []
 
+  const clearFocusIfNeeded = (nextMonth?: string, nextCurrency?: string) => {
+    if (!focusGroupId && !focusBatchId) return
+    onSyncReviewRoute?.({
+      month: nextMonth ?? activeMonth,
+      currency: nextCurrency ?? activeCurrency,
+      focusGroupId: null,
+      focusBatchId: null,
+    })
+  }
+
   const handleSelectAvailableSegment = (segFrom: string, segTo: string) => {
     setGranularity('custom')
     setCustomFrom(segFrom)
     setCustomTo(segTo)
     bumpScopeEpoch()
+    clearFocusIfNeeded()
   }
 
   const warnCoveredDays = useMemo(() => {
@@ -1029,6 +1095,61 @@ export function AnalyticsPeriodReview({
         </div>
 
         <div className="period-controls-bar">
+          {(focusGroupId || focusBatchId) && (
+            <div style={{ width: '100%', marginBottom: 8 }}>
+              {focusGroupId ? (
+                <div>
+                  <ImportReceiptCard
+                    groupId={focusGroupId}
+                    onInspectBatchTrades={(bid) => onOpenTradeFilter({ batch_id: bid })}
+                    onOpenPositions={onOpenPositions}
+                    onOpenReviewMonth={(params) => onSyncReviewRoute?.(params)}
+                  />
+                  <div style={{ marginTop: -4, marginBottom: 8 }}>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() =>
+                        onSyncReviewRoute?.({
+                          month: activeMonth,
+                          currency: activeCurrency,
+                          focusGroupId: null,
+                          focusBatchId: null,
+                        })
+                      }
+                    >
+                      清除导入聚焦
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="info-note" role="region" aria-label="旧批次复盘聚焦" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <span>
+                    <b>当前聚焦旧导入批次</b>（<code>{focusBatchId!.slice(0, 12)}</code>）· 组合收益仍按同币种全组合日结核算。
+                  </span>
+                  <div className="action-group">
+                    <button type="button" className="secondary" onClick={() => onOpenTradeFilter({ batch_id: focusBatchId! })}>
+                      查看该批次交易
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() =>
+                        onSyncReviewRoute?.({
+                          month: activeMonth,
+                          currency: activeCurrency,
+                          focusGroupId: null,
+                          focusBatchId: null,
+                        })
+                      }
+                    >
+                      清除聚焦
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           <div className="action-group" role="group" aria-label="复盘周期粒度" style={{ flexWrap: 'wrap' }}>
             {(['week', 'month', 'quarter', 'year', 'custom'] as ReviewGranularity[]).map((g) => (
               <button
@@ -1049,6 +1170,7 @@ export function AnalyticsPeriodReview({
                   }
                   setGranularity(g)
                   bumpScopeEpoch()
+                  clearFocusIfNeeded()
                 }}
               >
                 {GRANULARITY_LABELS[g]}
@@ -1064,9 +1186,11 @@ export function AnalyticsPeriodReview({
                 aria-label="上周"
                 onClick={() => {
                   const prev = shiftWeek(activeWeekAnchor, -1, todayBj)
+                  const nextM = primaryMonthForWeek(prev)
                   setManualWeekAnchor(prev)
-                  setManualMonth(primaryMonthForWeek(prev))
+                  setManualMonth(nextM)
                   bumpScopeEpoch()
+                  clearFocusIfNeeded(nextM)
                 }}
               >
                 ← 上周
@@ -1082,9 +1206,11 @@ export function AnalyticsPeriodReview({
                   onChange={(e) => {
                     if (ISO_DATE_RE.test(e.target.value)) {
                       const mon = weekStartMonday(e.target.value)
+                      const nextM = primaryMonthForWeek(mon)
                       setManualWeekAnchor(mon)
-                      setManualMonth(primaryMonthForWeek(mon))
+                      setManualMonth(nextM)
                       bumpScopeEpoch()
+                      clearFocusIfNeeded(nextM)
                     }
                   }}
                 />
@@ -1096,9 +1222,11 @@ export function AnalyticsPeriodReview({
                 disabled={!bounds.canGoNext}
                 onClick={() => {
                   const next = shiftWeek(activeWeekAnchor, 1, todayBj)
+                  const nextM = primaryMonthForWeek(next)
                   setManualWeekAnchor(next)
-                  setManualMonth(primaryMonthForWeek(next))
+                  setManualMonth(nextM)
                   bumpScopeEpoch()
+                  clearFocusIfNeeded(nextM)
                 }}
               >
                 下周 →
@@ -1109,9 +1237,11 @@ export function AnalyticsPeriodReview({
                 aria-label="本周"
                 onClick={() => {
                   const cur = weekStartMonday(todayBj)
+                  const nextM = primaryMonthForWeek(cur)
                   setManualWeekAnchor(cur)
-                  setManualMonth(primaryMonthForWeek(cur))
+                  setManualMonth(nextM)
                   bumpScopeEpoch()
+                  clearFocusIfNeeded(nextM)
                 }}
               >
                 本周
@@ -1126,14 +1256,14 @@ export function AnalyticsPeriodReview({
                 className="secondary"
                 aria-label="上一周期"
                 onClick={() => {
-                  setManualMonth(
-                    shiftMonth(
-                      activeMonth,
-                      granularity === 'year' ? -12 : granularity === 'quarter' ? -3 : -1,
-                    ),
+                  const nextM = shiftMonth(
+                    activeMonth,
+                    granularity === 'year' ? -12 : granularity === 'quarter' ? -3 : -1,
                   )
+                  setManualMonth(nextM)
                   setManualWeekAnchor('')
                   bumpScopeEpoch()
+                  clearFocusIfNeeded(nextM)
                 }}
               >
                 ←
@@ -1147,9 +1277,11 @@ export function AnalyticsPeriodReview({
                   max={todayBj.slice(0, 7)}
                   onChange={(e) => {
                     if (MONTH_RE.test(e.target.value)) {
-                      setManualMonth(e.target.value)
+                      const nextM = e.target.value
+                      setManualMonth(nextM)
                       setManualWeekAnchor('')
                       bumpScopeEpoch()
+                      clearFocusIfNeeded(nextM)
                     }
                   }}
                 />
@@ -1160,14 +1292,14 @@ export function AnalyticsPeriodReview({
                 aria-label="下一周期"
                 disabled={!bounds.canGoNext}
                 onClick={() => {
-                  setManualMonth(
-                    shiftMonth(
-                      activeMonth,
-                      granularity === 'year' ? 12 : granularity === 'quarter' ? 3 : 1,
-                    ),
+                  const nextM = shiftMonth(
+                    activeMonth,
+                    granularity === 'year' ? 12 : granularity === 'quarter' ? 3 : 1,
                   )
+                  setManualMonth(nextM)
                   setManualWeekAnchor('')
                   bumpScopeEpoch()
+                  clearFocusIfNeeded(nextM)
                 }}
               >
                 →
@@ -1188,6 +1320,7 @@ export function AnalyticsPeriodReview({
                   onChange={(e) => {
                     setCustomFrom(e.target.value)
                     bumpScopeEpoch()
+                    clearFocusIfNeeded()
                   }}
                 />
               </label>
@@ -1202,6 +1335,7 @@ export function AnalyticsPeriodReview({
                   onChange={(e) => {
                     setCustomTo(e.target.value)
                     bumpScopeEpoch()
+                    clearFocusIfNeeded()
                   }}
                 />
               </label>
@@ -1214,8 +1348,10 @@ export function AnalyticsPeriodReview({
               aria-label="区间复盘币种"
               value={activeCurrency}
               onChange={(e) => {
-                setManualCurrency(e.target.value)
+                const nextCur = e.target.value
+                setManualCurrency(nextCur)
                 bumpScopeEpoch()
+                clearFocusIfNeeded(activeMonth, nextCur)
               }}
             >
               {currencyOptions.map((c) => (
@@ -1270,6 +1406,7 @@ export function AnalyticsPeriodReview({
                     setManualMonth(m)
                     setManualWeekAnchor('')
                     bumpScopeEpoch()
+                    clearFocusIfNeeded(m)
                   }}
                 >
                   {m}
@@ -1537,11 +1674,24 @@ export function AnalyticsPeriodReview({
 
                 <div className="period-breakdown-grid" aria-label="净损益分项拆解">
                   <div className="period-metric-tile">
-                    <span>标的价格损益</span>
+                    <span>标的净贡献（扣成交费）</span>
+                    <b className={pnlTone(attribution.asset_net_contribution ?? null)}>
+                      {attribution.asset_net_contribution != null
+                        ? signedMoney(attribution.asset_net_contribution, 2)
+                        : '—'}
+                    </b>
+                    <small>
+                      {attribution.fee_attribution_status === 'verified'
+                        ? '统一扣除同币种成交佣金口径'
+                        : `费用归属待核（${attribution.fee_attribution_status || 'unknown'}）`}
+                    </small>
+                  </div>
+                  <div className="period-metric-tile">
+                    <span>原日结标的损益</span>
                     <b className={pnlTone(attribution.price_pnl)}>
                       {signedMoney(attribution.price_pnl, 2)}
                     </b>
-                    <small>不含独立分红与独立税费</small>
+                    <small>原始日结字段（精细日结未扣外扣成交费）</small>
                   </div>
                   <button
                     type="button"

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../api'
+import { resolveLegacyBatchBjMonths } from '../../app/router'
 import { Card, Empty, Icon } from '../app/shared'
 import {
   BATCH_FIELD_LABELS,
@@ -71,6 +72,7 @@ type ImportCenterProps = {
   focusBatchId?: string | null
   onClearFocusBatch?: () => void
   onInspectBatchTrades?: (batchId: string) => void
+  onOpenReviewBatch?: (params: { month?: string; currency?: string; focusBatchId: string }) => void
   onChangePlatform: (platform: string) => void
   onChangeCurrency: (currency: string) => void
   onUpload: (file?: File, opts?: ImportUploadOptions) => Promise<ImportUploadResult | null>
@@ -92,6 +94,7 @@ export function ImportCenter({
   focusBatchId = null,
   onClearFocusBatch,
   onInspectBatchTrades,
+  onOpenReviewBatch,
   onChangePlatform,
   onChangeCurrency,
   onUpload,
@@ -116,6 +119,8 @@ export function ImportCenter({
   const [reviewSkipNote, setReviewSkipNote] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [confirmRetract, setConfirmRetract] = useState(false)
+  const [reviewPickerBatchId, setReviewPickerBatchId] = useState<string | null>(null)
+  const [reviewPickerMonth, setReviewPickerMonth] = useState<string>('')
   // Pre-upload options: auto-detect timezone & auto-commit OFF by default (B0 bill protection)
   const [uploadTzMode, setUploadTzMode] = useState<'auto' | 'manual_override'>('auto')
   const [uploadTzIana, setUploadTzIana] = useState('Asia/Shanghai')
@@ -544,6 +549,92 @@ export function ImportCenter({
                     查看交易记录
                   </button>
                 )}
+                {onOpenReviewBatch && ['committed', 'retracted'].includes(b.status) && (() => {
+                  const { months, reliable } = resolveLegacyBatchBjMonths(b)
+                  const singleReliableMonth = reliable && months.length === 1 ? months[0] : null
+                  if (singleReliableMonth) {
+                    return (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() =>
+                          onOpenReviewBatch({
+                            month: singleReliableMonth,
+                            currency: b.currency || undefined,
+                            focusBatchId: b.id,
+                          })
+                        }
+                      >
+                        复盘 {singleReliableMonth}
+                      </button>
+                    )
+                  }
+                  const isPicking = reviewPickerBatchId === b.id
+                  if (!isPicking) {
+                    return (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => {
+                          setReviewPickerBatchId(b.id)
+                          setReviewPickerMonth(months.length > 0 ? months[months.length - 1] : '')
+                        }}
+                      >
+                        {months.length > 1 ? '选择跨月复盘' : '选择月份复盘'}
+                      </button>
+                    )
+                  }
+                  const validPick = /^\d{4}-\d{2}$/.test(reviewPickerMonth)
+                  return (
+                    <span className="action-group" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      {months.length > 1 ? (
+                        <select
+                          aria-label="选择旧批次复盘月份"
+                          value={reviewPickerMonth}
+                          onChange={(e) => setReviewPickerMonth(e.target.value)}
+                          style={{ padding: '4px 6px', fontSize: 12 }}
+                        >
+                          {months.map((m) => (
+                            <option key={m} value={m}>
+                              {m}（北京月）
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="month"
+                          aria-label="选择旧批次复盘月份"
+                          value={reviewPickerMonth}
+                          onChange={(e) => setReviewPickerMonth(e.target.value)}
+                          style={{ padding: '3px 6px', fontSize: 12 }}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={!validPick}
+                        onClick={() => {
+                          if (!validPick) return
+                          setReviewPickerBatchId(null)
+                          onOpenReviewBatch({
+                            month: reviewPickerMonth,
+                            currency: b.currency || undefined,
+                            focusBatchId: b.id,
+                          })
+                        }}
+                      >
+                        打开复盘
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => setReviewPickerBatchId(null)}
+                      >
+                        取消
+                      </button>
+                    </span>
+                  )
+                })()}
                 <button
                   className="secondary"
                   disabled={['queued', 'parsing'].includes(b.status)}

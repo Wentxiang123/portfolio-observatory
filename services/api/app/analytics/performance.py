@@ -202,22 +202,200 @@ def enrich_attribution_data(
     unattributed = _d(base.unattributed_pnl) or Decimal(0)
     reconcile_diff = _d(base.reconcile_diff) or Decimal(0)
 
-    # Aggregate frozen per-asset & per-market contributions across the snapshot
+    # Aggregate frozen per-asset & per-market contributions across the snapshot with per-day fee attribution & validation
+    _VALID_FEE_BASES = frozenset({'excluded_ledger_cash_fee', 'embedded_trade_fee', 'mixed', 'zero_fee'})
+    _VALID_VERSIONED_SOURCE_GRAN = frozenset({
+        ('pnl_calendar', 'intraday_fine'),
+        ('a2_daily_backfill', 'daily_close'),
+    })
     asset_pnl_sum: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
+    asset_sep_fee_sum: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
+    asset_emb_fee_sum: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
+    asset_fee_amounts_known: dict[str, bool] = defaultdict(lambda: True)
+    asset_fee_bases: dict[str, set[str]] = defaultdict(set)
     asset_meta: dict[str, tuple[str, str]] = {}
     market_pnl_sum: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
+    day_asset_net_sum: dict[str, Decimal] = {}
     has_missing_asset_pnl = False
+    fee_attribution_status = 'verified'
+    fee_block_reason: str | None = None
+    daily_residual_mismatch_days: list[str] = []
+
+    def _mark_fee_error(status_code: str, reason: str) -> None:
+        nonlocal fee_attribution_status, fee_block_reason
+        if fee_attribution_status == 'verified' or status_code == 'fee_allocation_mismatch':
+            fee_attribution_status = status_code
+            fee_block_reason = reason
+
+    contribs_by_day = {d: items for d, items in snap.asset_contribs}
 
     if full_range_computable:
-        for _iso_day, items in snap.asset_contribs:
-            for item in items:
-                p = _d(item.pnl)
-                if p is None:
-                    has_missing_asset_pnl = True
-                    continue
-                asset_pnl_sum[item.asset_key] += p
-                asset_meta[item.asset_key] = (item.symbol, item.market)
-                market_pnl_sum[item.market] += p
+        for iso_day, doc in snap.days:
+            if doc is None:
+                continue
+            items = contribs_by_day.get(iso_day, ())
+            comps = doc.get('ledger_components') if isinstance(doc.get('ledger_components'), Mapping) else {}
+            d_trade_fees = _d(comps.get('trade_fees'))
+            d_div = _d(comps.get('dividends'))
+            d_s_fee = _d(comps.get('standalone_fees'))
+            d_unattr = _d(doc.get('unattributed_pnl')) or Decimal(0)
+            d_net_pnl = _d(doc.get('net_pnl'))
+            doc_gran = str(doc.get('granularity') or '').strip().lower()
+            doc_src = str(doc.get('data_source') or '').strip().lower()
+            doc_fav = doc.get('fee_attribution_version')
+
+            # Strictly distinguish versioned records (including damaged ones!) from truly unversioned legacy records
+            is_versioned_doc = (
+                doc_fav is not None
+                or any(
+                    item.fee_attribution_version is not None
+                    or item.fee_basis is not None
+                    or item.embedded_cash_fee is not None
+                    or item.separate_ledger_cash_fee is not None
+                    for item in items
+                )
+            )
+
+            day_net_asset_total = Decimal(0)
+            day_sep_total = Decimal(0)
+            day_emb_total = Decimal(0)
+            day_missing_pnl = False
+
+            if is_versioned_doc:
+                day_valid = True
+                day_seen_evidence_keys: dict[str, str] = {}
+                if doc_fav != 1:
+                    day_valid = False
+                    _mark_fee_error('fee_basis_unknown', f'日期 {iso_day} 费用归属版本不受支持（version={doc_fav}），禁止生成确定性排名。')
+                elif (doc_src, doc_gran) not in _VALID_VERSIONED_SOURCE_GRAN:
+                    day_valid = False
+                    _mark_fee_error(
+                        'fee_basis_unknown',
+                        f'日期 {iso_day} 日结来源与粒度组合不受支持（source={doc_src or "unknown"}, granularity={doc_gran or "unknown"}），禁止生成确定性排名。',
+                    )
+                elif d_trade_fees is None:
+                    day_valid = False
+                    _mark_fee_error('fee_basis_unknown', f'日期 {iso_day} 缺少当日成交费用台账（trade_fees），禁止生成确定性排名。')
+
+                for item in items:
+                    p = _d(item.pnl)
+                    if p is None:
+                        has_missing_asset_pnl = True
+                        day_missing_pnl = True
+                        continue
+                    sep_opt = _d(item.separate_ledger_cash_fee)
+                    emb_opt = _d(item.embedded_cash_fee)
+                    fb = item.fee_basis
+                    if (
+                        item.fee_attribution_version != 1
+                        or fb not in _VALID_FEE_BASES
+                        or sep_opt is None
+                        or emb_opt is None
+                        or sep_opt < 0
+                        or emb_opt < 0
+                    ):
+                        day_valid = False
+                        asset_fee_amounts_known[item.asset_key] = False
+                        _mark_fee_error('fee_allocation_mismatch', f'日期 {iso_day} 标的 {item.symbol} 费用归属元数据残缺或非法（fee_allocation_mismatch），禁止生成确定性排名。')
+                        net_c = p
+                    else:
+                        # Enforce strict consistency between fee_basis, amounts, and evidence keys
+                        basis_ok = (
+                            (fb == 'zero_fee' and emb_opt == 0 and sep_opt == 0)
+                            or (fb == 'excluded_ledger_cash_fee' and sep_opt > 0 and emb_opt == 0 and len(item.fee_evidence_keys) > 0)
+                            or (fb == 'embedded_trade_fee' and emb_opt > 0 and sep_opt == 0 and len(item.fee_evidence_keys) > 0)
+                            or (fb == 'mixed' and emb_opt > 0 and sep_opt > 0 and len(item.fee_evidence_keys) > 0)
+                        )
+                        if not basis_ok:
+                            day_valid = False
+                            _mark_fee_error('fee_allocation_mismatch', f'日期 {iso_day} 标的 {item.symbol} 费用口径（{fb}）与金额/证据键矛盾（fee_allocation_mismatch），禁止生成确定性排名。')
+                        # Guard against duplicate fee_evidence_keys reused across different assets on the same day
+                        for ek in item.fee_evidence_keys:
+                            prev_ak = day_seen_evidence_keys.get(ek)
+                            if prev_ak is not None and prev_ak != item.asset_key:
+                                day_valid = False
+                                _mark_fee_error(
+                                    'fee_allocation_mismatch',
+                                    f'日期 {iso_day} 存在不同标的重复使用同一费用证据键（{ek}），禁止生成确定性排名。',
+                                )
+                            else:
+                                day_seen_evidence_keys[ek] = item.asset_key
+                        net_c = p - sep_opt
+                        asset_sep_fee_sum[item.asset_key] += sep_opt
+                        asset_emb_fee_sum[item.asset_key] += emb_opt
+                        asset_fee_bases[item.asset_key].add(fb)
+                        day_sep_total += sep_opt
+                        day_emb_total += emb_opt
+
+                    asset_pnl_sum[item.asset_key] += net_c
+                    asset_meta[item.asset_key] = (item.symbol, item.market)
+                    market_pnl_sum[item.market] += net_c
+                    day_net_asset_total += net_c
+
+                if day_valid and not day_missing_pnl and d_trade_fees is not None:
+                    if (doc_src, doc_gran) == ('a2_daily_backfill', 'daily_close'):
+                        if day_sep_total != 0:
+                            _mark_fee_error('fee_allocation_mismatch', f'日期 {iso_day} 回填日结出现非零外扣佣金（fee_allocation_mismatch），禁止生成确定性排名。')
+                        elif abs(day_emb_total - d_trade_fees) > tol:
+                            _mark_fee_error('fee_allocation_mismatch', f'日期 {iso_day} 回填日结内含佣金合计与当日成交费用台账不符（fee_allocation_mismatch），禁止生成确定性排名。')
+                    elif (doc_src, doc_gran) == ('pnl_calendar', 'intraday_fine'):
+                        if abs(day_sep_total - d_trade_fees) > tol:
+                            _mark_fee_error('fee_allocation_mismatch', f'日期 {iso_day} 精细日结标的外扣佣金合计与当日成交费用台账不符（fee_allocation_mismatch），禁止生成确定性排名。')
+            elif d_trade_fees is not None and d_trade_fees == 0:
+                # Confirmed zero trade cash fees on this unversioned historical day
+                for item in items:
+                    p = _d(item.pnl)
+                    if p is None:
+                        has_missing_asset_pnl = True
+                        day_missing_pnl = True
+                        continue
+                    asset_pnl_sum[item.asset_key] += p
+                    asset_fee_bases[item.asset_key].add('zero_fee')
+                    asset_meta[item.asset_key] = (item.symbol, item.market)
+                    market_pnl_sum[item.market] += p
+                    day_net_asset_total += p
+            elif doc_src == 'a2_daily_backfill':
+                # Unversioned historical backfill: fees already embedded in pnl, per-asset fee split unknown (NEVER fake '0'!)
+                for item in items:
+                    p = _d(item.pnl)
+                    if p is None:
+                        has_missing_asset_pnl = True
+                        day_missing_pnl = True
+                        continue
+                    asset_fee_amounts_known[item.asset_key] = False
+                    asset_pnl_sum[item.asset_key] += p
+                    asset_fee_bases[item.asset_key].add('embedded_trade_fee')
+                    asset_meta[item.asset_key] = (item.symbol, item.market)
+                    market_pnl_sum[item.market] += p
+                    day_net_asset_total += p
+            else:
+                # Historical day with non-zero or unknown trade_fees and no reliable fee_basis evidence -> degrade safely!
+                _mark_fee_error('fee_basis_unknown', f'历史日结 {iso_day} 缺少费用归属口径证据（fee_basis_unknown），保留可核实净损益并阻断贡献排名。')
+                for item in items:
+                    p = _d(item.pnl)
+                    if p is None:
+                        has_missing_asset_pnl = True
+                        day_missing_pnl = True
+                        continue
+                    asset_fee_amounts_known[item.asset_key] = False
+                    asset_pnl_sum[item.asset_key] += p
+                    asset_meta[item.asset_key] = (item.symbol, item.market)
+                    market_pnl_sum[item.market] += p
+                    day_net_asset_total += p
+
+            day_asset_net_sum[iso_day] = day_net_asset_total
+
+            # Per-day accounting identity check (prevents opposite-sign daily errors from cancelling!)
+            if (
+                not day_missing_pnl
+                and d_net_pnl is not None
+                and d_div is not None
+                and d_s_fee is not None
+                and fee_attribution_status == 'verified'
+            ):
+                day_accounted = day_net_asset_total + (d_div - d_s_fee) + d_unattr
+                if abs(d_net_pnl - day_accounted) > tol:
+                    daily_residual_mismatch_days.append(iso_day)
 
     total_asset_pnl = sum(asset_pnl_sum.values(), Decimal(0))
     accounted_total = total_asset_pnl + cash_contrib + unattributed
@@ -233,6 +411,10 @@ def enrich_attribution_data(
         ranking_blocked_reason = '区间内存在缺少账本分项明细（分红/费用/预扣税）的日期，现金贡献与其它费用留空，禁止生成确定性排名。'
     elif has_missing_asset_pnl:
         ranking_blocked_reason = '存在缺失单日损益的标的，禁止生成确定性排名。'
+    elif fee_attribution_status != 'verified':
+        ranking_blocked_reason = fee_block_reason or f'费用归属校验未通过（{fee_attribution_status}），禁止生成确定性排名。'
+    elif daily_residual_mismatch_days:
+        ranking_blocked_reason = f'日期 {", ".join(daily_residual_mismatch_days[:5])} 存在单日分项对账残差超差（不允许跨日正负抵销），禁止生成确定性排名。'
     elif ranking_residual is not None and abs(ranking_residual) > tol:
         ranking_blocked_reason = f'标的与现金分项加总残差（{_fmt_dec(ranking_residual)} {snap.currency}）超出容差，禁止生成确定性排名。'
     else:
@@ -244,6 +426,17 @@ def enrich_attribution_data(
 
     if full_range_computable and net_pnl is not None:
         # Build asset list (sorted deterministically only when ranking_reliable!)
+        def _merged_fee_basis(akey: str) -> str | None:
+            bs = asset_fee_bases.get(akey)
+            if not bs:
+                return None
+            non_zero = bs - {'zero_fee'}
+            if not non_zero:
+                return 'zero_fee'
+            if len(non_zero) == 1:
+                return next(iter(non_zero))
+            return 'mixed'
+
         asset_entries = [
             ContributionItem(
                 key=akey,
@@ -251,6 +444,9 @@ def enrich_attribution_data(
                 market=asset_meta[akey][1],
                 kind='asset',
                 pnl=_fmt_dec(val) or '0',
+                fee_basis=_merged_fee_basis(akey),
+                embedded_cash_fee=(_fmt_dec(asset_emb_fee_sum[akey]) or '0') if asset_fee_amounts_known[akey] else None,
+                separate_ledger_cash_fee=(_fmt_dec(asset_sep_fee_sum[akey]) or '0') if asset_fee_amounts_known[akey] else None,
                 evidence_id=f'contrib:asset:{akey}',
             )
             for akey, val in (
@@ -363,6 +559,22 @@ def enrich_attribution_data(
                 available=False,
                 reason_code='base_attribution_incomplete',
             )
+        elif has_missing_asset_pnl or fee_attribution_status != 'verified' or daily_residual_mismatch_days:
+            dc_reason = (
+                'missing_asset_pnl'
+                if has_missing_asset_pnl
+                else (fee_attribution_status if fee_attribution_status != 'verified' else 'daily_residual_mismatch')
+            )
+            display_conv = DisplayCurrencyAttribution(
+                display_currency=dst,
+                available=False,
+                reason_code=dc_reason,
+                flow_conversion_method='disabled',
+                flow_conversion_warnings=[
+                    fee_block_reason or '存在缺失单日标的损益、费用归属未核实或单日对账残差超差，显示币种分项折算不可用。'
+                ],
+                flow_conversion_note='存在缺失标的损益、费用归属未核实或单日残差超差，显示币种折算分项暂不可用。',
+            )
         elif dst == snap.currency:
             display_conv = DisplayCurrencyAttribution(
                 display_currency=dst,
@@ -372,7 +584,7 @@ def enrich_attribution_data(
                 net_flow=base.net_flow,
                 net_pnl=base.net_pnl,
                 local_net_in_display=base.net_pnl,
-                price_pnl=base.price_pnl,
+                price_pnl=_fmt_dec(total_asset_pnl) or '0',
                 dividends=base.dividends,
                 withholding_tax=base.withholding_tax,
                 other_fees=_fmt_dec(other_fees_opt) if has_complete_components else None,
@@ -389,7 +601,7 @@ def enrich_attribution_data(
                 legacy_net_flow_days=0,
                 unverifiable_flow_dates=[],
                 flow_conversion_warnings=[],
-                flow_conversion_note='显示币种与原币一致，无汇兑损益。',
+                flow_conversion_note='显示币种与原币一致，无汇兑损益（标的净贡献已含成交佣金）。',
             )
         else:
             rate_map, missing_fx_days, est_days = _load_daily_fx_rates_readonly(
@@ -481,19 +693,23 @@ def enrich_attribution_data(
                         sum_local_net_disp += comp['price_pnl']  # local net change at close FX
                         sum_fx_pnl_disp += comp['fx_pnl']
 
-                        # Split local_net_in_display into price, dividends, tax, other fees & unattributed
-                        d_price = _d(doc.get('pnl')) or Decimal(0)
+                        # Split local_net_in_display using per-day asset net contributions (already net of trade commissions!)
+                        d_price_net = day_asset_net_sum.get(iso_day, _d(doc.get('pnl')) or Decimal(0))
                         comps = doc.get('ledger_components') if isinstance(doc.get('ledger_components'), Mapping) else {}
                         d_div = _d(comps.get('dividends')) or Decimal(0)
                         d_s_fee = _d(comps.get('standalone_fees')) or Decimal(0)
                         d_tax = _d(comps.get('withholding_tax')) or Decimal(0)
                         d_other_fee = max(Decimal(0), d_s_fee - d_tax)
+                        d_unattr_orig = _d(doc.get('unattributed_pnl')) or Decimal(0)
 
-                        p_d = d_price * r_close
+                        p_d = d_price_net * r_close
                         div_d = d_div * r_close
                         tax_d = d_tax * r_close
                         of_d = d_other_fee * r_close
                         unattr_d = comp['price_pnl'] - (p_d + div_d - tax_d - of_d)
+                        expected_unattr_d = d_unattr_orig * r_close
+                        if abs(unattr_d - expected_unattr_d) > tol * max(Decimal(1), r_close):
+                            reconcile_mismatch_dates.append(iso_day)
                         sum_price_disp += p_d
                         sum_div_disp += div_d
                         sum_tax_disp += tax_d
@@ -607,10 +823,19 @@ def enrich_attribution_data(
                             )
                         )
 
+    net_contrib_verified = (
+        full_range_computable
+        and not has_missing_asset_pnl
+        and fee_attribution_status == 'verified'
+        and not daily_residual_mismatch_days
+    )
     enriched = base.model_copy(
         update={
             'other_fees': _fmt_dec(other_fees_opt) if (full_range_computable and has_complete_components) else None,
             'cash_contribution': _fmt_dec(cash_contrib_opt) if (full_range_computable and has_complete_components) else None,
+            'asset_net_contribution': _fmt_dec(total_asset_pnl) if net_contrib_verified else None,
+            'fee_attribution_version': 1,
+            'fee_attribution_status': fee_attribution_status,
             'rounding_diff': rounding_diff_str,
             'ranking_reliable': ranking_reliable,
             'ranking_blocked_reason': ranking_blocked_reason,

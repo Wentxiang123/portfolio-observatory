@@ -1657,6 +1657,34 @@ def _day_cash_components(session, owner, currency, start, end):
     return amounts
 
 
+def _collect_day_ledger_trade_fees_by_acct_sym(
+    session,
+    owner: str,
+    currency: str,
+    start: datetime,
+    end: datetime,
+) -> dict[tuple[str, str], tuple[Decimal, list[str]]]:
+    """Collect active same-currency ledger cash trade commissions grouped by `(account_id, SYMBOL)`."""
+    by_key: dict[tuple[str, str], list[Any]] = {}
+    for ev in session.scalars(select(Event).where(
+        Event.owner_id == owner,
+        Event.active == 1,
+        Event.currency == currency,
+        Event.occurred_at >= start,
+        Event.occurred_at < end,
+        Event.kind.in_(['BUY', 'SELL']),
+        Event.fee_currency == currency,
+    )):
+        fee_val = ev.fee if ev.fee is not None else Decimal(0)
+        if fee_val == 0:
+            continue
+        k = (str(ev.account_id or ''), str(ev.symbol or '').strip().upper())
+        slot = by_key.setdefault(k, [Decimal(0), []])
+        slot[0] += fee_val
+        slot[1].append(f'ev:{ev.id}')
+    return {k: (v[0], sorted(set(v[1]))) for k, v in by_key.items()}
+
+
 def _collect_cash_delta_in_window(
     session,
     owner: str,
@@ -2263,6 +2291,10 @@ def compute_and_store_day(
         cur_cash = _to_decimal(group_meta.get('cash')) if group_meta else Decimal(0)
         cur_cash = cur_cash or Decimal(0)
         day_flows = _collect_day_external_flows(session, owner, cur, day_start, day_end)
+        ledger_trade_fees_by_acct_sym = _collect_day_ledger_trade_fees_by_acct_sym(
+            session, owner, cur, day_start, day_end
+        )
+        asset_fee_meta: dict[str, dict[str, Any]] = {}
         net_flow_orig = sum((_to_decimal(f['amount']) or Decimal(0) for f in day_flows), Decimal(0))
         day_cash_delta = _collect_day_cash_delta(session, owner, cur, day_start, day_end)
         cash_after = _collect_cash_delta_after(session, owner, cur, day_end) if target_day < today else Decimal(0)
@@ -2472,6 +2504,51 @@ def compute_and_store_day(
                     basis_tags.add(row_basis)
 
             basis_str = ','.join(sorted(basis_tags)) or 'unknown'
+
+            # Compute exact per-asset fee attribution metadata for this day
+            sep_fee = Decimal(0)
+            emb_fee = Decimal(0)
+            fee_ev_keys: list[str] = []
+            seen_acct_syms: set[tuple[str, str]] = set()
+            for r in asset.get('rows') or []:
+                if r.get('source') == 'ledger':
+                    ak_pair = (str(r.get('account_id') or ''), str(r.get('symbol') or '').strip().upper())
+                    if ak_pair not in seen_acct_syms:
+                        seen_acct_syms.add(ak_pair)
+                        hit = ledger_trade_fees_by_acct_sym.get(ak_pair)
+                        if hit is not None:
+                            sep_fee += hit[0]
+                            fee_ev_keys.extend(hit[1])
+            if fund_adj_combined['has_day_activity']:
+                if fund_adj_combined['day_buy_fee'] > 0:
+                    emb_fee += fund_adj_combined['day_buy_fee']
+                    fee_ev_keys.append(f'fund_buy:{asset["key"]}:{day_str}')
+                for fs_idx, fs in enumerate(fund_adj_combined['day_sells']):
+                    fs_fee = _to_decimal(fs.get('fee')) or Decimal(0)
+                    if fs_fee > 0:
+                        emb_fee += fs_fee
+                        fee_ev_keys.append(f'fund_sell:{asset["key"]}:{day_str}:{fs_idx}')
+            for d_idx, d_tup in enumerate(intraday_deltas):
+                if len(d_tup) >= 4:
+                    d_fee = _to_decimal(d_tup[3]) or Decimal(0)
+                    if d_fee > 0:
+                        emb_fee += d_fee
+                        fee_ev_keys.append(f'pa_intraday:{asset["key"]}:{day_str}:{d_idx}')
+            if emb_fee > 0 and sep_fee > 0:
+                a_fee_basis = 'mixed'
+            elif sep_fee > 0:
+                a_fee_basis = 'excluded_ledger_cash_fee'
+            elif emb_fee > 0:
+                a_fee_basis = 'embedded_trade_fee'
+            else:
+                a_fee_basis = 'zero_fee'
+            asset_fee_meta[asset['key']] = {
+                'fee_attribution_version': 1,
+                'fee_basis': a_fee_basis,
+                'embedded_cash_fee': _fmt_money(emb_fee, 6) or '0',
+                'separate_ledger_cash_fee': _fmt_money(sep_fee, 6) or '0',
+                'fee_evidence_keys': sorted(set(fee_ev_keys)),
+            }
 
             if has_qty_missing or (start_qty <= 0 and not intraday_deltas and not fund_adj_combined['has_day_activity']):
                 if not has_qty_missing:
@@ -2862,8 +2939,22 @@ def compute_and_store_day(
         eff_status = 'provisional' if ((any_proxy_estimated or calendar_degraded) and day_status == 'final') else day_status
         if incomplete and eff_status in {'final', 'closed', 'empty'}:
             eff_status = 'partial'
+        for a_ent in asset_entries:
+            fm = asset_fee_meta.get(str(a_ent.get('asset_key') or ''))
+            if fm is not None:
+                a_ent.update(fm)
+            else:
+                a_ent.setdefault('fee_attribution_version', 1)
+                a_ent.setdefault('fee_basis', 'zero_fee')
+                a_ent.setdefault('embedded_cash_fee', '0')
+                a_ent.setdefault('separate_ledger_cash_fee', '0')
+                a_ent.setdefault('fee_evidence_keys', [])
+
         new_doc: dict[str, Any] = {
             'schema': 3,
+            'granularity': 'intraday_fine',
+            'data_source': 'pnl_calendar',
+            'fee_attribution_version': 1,
             'date': day_str,
             'currency': cur,
             'timezone': 'Asia/Shanghai',

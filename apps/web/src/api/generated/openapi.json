@@ -6823,6 +6823,45 @@
           }
         }
       }
+    },
+    "/api/agent/reviews/imports/{group_id}": {
+      "get": {
+        "summary": "Api Agent Import Receipt",
+        "operationId": "api_agent_import_receipt_api_agent_reviews_imports__group_id__get",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportReceiptResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7118,6 +7157,27 @@
               }
             ],
             "title": "Rounding Diff"
+          },
+          "asset_net_contribution": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Net Contribution"
+          },
+          "fee_attribution_version": {
+            "type": "integer",
+            "title": "Fee Attribution Version",
+            "default": 1
+          },
+          "fee_attribution_status": {
+            "type": "string",
+            "title": "Fee Attribution Status",
+            "default": "verified"
           },
           "ranking_reliable": {
             "type": "boolean",
@@ -9943,6 +10003,39 @@
               }
             ],
             "title": "Display Pnl"
+          },
+          "fee_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Basis"
+          },
+          "embedded_cash_fee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Embedded Cash Fee"
+          },
+          "separate_ledger_cash_fee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Separate Ledger Cash Fee"
           },
           "evidence_id": {
             "anyOf": [
@@ -12823,6 +12916,370 @@
           "occurred_at"
         ],
         "title": "ImportCommitRow"
+      },
+      "ImportReceiptActions": {
+        "properties": {
+          "can_view_trades": {
+            "type": "boolean",
+            "title": "Can View Trades",
+            "default": false
+          },
+          "can_view_portfolio": {
+            "type": "boolean",
+            "title": "Can View Portfolio",
+            "default": false
+          },
+          "can_review_months": {
+            "type": "boolean",
+            "title": "Can Review Months",
+            "default": false
+          },
+          "can_open_original": {
+            "type": "boolean",
+            "title": "Can Open Original",
+            "default": false
+          },
+          "default_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Month"
+          },
+          "default_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Currency"
+          }
+        },
+        "type": "object",
+        "title": "ImportReceiptActions"
+      },
+      "ImportReceiptCounts": {
+        "properties": {
+          "written": {
+            "type": "integer",
+            "title": "Written",
+            "default": 0
+          },
+          "record_only": {
+            "type": "integer",
+            "title": "Record Only",
+            "default": 0
+          },
+          "skipped_exact": {
+            "type": "integer",
+            "title": "Skipped Exact",
+            "default": 0
+          },
+          "excluded": {
+            "type": "integer",
+            "title": "Excluded",
+            "default": 0
+          },
+          "unresolved": {
+            "type": "integer",
+            "title": "Unresolved",
+            "default": 0
+          },
+          "verification": {
+            "type": "integer",
+            "title": "Verification",
+            "default": 0
+          },
+          "total_source_rows": {
+            "type": "integer",
+            "title": "Total Source Rows",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "ImportReceiptCounts"
+      },
+      "ImportReceiptItem": {
+        "properties": {
+          "item_id": {
+            "type": "string",
+            "title": "Item Id"
+          },
+          "source_row_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Row Id"
+          },
+          "target_kind": {
+            "type": "string",
+            "title": "Target Kind"
+          },
+          "target_id": {
+            "type": "string",
+            "title": "Target Id"
+          },
+          "symbol": {
+            "type": "string",
+            "title": "Symbol",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": ""
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency",
+            "default": ""
+          },
+          "occurred_at_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Occurred At Bj"
+          },
+          "month_bj": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Month Bj"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "default": "active"
+          },
+          "has_original_locator": {
+            "type": "boolean",
+            "title": "Has Original Locator",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "item_id",
+          "target_kind",
+          "target_id"
+        ],
+        "title": "ImportReceiptItem"
+      },
+      "ImportReceiptMonthCurrency": {
+        "properties": {
+          "month": {
+            "type": "string",
+            "title": "Month"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          }
+        },
+        "type": "object",
+        "required": [
+          "month",
+          "currency"
+        ],
+        "title": "ImportReceiptMonthCurrency"
+      },
+      "ImportReceiptResponse": {
+        "properties": {
+          "commit_group_id": {
+            "type": "string",
+            "title": "Commit Group Id"
+          },
+          "source_id": {
+            "type": "string",
+            "title": "Source Id"
+          },
+          "source_kind": {
+            "type": "string",
+            "title": "Source Kind",
+            "default": "file"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "account_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Name"
+          },
+          "account_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Currency"
+          },
+          "write_mode": {
+            "type": "string",
+            "enum": [
+              "record_only",
+              "position_action",
+              "ledger",
+              "manual_snapshot"
+            ],
+            "title": "Write Mode"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "committed",
+              "retracted"
+            ],
+            "title": "Status"
+          },
+          "is_retracted": {
+            "type": "boolean",
+            "title": "Is Retracted",
+            "default": false
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "retracted_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retracted At"
+          },
+          "parent_commit_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Commit Group Id"
+          },
+          "derived_snapshot_source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Derived Snapshot Source Id"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ImportReceiptCounts"
+          },
+          "currencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Currencies"
+          },
+          "affected_months": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Affected Months"
+          },
+          "month_currency_pairs": {
+            "items": {
+              "$ref": "#/components/schemas/ImportReceiptMonthCurrency"
+            },
+            "type": "array",
+            "title": "Month Currency Pairs"
+          },
+          "impact_explanation": {
+            "type": "string",
+            "title": "Impact Explanation"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ImportReceiptItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "actions": {
+            "$ref": "#/components/schemas/ImportReceiptActions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "commit_group_id",
+          "source_id",
+          "filename",
+          "write_mode",
+          "status",
+          "created_at",
+          "counts",
+          "impact_explanation",
+          "actions"
+        ],
+        "title": "ImportReceiptResponse"
       },
       "LedgerExclusionInput": {
         "properties": {

@@ -169,6 +169,9 @@ class AttributionData(BaseModel):
     unattributed_pnl: str | None = None
     reconcile_diff: str | None = None
     rounding_diff: str | None = None
+    asset_net_contribution: str | None = None
+    fee_attribution_version: int = 1
+    fee_attribution_status: str = 'verified'
     ranking_reliable: bool = False
     ranking_blocked_reason: str | None = None
     by_asset: list['ContributionItem'] = Field(default_factory=list)
@@ -183,6 +186,9 @@ class ContributionItem(BaseModel):
     kind: Literal['asset', 'market', 'cash', 'unattributed', 'residual']
     pnl: str
     display_pnl: str | None = None
+    fee_basis: str | None = None
+    embedded_cash_fee: str | None = None
+    separate_ledger_cash_fee: str | None = None
     evidence_id: str | None = None
 
 

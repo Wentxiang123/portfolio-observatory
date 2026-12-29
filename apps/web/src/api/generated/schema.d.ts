@@ -2479,6 +2479,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/agent/reviews/imports/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Api Agent Import Receipt */
+        get: operations["api_agent_import_receipt_api_agent_reviews_imports__group_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2598,6 +2615,18 @@ export interface components {
             reconcile_diff?: string | null;
             /** Rounding Diff */
             rounding_diff?: string | null;
+            /** Asset Net Contribution */
+            asset_net_contribution?: string | null;
+            /**
+             * Fee Attribution Version
+             * @default 1
+             */
+            fee_attribution_version: number;
+            /**
+             * Fee Attribution Status
+             * @default verified
+             */
+            fee_attribution_status: string;
             /**
              * Ranking Reliable
              * @default false
@@ -3779,6 +3808,12 @@ export interface components {
             pnl: string;
             /** Display Pnl */
             display_pnl?: string | null;
+            /** Fee Basis */
+            fee_basis?: string | null;
+            /** Embedded Cash Fee */
+            embedded_cash_fee?: string | null;
+            /** Separate Ledger Cash Fee */
+            separate_ledger_cash_fee?: string | null;
             /** Evidence Id */
             evidence_id?: string | null;
         };
@@ -4870,6 +4905,175 @@ export interface components {
              * @default
              */
             external_ref: string;
+        };
+        /** ImportReceiptActions */
+        ImportReceiptActions: {
+            /**
+             * Can View Trades
+             * @default false
+             */
+            can_view_trades: boolean;
+            /**
+             * Can View Portfolio
+             * @default false
+             */
+            can_view_portfolio: boolean;
+            /**
+             * Can Review Months
+             * @default false
+             */
+            can_review_months: boolean;
+            /**
+             * Can Open Original
+             * @default false
+             */
+            can_open_original: boolean;
+            /** Default Month */
+            default_month?: string | null;
+            /** Default Currency */
+            default_currency?: string | null;
+        };
+        /** ImportReceiptCounts */
+        ImportReceiptCounts: {
+            /**
+             * Written
+             * @default 0
+             */
+            written: number;
+            /**
+             * Record Only
+             * @default 0
+             */
+            record_only: number;
+            /**
+             * Skipped Exact
+             * @default 0
+             */
+            skipped_exact: number;
+            /**
+             * Excluded
+             * @default 0
+             */
+            excluded: number;
+            /**
+             * Unresolved
+             * @default 0
+             */
+            unresolved: number;
+            /**
+             * Verification
+             * @default 0
+             */
+            verification: number;
+            /**
+             * Total Source Rows
+             * @default 0
+             */
+            total_source_rows: number;
+        };
+        /** ImportReceiptItem */
+        ImportReceiptItem: {
+            /** Item Id */
+            item_id: string;
+            /** Source Row Id */
+            source_row_id?: string | null;
+            /** Target Kind */
+            target_kind: string;
+            /** Target Id */
+            target_id: string;
+            /**
+             * Symbol
+             * @default
+             */
+            symbol: string;
+            /**
+             * Kind
+             * @default
+             */
+            kind: string;
+            /**
+             * Currency
+             * @default
+             */
+            currency: string;
+            /** Occurred At Bj */
+            occurred_at_bj?: string | null;
+            /** Month Bj */
+            month_bj?: string | null;
+            /**
+             * Status
+             * @default active
+             */
+            status: string;
+            /**
+             * Has Original Locator
+             * @default false
+             */
+            has_original_locator: boolean;
+        };
+        /** ImportReceiptMonthCurrency */
+        ImportReceiptMonthCurrency: {
+            /** Month */
+            month: string;
+            /** Currency */
+            currency: string;
+        };
+        /** ImportReceiptResponse */
+        ImportReceiptResponse: {
+            /** Commit Group Id */
+            commit_group_id: string;
+            /** Source Id */
+            source_id: string;
+            /**
+             * Source Kind
+             * @default file
+             */
+            source_kind: string;
+            /** Filename */
+            filename: string;
+            /** Batch Id */
+            batch_id?: string | null;
+            /** Account Id */
+            account_id?: string | null;
+            /** Account Name */
+            account_name?: string | null;
+            /** Account Currency */
+            account_currency?: string | null;
+            /**
+             * Write Mode
+             * @enum {string}
+             */
+            write_mode: "record_only" | "position_action" | "ledger" | "manual_snapshot";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "committed" | "retracted";
+            /**
+             * Is Retracted
+             * @default false
+             */
+            is_retracted: boolean;
+            /** Created At */
+            created_at: string;
+            /** Retracted At */
+            retracted_at?: string | null;
+            /** Parent Commit Group Id */
+            parent_commit_group_id?: string | null;
+            /** Derived Snapshot Source Id */
+            derived_snapshot_source_id?: string | null;
+            counts: components["schemas"]["ImportReceiptCounts"];
+            /** Currencies */
+            currencies?: string[];
+            /** Affected Months */
+            affected_months?: string[];
+            /** Month Currency Pairs */
+            month_currency_pairs?: components["schemas"]["ImportReceiptMonthCurrency"][];
+            /** Impact Explanation */
+            impact_explanation: string;
+            /** Items */
+            items?: components["schemas"]["ImportReceiptItem"][];
+            actions: components["schemas"]["ImportReceiptActions"];
         };
         /** LedgerExclusionInput */
         LedgerExclusionInput: {
@@ -11614,6 +11818,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CryptoContextResponse"];
+                };
+            };
+        };
+    };
+    api_agent_import_receipt_api_agent_reviews_imports__group_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReceiptResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

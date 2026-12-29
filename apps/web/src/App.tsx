@@ -17,6 +17,7 @@ import {
   parseHashState,
   resolveAnalyticsTab,
   resolveNavRoute,
+  resolveReviewFocusParams,
   resolveRouteTitle,
   resolveSettingsTab,
   resolveTradesTab,
@@ -144,8 +145,11 @@ function App() {
   const tradesTab = resolveTradesTab(page, hashState.query)
   const settingsTab = resolveSettingsTab(hashState.query)
   const analyticsTab = resolveAnalyticsTab(hashState.query)
-  const reviewInitMonth = hashState.query.get('month')
-  const reviewInitCurrency = hashState.query.get('currency')
+  const reviewFocus = resolveReviewFocusParams(hashState.query)
+  const reviewInitMonth = reviewFocus.month
+  const reviewInitCurrency = reviewFocus.currency
+  const reviewFocusGroupId = reviewFocus.focusGroupId
+  const reviewFocusBatchId = reviewFocus.focusBatchId
   const tradeFilterStatus = hashState.query.get('status') || undefined
   const focusBatchId = hashState.query.get('batch_id') || null
   const focusSourceId = hashState.query.get('source_id') || null
@@ -1074,6 +1078,17 @@ function App() {
               onNotice={setNotice}
               onError={setError}
               onOpenPositions={(sym) => openPositions(sym)}
+              onOpenReviewMonth={(params) => {
+                const fg = params.focusGroupId || undefined
+                const fb = fg ? undefined : (params.focusBatchId || undefined)
+                navigate('analytics', {
+                  tab: 'review',
+                  month: params.month || undefined,
+                  currency: params.currency || undefined,
+                  focus_group_id: fg,
+                  focus_batch_id: fb,
+                })
+              }}
               onNavigateOverview={() => navigate('overview')}
               act={act}
               onRetractResetAudit={() => setAudit([])}
@@ -1118,10 +1133,25 @@ function App() {
               </div>
               {isAnalyticsReviewView ? (
                 <AnalyticsPeriodReview
+                  key={ownerKey}
                   ownerKey={ownerKey}
                   initialMonth={reviewInitMonth}
                   initialCurrency={reviewInitCurrency}
+                  focusGroupId={reviewFocusGroupId}
+                  focusBatchId={reviewFocusBatchId}
+                  onSyncReviewRoute={(params) => {
+                    const fg = params.focusGroupId || undefined
+                    const fb = fg ? undefined : (params.focusBatchId || undefined)
+                    navigate('analytics', {
+                      tab: 'review',
+                      month: params.month || undefined,
+                      currency: params.currency || undefined,
+                      focus_group_id: fg,
+                      focus_batch_id: fb,
+                    })
+                  }}
                   onOpenCalendar={() => navigate('calendar')}
+                  onOpenPositions={() => openPositions()}
                   onOpenImports={() => navigate('trades', { tab: 'imports' })}
                   onOpenManualQuote={() => setShowManualQuoteModal(true)}
                   onOpenInsights={(cur) => openInsights(cur)}

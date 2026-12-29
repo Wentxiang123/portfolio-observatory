@@ -39,6 +39,7 @@ type TradesCenterProps = {
   onNotice: (msg: string) => void
   onError: (msg: string) => void
   onOpenPositions: (symbol?: string) => void
+  onOpenReviewMonth?: (params: { month?: string; currency?: string; focusGroupId?: string; focusBatchId?: string }) => void
   onNavigateOverview: () => void
   act: (fn: () => Promise<void>) => Promise<void>
   onRetractResetAudit: () => void
@@ -65,6 +66,7 @@ export function TradesCenter({
   onNotice,
   onError,
   onOpenPositions,
+  onOpenReviewMonth,
   onNavigateOverview,
   act,
   onRetractResetAudit,
@@ -149,6 +151,8 @@ export function TradesCenter({
               onFocusSource={(sid) => onSelectTab('imports', { source_id: sid })}
               onClearFocusSource={() => onSelectTab('imports')}
               onInspectBatchTrades={(bid) => onSelectTab('records', { batch_id: bid })}
+              onOpenPositions={() => onOpenPositions()}
+              onOpenReviewMonth={(params) => onOpenReviewMonth?.(params)}
               onNotice={onNotice}
               onError={onError}
               onChanged={onReload}
@@ -162,6 +166,7 @@ export function TradesCenter({
               focusBatchId={focusBatchId}
               onClearFocusBatch={() => onSelectTab('imports')}
               onInspectBatchTrades={(bid) => onSelectTab('records', { batch_id: bid })}
+              onOpenReviewBatch={(params) => onOpenReviewMonth?.(params)}
               onChangePlatform={onChangePlatform}
               onChangeCurrency={onChangeCurrency}
               onUpload={onUpload}

@@ -47,6 +47,9 @@ _DAY_PROJECTION_FIELDS: tuple[str, ...] = (
     'unattributed_pnl',
     'calculation_version',
     'ledger_version',
+    'granularity',
+    'data_source',
+    'fee_attribution_version',
 )
 _COMPONENT_PROJECTION_FIELDS: tuple[str, ...] = (
     'trade_fees',
@@ -264,6 +267,11 @@ class FrozenAssetDayContrib:
     market: str
     pnl: str | None
     market_value: str | None
+    fee_basis: str | None = None
+    embedded_cash_fee: str | None = None
+    separate_ledger_cash_fee: str | None = None
+    fee_attribution_version: int | None = None
+    fee_evidence_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -456,6 +464,16 @@ def load_or_reuse_snapshot(
                             mkt = str(a.get('market') or 'UNKNOWN').strip().upper() or 'UNKNOWN'
                             pnl_s = _project_scalar(a.get('pnl'))
                             mv_s = _project_scalar(a.get('market_value') if 'market_value' in a else a.get('close_val'))
+                            fb_s = _project_scalar(a.get('fee_basis'))
+                            emb_s = _project_scalar(a.get('embedded_cash_fee'))
+                            sep_s = _project_scalar(a.get('separate_ledger_cash_fee'))
+                            fav_s = _parse_int_field(a.get('fee_attribution_version'))
+                            raw_ev_keys = a.get('fee_evidence_keys')
+                            ev_keys_t = (
+                                tuple(sorted({str(k).strip() for k in raw_ev_keys if str(k).strip()}))
+                                if isinstance(raw_ev_keys, (list, tuple))
+                                else ()
+                            )
                             items.append(
                                 FrozenAssetDayContrib(
                                     asset_key=akey or sym,
@@ -463,6 +481,11 @@ def load_or_reuse_snapshot(
                                     market=mkt,
                                     pnl=str(pnl_s) if pnl_s is not None else None,
                                     market_value=str(mv_s) if mv_s is not None else None,
+                                    fee_basis=str(fb_s).strip() if isinstance(fb_s, str) and fb_s.strip() else None,
+                                    embedded_cash_fee=str(emb_s) if emb_s is not None else None,
+                                    separate_ledger_cash_fee=str(sep_s) if sep_s is not None else None,
+                                    fee_attribution_version=fav_s,
+                                    fee_evidence_keys=ev_keys_t,
                                 )
                             )
                         if items:

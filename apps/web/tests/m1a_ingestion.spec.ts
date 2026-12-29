@@ -110,7 +110,13 @@ test('M1a IngestionWorkbench: bad file, draft cancel, dual-account bind, fee/tim
   await expect(dialog).toContainText('无法核验（缺少期初或期末余额')
   await expect(dialog.getByRole('button', { name: '确认提交' })).toBeEnabled()
 
-  // Commit!
+  // Fail only the receipt request. Retry must never issue a second commit.
+  let commits = 0
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().endsWith('/commit')) commits++
+  })
+  await page.route('**/api/agent/reviews/imports/*', (route) =>
+    route.fulfill({ status: 422, json: { detail: '回执读取失败' } }), { times: 1 })
   const commitRespPromise = page.waitForResponse(
     (r) => r.url().includes('/api/ingestion/sources/') && r.url().endsWith('/commit') && r.request().method() === 'POST',
   )
@@ -121,7 +127,32 @@ test('M1a IngestionWorkbench: bad file, draft cancel, dual-account bind, fee/tim
   expect(commitJson.committed_count).toBe(2)
   expect(commitJson.batch_id).toBeTruthy()
 
-  // Traceability: jumped to Trades view filtered by batch_id & /api/ingestion/trace/batch/{id} links back
+  // The receipt must stay open until the user explicitly chooses a destination.
+  expect(commitJson.commit_group_id).toBeTruthy()
+  const receiptPath = `/api/agent/reviews/imports/${encodeURIComponent(commitJson.commit_group_id)}`
+  const retry = dialog.getByRole('button', { name: '重试加载回执' })
+  await expect(retry).toBeVisible()
+  await retry.click()
+  const viewTrades = dialog.getByRole('button', { name: '查看本次交易' })
+  await expect(viewTrades).toBeVisible()
+  expect(commits).toBe(1)
+  await expect(page).toHaveURL(/#trades\?tab=imports/)
+  await expect(dialog).toContainText('仅记录')
+  const receipt = await page.request.get(receiptPath)
+  expect(receipt.status()).toBe(200)
+  expect(await receipt.json()).toMatchObject({
+    commit_group_id: commitJson.commit_group_id,
+    batch_id: commitJson.batch_id,
+    write_mode: 'record_only',
+    counts: { written: 0, record_only: 2 },
+    affected_months: ['2026-10'],
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(viewTrades).toBeVisible()
+  expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(2)
+  await viewTrades.click()
+  await expect(page).toHaveURL(new RegExp(`#trades\\?batch_id=${commitJson.batch_id}`))
+  await page.setViewportSize({ width: 1366, height: 900 })
   await expect(page.getByText('正在按导入批次筛选：')).toBeVisible()
   const traceRes = await page.request.get(`/api/ingestion/trace/batch/${encodeURIComponent(commitJson.batch_id)}`)
   expect(traceRes.ok()).toBeTruthy()
@@ -138,6 +169,9 @@ test('M1a IngestionWorkbench: bad file, draft cancel, dual-account bind, fee/tim
   await dialog.getByRole('button', { name: '撤销提交组' }).click()
   await expect(dialog).toBeHidden()
   await expect(committedRow).toContainText('已撤销')
+  const withdrawn = await page.request.get(receiptPath)
+  expect(withdrawn.status()).toBe(200)
+  expect(await withdrawn.json()).toMatchObject({ status: 'retracted', actions: { can_view_trades: false } })
 
   // Mobile 390px horizontal overflow check on workbench page
   await page.setViewportSize({ width: 390, height: 844 })
