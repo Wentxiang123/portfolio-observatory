@@ -98,7 +98,7 @@ def _archive_file_no_overwrite(
         raise CommitConflictError('归档凭证路径无效。')
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = dest.parent / f'.tmp_arc_{uid()}_{dest.name}'
+    tmp_path = dest.parent / f'.ta_{uid().replace("-", "")[:12]}.tmp'
     try:
         with tmp_path.open('wb') as f:
             f.write(data)

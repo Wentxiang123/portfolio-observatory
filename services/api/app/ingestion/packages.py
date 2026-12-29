@@ -62,7 +62,7 @@ def _write_verified_file_atomic(target_dir: Path, storage_key: str, blob: bytes,
         raise L0Error('附件存储路径无效。', code='l0_bad_storage_path')
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = dest.parent / f'.tmp_{uid()}_{dest.name}'
+    tmp_path = dest.parent / f'.t_{uid().replace("-", "")[:12]}.tmp'
     try:
         with tmp_path.open('wb') as f:
             f.write(blob)
