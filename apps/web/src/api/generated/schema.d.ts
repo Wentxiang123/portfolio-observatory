@@ -1608,6 +1608,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/analytics/data-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analytics Data Health
+         * @description Data Health & Todo Center: per-account statement verification, mapping gaps,
+         *     missing price ranges, and actionable remediation items (read-only).
+         */
+        get: operations["analytics_data_health_api_analytics_data_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/portfolio/live-pnl/subportfolio": {
         parameters: {
             query?: never;
@@ -2719,6 +2740,28 @@ export interface components {
             /** Mode */
             mode: string;
         };
+        /** BackfillActionItem */
+        BackfillActionItem: {
+            /** Issue Type */
+            issue_type: string;
+            /** Title */
+            title: string;
+            /** Date From */
+            date_from?: string | null;
+            /** Date To */
+            date_to?: string | null;
+            /**
+             * Day Count
+             * @default 0
+             */
+            day_count: number;
+            /** Symbols */
+            symbols?: string[];
+            /** Action Kind */
+            action_kind: string;
+            /** Action Label */
+            action_label: string;
+        };
         /** BackfillDraftClue */
         BackfillDraftClue: {
             /** Source Id */
@@ -2965,6 +3008,34 @@ export interface components {
             overlap_diffs?: components["schemas"]["BackfillOverlapDiff"][];
             /** Fx Warnings */
             fx_warnings?: string[];
+            /**
+             * Mapping Digest
+             * @default
+             */
+            mapping_digest: string;
+            /** Symbol Diagnostics */
+            symbol_diagnostics?: components["schemas"]["BackfillSymbolDiagnostic"][];
+            /** Action Items */
+            action_items?: components["schemas"]["BackfillActionItem"][];
+        };
+        /** BackfillSymbolDiagnostic */
+        BackfillSymbolDiagnostic: {
+            /** Symbol */
+            symbol: string;
+            /** Canonical Symbol */
+            canonical_symbol: string;
+            /** Market */
+            market: string;
+            /** Currency */
+            currency: string;
+            /** Provider Symbol */
+            provider_symbol?: string | null;
+            /** Mapping Status */
+            mapping_status: string;
+            /** Status */
+            status: string;
+            /** Account Names */
+            account_names?: string[];
         };
         /** BackfillTrialProblemDay */
         BackfillTrialProblemDay: {
@@ -4065,6 +4136,117 @@ export interface components {
             reasons?: string[];
             /** Missing Symbols */
             missing_symbols?: string[];
+        };
+        /** DataHealthAccountRow */
+        DataHealthAccountRow: {
+            /** Account Id */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Platform */
+            platform: string;
+            /** Currency */
+            currency: string;
+            /** Statement Verified Until */
+            statement_verified_until?: string | null;
+            /**
+             * Statement Period Status
+             * @enum {string}
+             */
+            statement_period_status: "verified" | "partial" | "unknown" | "manual_only";
+            /**
+             * Price Coverage Status
+             * @enum {string}
+             */
+            price_coverage_status: "complete" | "partial" | "missing" | "pending_today" | "empty" | "liquidated" | "unknown";
+            /**
+             * Price Covered Days
+             * @default 0
+             */
+            price_covered_days: number;
+            /**
+             * Price Expected Days
+             * @default 0
+             */
+            price_expected_days: number;
+            /** Missing Price Symbols */
+            missing_price_symbols?: string[];
+            /** Unmapped Symbols */
+            unmapped_symbols?: string[];
+            /** Affected Metrics */
+            affected_metrics?: string[];
+            /** Issues */
+            issues?: components["schemas"]["DataHealthIssue"][];
+            /** Actions */
+            actions?: components["schemas"]["DataHealthAction"][];
+        };
+        /** DataHealthAction */
+        DataHealthAction: {
+            /** Action Kind */
+            action_kind: string;
+            /** Label */
+            label: string;
+            /** Currency */
+            currency?: string | null;
+            /** Symbol */
+            symbol?: string | null;
+            /** Target Date */
+            target_date?: string | null;
+            /** Target Month */
+            target_month?: string | null;
+            /** Date From */
+            date_from?: string | null;
+            /** Date To */
+            date_to?: string | null;
+        };
+        /** DataHealthIssue */
+        DataHealthIssue: {
+            /** Code */
+            code: string;
+            /**
+             * Severity
+             * @default warn
+             * @enum {string}
+             */
+            severity: "info" | "warn" | "error";
+            /** Title */
+            title: string;
+            /** Detail */
+            detail: string;
+            /** Date From */
+            date_from?: string | null;
+            /** Date To */
+            date_to?: string | null;
+            /**
+             * Day Count
+             * @default 0
+             */
+            day_count: number;
+            /** Symbols */
+            symbols?: string[];
+        };
+        /** DataHealthResponse */
+        DataHealthResponse: {
+            /** Currency */
+            currency: string;
+            /** From */
+            from: string;
+            /** To */
+            to: string;
+            /** Today Bj */
+            today_bj: string;
+            /** Yesterday Bj */
+            yesterday_bj: string;
+            /** Fetched At */
+            fetched_at: string;
+            /** Mapping Digest */
+            mapping_digest: string;
+            /** Rows */
+            rows?: components["schemas"]["DataHealthAccountRow"][];
+            /** Portfolio Issues */
+            portfolio_issues?: components["schemas"]["DataHealthIssue"][];
+            /** Action Items */
+            action_items?: components["schemas"]["BackfillActionItem"][];
         };
         /** DcaConfirmInput */
         DcaConfirmInput: {
@@ -10482,6 +10664,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolatilityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    analytics_data_health_api_analytics_data_health_get: {
+        parameters: {
+            query: {
+                currency: string;
+                from?: string | null;
+                to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataHealthResponse"];
                 };
             };
             /** @description Validation Error */

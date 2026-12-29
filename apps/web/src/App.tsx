@@ -1155,6 +1155,7 @@ function App() {
                   onOpenNews={() => navigate('news')}
                   onOpenImports={() => navigate('trades', { tab: 'imports' })}
                   onOpenManualQuote={() => setShowManualQuoteModal(true)}
+                  onOpenMarketSettings={() => navigate('settings', { tab: 'diagnostics' })}
                   onOpenInsights={(cur) => openInsights(cur)}
                   onOpenTradeFilter={(params) => navigate('trades', params)}
                 />

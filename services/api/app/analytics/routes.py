@@ -16,6 +16,7 @@ from ..research_jobs import (
 )
 from ..research_profiles import require_active_owner
 from .backfill import preview_backfill
+from .data_health import build_data_health
 from .lookthrough import (
     delete_private_constituents,
     import_private_constituents,
@@ -49,6 +50,7 @@ from .schemas import (
     ConstituentImportResponse,
     ConstituentListResponse,
     CoverageResponse,
+    DataHealthResponse,
     EvidenceMetricFilter,
     EvidenceResponse,
     LookthroughQueryParams,
@@ -386,3 +388,29 @@ def analytics_volatility(
         raise
     except Exception:
         raise HTTPException(status_code=500, detail='波动背景计算暂时不可用，请稍后重试。') from None
+
+
+@router.get('/data-health', response_model=DataHealthResponse)
+def analytics_data_health(
+    request: Request,
+    currency: str = Query(...),
+    date_from: str | None = Query(default=None, alias='from'),
+    date_to: str | None = Query(default=None, alias='to'),
+) -> DataHealthResponse:
+    """Data Health & Todo Center: per-account statement verification, mapping gaps,
+    missing price ranges, and actionable remediation items (read-only)."""
+    owner = require_active_owner()
+    try:
+        from datetime import date as _date
+
+        d_from = _date.fromisoformat(date_from) if date_from else None
+        d_to = _date.fromisoformat(date_to) if date_to else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail='日期格式须为 YYYY-MM-DD。') from None
+    try:
+        payload = build_data_health(owner, currency=currency, date_from=d_from, date_to=d_to)
+        return DataHealthResponse.model_validate(payload)
+    except (HTTPException, OperationalError, SATimeoutError):
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail='数据健康诊断暂时不可用，请稍后重试。') from None

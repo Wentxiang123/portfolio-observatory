@@ -32,6 +32,7 @@ from ..manual_holdings import decimal_text, parse_unassigned_currency
 from ..position_events import load_dca_execs, load_position_actions
 from ..v3_models import DailyPnlRow
 from . import price_evidence as pe
+from . import symbol_mapping as sm
 from .schemas import CALCULATION_VERSION
 from .snapshot import _compute_manual_revision_readonly, run_readonly_analytics_session
 
@@ -227,6 +228,11 @@ def compute_target_evidence_version(
             ]
             hasher.update(json.dumps(norm, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
             hasher.update(b'\n')
+
+    # Step 08.1: bind actual symbol mappings relevant to `[date_from, date_to]` so mapping changes
+    # on active/opening assets invalidate old tokens, while unrelated liquidated assets do NOT!
+    mapping_digest = compute_scope_mapping_digest_for_range(session, owner, cur, date_to, date_from=date_from)
+    hasher.update(f'mapping_digest:{mapping_digest}\n'.encode('utf-8'))
 
     return f'ev:{hasher.hexdigest()[:32]}'
 
@@ -869,6 +875,11 @@ class _AssetSpec:
     asset_type: str
     currency: str
     source: str  # 'ledger' | 'manual'
+    mapping_status: str = 'default'  # confirmed | default | ambiguous | missing
+    mapping_source: str = 'default_symbol'
+    raw_symbols: set[str] = field(default_factory=set)
+    account_ids: set[str] = field(default_factory=set)
+    legacy_bar_symbols: set[str] = field(default_factory=set)
 
 
 def _build_asset_key(asset_type: str, market: str, currency: str, symbol: str) -> str:
@@ -876,13 +887,20 @@ def _build_asset_key(asset_type: str, market: str, currency: str, symbol: str) -
     return f'{at}:{market}:{currency}:{symbol}'
 
 
-def _discover_owner_currency_assets(
+def _discover_owner_currency_assets_detailed(
     session,
     owner: str,
     currency: str,
     date_to: date,
-) -> tuple[dict[str, _AssetSpec], list[db.Event], list[dict[str, Any]], list[db.ManualSnapshot]]:
-    """Discover ALL assets (including liquidated symbols & mid-period accounts) for `(owner, currency)`."""
+) -> tuple[
+    dict[str, _AssetSpec],
+    list[db.Event],
+    list[dict[str, Any]],
+    list[db.ManualSnapshot],
+    list[sm.ResolvedSymbolMapping],
+    dict[tuple[str | None, str], str],
+]:
+    """Discover ALL assets for `(owner, currency)`, resolving per-account Instrument mappings FIRST."""
     cur = currency.strip().upper()
     day_end_utc = datetime.combine(date_to + timedelta(days=1), time(0, 0), tzinfo=BJ_TZ).astimezone(timezone.utc)
 
@@ -890,6 +908,8 @@ def _discover_owner_currency_assets(
         a.id: a
         for a in session.scalars(select(db.Account).where(db.Account.owner_id == owner)).all()
     }
+    mapping_index = sm.load_owner_symbol_mapping_index(session, owner)
+
     events = list(
         session.scalars(
             select(db.Event)
@@ -909,7 +929,6 @@ def _discover_owner_currency_assets(
         and not act.get('record_only')
         and str(act.get('currency') or '').upper() == cur
     ]
-    # Deduplicate executed DCA against pos_actions by action_id
     seen_action_ids = {str(a.get('id') or '') for a in actions if a.get('id')}
     for de in load_dca_execs(session, owner):
         if str(de.get('currency') or '').upper() != cur:
@@ -923,6 +942,7 @@ def _discover_owner_currency_assets(
             continue
         actions.append({
             'id': f'dca:{de.get("id") or ""}',
+            'account_id': de.get('account_id'),
             'action_type': 'buy_external',
             'symbol': de.get('symbol'),
             'currency': cur,
@@ -954,6 +974,44 @@ def _discover_owner_currency_assets(
         )
 
     specs: dict[str, _AssetSpec] = {}
+    resolved_mappings: list[sm.ResolvedSymbolMapping] = []
+    akey_by_acct_sym: dict[tuple[str | None, str], str] = {}
+
+    def _register_spec(res: sm.ResolvedSymbolMapping, *, source: str) -> str:
+        resolved_mappings.append(res)
+        akey = _build_asset_key(res.asset_type, res.market, res.currency, res.canonical_symbol)
+        existing = specs.get(akey)
+        if existing is None:
+            specs[akey] = _AssetSpec(
+                asset_key=akey,
+                symbol=res.canonical_symbol,
+                market=res.market,
+                market_symbol=res.provider_symbol or '',
+                asset_type=res.asset_type,
+                currency=res.currency,
+                source=source,
+                mapping_status=res.mapping_status,
+                mapping_source=res.mapping_source,
+                raw_symbols={res.raw_symbol},
+                account_ids={res.account_id} if res.account_id else set(),
+                legacy_bar_symbols=set(res.legacy_bar_symbols),
+            )
+        else:
+            existing.raw_symbols.add(res.raw_symbol)
+            if res.account_id:
+                existing.account_ids.add(res.account_id)
+            existing.legacy_bar_symbols.update(res.legacy_bar_symbols)
+            if existing.source == 'manual' and source == 'ledger':
+                existing.source = 'ledger'
+            if res.mapping_status == 'confirmed' and existing.mapping_status != 'confirmed':
+                existing.mapping_status = 'confirmed'
+                existing.mapping_source = res.mapping_source
+                if res.provider_symbol:
+                    existing.market_symbol = res.provider_symbol
+        akey_by_acct_sym[(res.account_id, res.raw_symbol)] = akey
+        akey_by_acct_sym.setdefault((None, res.raw_symbol), akey)
+        return akey
+
     for ev in events:
         sym = str(ev.symbol or '').strip().upper()
         if not sym or sym == cur or ev.kind not in {'OPENING', 'BUY', 'SELL', 'TRANSFER_IN', 'TRANSFER_OUT'}:
@@ -963,69 +1021,304 @@ def _discover_owner_currency_assets(
         atype = 'crypto' if (plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}) else (
             'fund' if plat in {'ALIPAY', '支付宝', '天天基金'} else 'stock'
         )
-        mkt = pe.normalize_market_code(None, cur, atype)
-        msym = f'{sym}-{cur}' if (mkt == 'CRYPTO' and '-' not in sym) else sym
-        akey = _build_asset_key(atype, mkt, cur, sym)
-        specs.setdefault(
-            akey,
-            _AssetSpec(
-                asset_key=akey,
-                symbol=sym,
-                market=mkt,
-                market_symbol=msym,
-                asset_type=atype,
-                currency=cur,
-                source='ledger',
-            ),
+        res = mapping_index.resolve(
+            account_id=ev.account_id,
+            raw_symbol=sym,
+            currency=cur,
+            market_hint=None,
+            asset_type_hint=atype,
         )
+        _register_spec(res, source='ledger')
 
     for act in actions:
         sym = str(act.get('symbol') or '').strip().upper()
         if not sym or sym == cur:
             continue
         atype = str(act.get('asset_type') or 'stock').lower()
-        mkt = pe.normalize_market_code(act.get('market'), cur, atype)
-        msym = str(act.get('market_symbol') or sym).strip().upper()
-        if mkt == 'CRYPTO' and '-' not in msym:
-            msym = f'{msym}-{cur}'
-        akey = _build_asset_key(atype, mkt, cur, sym)
-        specs.setdefault(
-            akey,
-            _AssetSpec(
-                asset_key=akey,
-                symbol=sym,
-                market=mkt,
-                market_symbol=msym,
-                asset_type=atype,
-                currency=cur,
-                source='ledger',
-            ),
+        act_aid = str(act.get('account_id') or '').strip() or None
+        res = mapping_index.resolve(
+            account_id=act_aid,
+            raw_symbol=sym,
+            currency=cur,
+            market_hint=act.get('market'),
+            asset_type_hint=atype,
+            explicit_market_symbol=act.get('market_symbol'),
         )
+        _register_spec(res, source='ledger')
 
     for ms in manual_snaps:
         sym = str(ms.symbol or '').strip().upper()
         if not sym or sym == cur:
             continue
         atype = str(ms.asset_type or 'stock').lower()
-        mkt = pe.normalize_market_code(ms.market, cur, atype)
-        msym = str(ms.market_symbol or sym).strip().upper()
-        if mkt == 'CRYPTO' and '-' not in msym:
-            msym = f'{msym}-{cur}'
-        akey = _build_asset_key(atype, mkt, cur, sym)
-        specs.setdefault(
-            akey,
-            _AssetSpec(
-                asset_key=akey,
-                symbol=sym,
-                market=mkt,
-                market_symbol=msym,
-                asset_type=atype,
-                currency=cur,
-                source='manual',
-            ),
+        res = mapping_index.resolve(
+            account_id=ms.account_id,
+            raw_symbol=sym,
+            currency=cur,
+            market_hint=ms.market,
+            asset_type_hint=atype,
+            explicit_market_symbol=ms.market_symbol,
         )
+        _register_spec(res, source='manual')
 
+    return specs, events, actions, manual_snaps, resolved_mappings, akey_by_acct_sym
+
+
+def _discover_owner_currency_assets(
+    session,
+    owner: str,
+    currency: str,
+    date_to: date,
+) -> tuple[dict[str, _AssetSpec], list[db.Event], list[dict[str, Any]], list[db.ManualSnapshot]]:
+    """Backwards-compatible 4-tuple wrapper around `_discover_owner_currency_assets_detailed`."""
+    specs, events, actions, manual_snaps, _mappings, _lookup = _discover_owner_currency_assets_detailed(
+        session, owner, currency, date_to
+    )
     return specs, events, actions, manual_snaps
+
+
+def _active_acct_symbols_in_range(
+    events: list[db.Event],
+    actions: list[dict[str, Any]],
+    manual_snaps: list[db.ManualSnapshot],
+    currency: str,
+    date_from: date,
+    date_to: date,
+) -> set[tuple[str | None, str]]:
+    """Return `(account_id, raw_symbol)` pairs that either have non-zero opening balance at `date_from`
+    OR have any event / action / manual snapshot activity inside `[date_from, date_to]`."""
+    cur = currency.strip().upper()
+    bal_before: dict[tuple[str | None, str], Decimal] = defaultdict(lambda: Decimal(0))
+    active_in_win: set[tuple[str | None, str]] = set()
+    eps = Decimal('0.00000001')
+
+    for ev in events:
+        sym = str(ev.symbol or '').strip().upper()
+        if not sym or sym == cur:
+            continue
+        d_bj = ev.occurred_at.astimezone(BJ_TZ).date()
+        if d_bj > date_to:
+            continue
+        key = (ev.account_id, sym)
+        if d_bj >= date_from:
+            active_in_win.add(key)
+        else:
+            qty = _to_dec(ev.quantity) or Decimal(0)
+            k = str(ev.kind or '').upper()
+            if k in {'OPENING', 'BUY', 'TRANSFER_IN'}:
+                bal_before[key] += qty
+            elif k in {'SELL', 'TRANSFER_OUT'}:
+                bal_before[key] = max(Decimal(0), bal_before[key] - qty)
+
+    for act in actions:
+        sym = str(act.get('symbol') or '').strip().upper()
+        if not sym or sym == cur:
+            continue
+        dt = _parse_iso_bj(act.get('occurred_at') or act.get('created_at'))
+        if dt is None:
+            continue
+        d_bj = dt.date()
+        if d_bj > date_to:
+            continue
+        aid = str(act.get('account_id') or '').strip() or None
+        key = (aid, sym)
+        if d_bj >= date_from:
+            active_in_win.add(key)
+        else:
+            qty = _to_dec(act.get('quantity')) or Decimal(0)
+            at = str(act.get('action_type') or act.get('kind') or '').strip().lower()
+            if at in {'buy', 'buy_external', 'buy_cash'}:
+                bal_before[key] += qty
+            elif at in {'sell', 'sell_cash', 'sell_withdraw'}:
+                bal_before[key] = max(Decimal(0), bal_before[key] - qty)
+
+    # Track latest manual snapshot before date_from per (account_id, symbol)
+    latest_ms_before: dict[tuple[str | None, str], tuple[date, Decimal]] = {}
+    for ms in manual_snaps:
+        sym = str(ms.symbol or '').strip().upper()
+        if not sym or sym == cur:
+            continue
+        d_bj = ms.as_of.astimezone(BJ_TZ).date()
+        if d_bj > date_to:
+            continue
+        key = (ms.account_id, sym)
+        if d_bj >= date_from:
+            active_in_win.add(key)
+        else:
+            q_ms = _to_dec(ms.quantity)
+            v_ms = _to_dec(ms.value)
+            eff_q = q_ms if q_ms is not None else (Decimal(1) if (v_ms is not None and v_ms > 0) else Decimal(0))
+            prev = latest_ms_before.get(key)
+            if prev is None or d_bj >= prev[0]:
+                latest_ms_before[key] = (d_bj, eff_q)
+
+    for key, (_d, q_val) in latest_ms_before.items():
+        if q_val > eps:
+            bal_before[key] = max(bal_before[key], q_val)
+
+    for key, q_val in bal_before.items():
+        if q_val > eps:
+            active_in_win.add(key)
+    return active_in_win
+
+
+def filter_specs_for_range(
+    specs: dict[str, _AssetSpec],
+    events: list[db.Event],
+    actions: list[dict[str, Any]],
+    manual_snaps: list[db.ManualSnapshot],
+    akey_by_acct_sym: dict[tuple[str | None, str], str],
+    currency: str,
+    date_from: date,
+    date_to: date,
+) -> dict[str, _AssetSpec]:
+    """Filter discovered asset specs strictly to assets with non-zero opening balance at `date_from`
+    OR activity inside `[date_from, date_to]` (excludes pre-window liquidated irrelevant assets)."""
+    active_keys = _active_acct_symbols_in_range(events, actions, manual_snaps, currency, date_from, date_to)
+    active_akeys: set[str] = set()
+    for acct_sym in active_keys:
+        ak = akey_by_acct_sym.get(acct_sym) or akey_by_acct_sym.get((None, acct_sym[1]))
+        if ak:
+            active_akeys.add(ak)
+    return {ak: sp for ak, sp in specs.items() if ak in active_akeys}
+
+
+def compute_scope_mapping_digest_for_range(
+    session,
+    owner: str,
+    currency: str,
+    date_to: date,
+    *,
+    date_from: date | None = None,
+) -> str:
+    """Compute the deterministic symbol mapping digest ONLY for assets relevant to `[date_from, date_to]`.
+
+    Excludes symbols that were already liquidated before `date_from` with zero opening balance
+    and zero activity inside `[date_from, date_to]`.
+    """
+    _specs, evs, acts, ms_rows, resolved_mappings, _lookup = _discover_owner_currency_assets_detailed(
+        session, owner, currency, date_to
+    )
+    if date_from is not None:
+        active_keys = _active_acct_symbols_in_range(evs, acts, ms_rows, currency, date_from, date_to)
+        filtered = [
+            rm for rm in resolved_mappings
+            if (rm.account_id, rm.raw_symbol) in active_keys
+        ]
+        return sm.compute_scope_mapping_digest(filtered)
+    return sm.compute_scope_mapping_digest(resolved_mappings)
+
+
+def ensure_price_evidence_with_reports(
+    specs: dict[str, _AssetSpec],
+    date_from: date,
+    date_to: date,
+    *,
+    fetch_bars_fn: Callable[[_AssetSpec, date, date], list[pe.PriceBarRecord]] | None = None,
+) -> tuple[list[pe.PriceBarRecord], list[str], list[dict[str, Any]]]:
+    """Fetch missing daily price evidence per symbol without one failure swallowing other symbols' bars."""
+    from ..outbound_http import OutboundHttpError
+
+    fetched: list[pe.PriceBarRecord] = []
+    warnings: list[str] = []
+    symbol_reports: list[dict[str, Any]] = []
+    seen_fetch_keys: set[tuple[str, str, str]] = set()
+
+    for spec in specs.values():
+        raw_display = sorted(spec.raw_symbols)[0] if spec.raw_symbols else spec.symbol
+        acct_ids_sorted = sorted(spec.account_ids)
+
+        if spec.mapping_status in {'ambiguous', 'missing'} or not spec.market_symbol:
+            msg = f'标的 {raw_display}（{spec.market}/{spec.currency}）缺少唯一确认的行情代码映射，已跳过抓取并保留缺口。'
+            warnings.append(msg)
+            symbol_reports.append({
+                'symbol': raw_display,
+                'canonical_symbol': spec.symbol,
+                'market': spec.market,
+                'currency': spec.currency,
+                'provider_symbol': None,
+                'mapping_status': spec.mapping_status,
+                'account_ids': acct_ids_sorted,
+                'status': 'missing_mapping',
+                'bars_fetched': 0,
+                'error': msg,
+            })
+            continue
+
+        # Merge requests ONLY when (market, provider_symbol, currency) all match!
+        fk = (spec.market, spec.market_symbol, spec.currency)
+        if fk in seen_fetch_keys:
+            continue
+        seen_fetch_keys.add(fk)
+
+        try:
+            bars: list[pe.PriceBarRecord] = []
+            if fetch_bars_fn is not None:
+                bars = list(fetch_bars_fn(spec, date_from, date_to) or [])
+            elif spec.market == 'FUND_CN':
+                bars, w = pe.fetch_eastmoney_fund_nav_bars(spec.market_symbol, date_from=date_from, date_to=date_to)
+                warnings.extend(w)
+            elif spec.market == 'CRYPTO':
+                bars, w = pe.fetch_okx_daily_bars(
+                    spec.market_symbol,
+                    date_from=date_from,
+                    date_to=date_to,
+                    currency=spec.currency,
+                )
+                warnings.extend(w)
+            else:
+                bars = pe.fetch_yahoo_daily_bars(
+                    spec.market_symbol,
+                    market=spec.market,
+                    date_from=date_from,
+                    date_to=date_to,
+                    currency=spec.currency,
+                )
+            fetched.extend(bars)
+            symbol_reports.append({
+                'symbol': raw_display,
+                'canonical_symbol': spec.symbol,
+                'market': spec.market,
+                'currency': spec.currency,
+                'provider_symbol': spec.market_symbol,
+                'mapping_status': spec.mapping_status,
+                'account_ids': acct_ids_sorted,
+                'status': 'ok' if bars else 'missing_price',
+                'bars_fetched': len(bars),
+                'error': '' if bars else f'未获取到 {spec.market_symbol} 在 {date_from.isoformat()}~{date_to.isoformat()} 的历史行情。',
+            })
+        except OutboundHttpError as exc:
+            err_msg = str(exc.safe_message or exc.kind or '上游请求受限')[:180]
+            warnings.append(f'{spec.market_symbol} 上游行情失败：{err_msg}')
+            symbol_reports.append({
+                'symbol': raw_display,
+                'canonical_symbol': spec.symbol,
+                'market': spec.market,
+                'currency': spec.currency,
+                'provider_symbol': spec.market_symbol,
+                'mapping_status': spec.mapping_status,
+                'account_ids': acct_ids_sorted,
+                'status': 'upstream_failed',
+                'bars_fetched': 0,
+                'error': err_msg,
+            })
+        except Exception as exc:
+            err_msg = f'{type(exc).__name__}: {str(exc)[:120]}'
+            warnings.append(f'{spec.market_symbol} 上游行情失败：{err_msg}')
+            symbol_reports.append({
+                'symbol': raw_display,
+                'canonical_symbol': spec.symbol,
+                'market': spec.market,
+                'currency': spec.currency,
+                'provider_symbol': spec.market_symbol,
+                'mapping_status': spec.mapping_status,
+                'account_ids': acct_ids_sorted,
+                'status': 'upstream_failed',
+                'bars_fetched': 0,
+                'error': err_msg,
+            })
+
+    return fetched, warnings, symbol_reports
 
 
 def ensure_price_evidence_for_assets(
@@ -1036,43 +1329,9 @@ def ensure_price_evidence_for_assets(
     fetch_bars_fn: Callable[[_AssetSpec, date, date], list[pe.PriceBarRecord]] | None = None,
 ) -> tuple[list[pe.PriceBarRecord], list[str]]:
     """Fetch missing daily price evidence strictly outside DB transactions."""
-    fetched: list[pe.PriceBarRecord] = []
-    warnings: list[str] = []
-    seen_fetch_keys: set[tuple[str, str]] = set()
-
-    for spec in specs.values():
-        fk = (spec.market, spec.market_symbol)
-        if fk in seen_fetch_keys:
-            continue
-        seen_fetch_keys.add(fk)
-
-        if fetch_bars_fn is not None:
-            fetched.extend(fetch_bars_fn(spec, date_from, date_to))
-            continue
-
-        if spec.market == 'FUND_CN':
-            bars, w = pe.fetch_eastmoney_fund_nav_bars(spec.market_symbol, date_from=date_from, date_to=date_to)
-            fetched.extend(bars)
-            warnings.extend(w)
-        elif spec.market == 'CRYPTO':
-            bars, w = pe.fetch_okx_daily_bars(
-                spec.market_symbol,
-                date_from=date_from,
-                date_to=date_to,
-                currency=spec.currency,
-            )
-            fetched.extend(bars)
-            warnings.extend(w)
-        else:
-            bars = pe.fetch_yahoo_daily_bars(
-                spec.market_symbol,
-                market=spec.market,
-                date_from=date_from,
-                date_to=date_to,
-                currency=spec.currency,
-            )
-            fetched.extend(bars)
-
+    fetched, warnings, _reports = ensure_price_evidence_with_reports(
+        specs, date_from, date_to, fetch_bars_fn=fetch_bars_fn
+    )
     return fetched, warnings
 
 
@@ -1108,42 +1367,41 @@ def replay_daily_close_range(
             'fx_warnings': [],
         }
 
-    specs, events, actions, manual_snaps = _discover_owner_currency_assets(session, owner, cur, date_to)
+    specs, events, actions, manual_snaps, _resolved_mappings, akey_by_acct_sym = _discover_owner_currency_assets_detailed(
+        session, owner, cur, date_to
+    )
 
-    # Load persisted price bars per asset from `historical_price_bars`, overlaid with any in-memory fetched bars
+    def _resolve_akey(account_id: str | None, sym: str) -> str | None:
+        s_u = str(sym or '').strip().upper()
+        aid = str(account_id or '').strip() or None
+        return akey_by_acct_sym.get((aid, s_u)) or akey_by_acct_sym.get((None, s_u))
+
+    # Build traceable (account_id, raw_symbol) pairs per asset_key (additive for 08.2 mapping_review_needed, B3-compatible)
+    acct_raw_pairs_by_akey: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for (p_aid, p_raw), p_akey in sorted(akey_by_acct_sym.items(), key=lambda kv: (kv[0][0] or '', kv[0][1])):
+        if p_aid:
+            acct_raw_pairs_by_akey[p_akey].append({'account_id': p_aid, 'raw_symbol': p_raw})
+
+    # Load persisted price bars per asset with legacy bar-key compatibility (no double-counting!)
     extra_by_mkt_sym: dict[tuple[str, str], list[pe.PriceBarRecord]] = defaultdict(list)
     for b in extra_bars or ():
         extra_by_mkt_sym[(pe.normalize_market_code(b.market), b.symbol.strip().upper())].append(b)
 
     bars_by_akey: dict[str, dict[date, db.HistoricalPriceBar]] = {}
     for akey, spec in specs.items():
-        loaded = pe.load_best_price_bars_by_bj_day(
-            session, spec.market, spec.market_symbol, first_verifiable, date_to
-        )
-        for eb in extra_by_mkt_sym.get((spec.market, spec.market_symbol), ()):
-            synth = db.HistoricalPriceBar(
-                market=eb.market,
-                symbol=eb.symbol,
-                trading_date=eb.trading_date,
-                business_date_bj=eb.business_date_bj,
-                price_basis=eb.price_basis,
-                source=eb.source,
-                version=eb.version,
-                close_price=eb.close_price,
-                currency=eb.currency,
-                split_numerator=eb.split_numerator,
-                split_denominator=eb.split_denominator,
-                cash_dividend=eb.cash_dividend,
-                is_official=eb.is_official,
-                is_estimated=eb.is_estimated,
-                available_at=eb.available_at,
-                fetched_at=db.now(),
-                payload=dict(eb.payload or {}),
+        if spec.mapping_status in {'ambiguous', 'missing'} or not spec.market_symbol:
+            bars_by_akey[akey] = {}
+        else:
+            bars_by_akey[akey] = sm.load_bars_for_mapping(
+                session,
+                market=spec.market,
+                provider_symbol=spec.market_symbol,
+                legacy_bar_symbols=spec.legacy_bar_symbols,
+                currency=cur,
+                date_from=first_verifiable,
+                date_to=date_to,
+                extra_by_mkt_sym=extra_by_mkt_sym,
             )
-            prev = loaded.get(eb.business_date_bj)
-            if prev is None or pe._bar_priority(synth) >= pe._bar_priority(prev):
-                loaded[eb.business_date_bj] = synth
-        bars_by_akey[akey] = loaded
 
     # Index events & actions by Beijing date
     events_by_day: dict[date, list[db.Event]] = defaultdict(list)
@@ -1157,17 +1415,13 @@ def replay_daily_close_range(
         if dt is not None:
             actions_by_day[dt.date()].append(act)
 
-    # Index manual snapshots per asset_key sorted by as_of BJ date
+    # Index manual snapshots per resolved asset_key sorted by as_of BJ date
     manual_by_akey: dict[str, list[tuple[date, db.ManualSnapshot]]] = defaultdict(list)
     for ms in manual_snaps:
         sym = str(ms.symbol or '').strip().upper()
-        atype = str(ms.asset_type or 'stock').lower()
-        mkt = pe.normalize_market_code(ms.market, cur, atype)
-        akey = _build_asset_key(atype, mkt, cur, sym)
-        manual_by_akey[akey].append((ms.as_of.astimezone(BJ_TZ).date(), ms))
-
-    # Map symbol -> canonical asset_key for quick lookup
-    akey_by_sym: dict[str, str] = {spec.symbol: akey for akey, spec in specs.items()}
+        ak = _resolve_akey(ms.account_id, sym)
+        if ak:
+            manual_by_akey[ak].append((ms.as_of.astimezone(BJ_TZ).date(), ms))
 
     # Running timeline state starting at `first_verifiable`
     cash_bal = Decimal(0)
@@ -1197,8 +1451,10 @@ def replay_daily_close_range(
                     if sym == cur:
                         cash_bal += qty
                         opening_cash_today += qty
-                    elif sym in akey_by_sym:
-                        shares[akey_by_sym[sym]] += qty
+                    else:
+                        ak = _resolve_akey(ev.account_id, sym)
+                        if ak:
+                            shares[ak] += qty
 
             # Anchor manual-only snapshots on their exact as_of day (NEVER retroactively!)
             for akey, ms_list in manual_by_akey.items():
@@ -1241,12 +1497,14 @@ def replay_daily_close_range(
             traded_akeys: set[str] = set()
             for ev in day_events:
                 sym = str(ev.symbol or '').strip().upper()
-                if sym in akey_by_sym and ev.kind in {'BUY', 'SELL', 'TRANSFER_IN', 'TRANSFER_OUT'}:
-                    traded_akeys.add(akey_by_sym[sym])
+                ak = _resolve_akey(ev.account_id, sym)
+                if ak and ev.kind in {'BUY', 'SELL', 'TRANSFER_IN', 'TRANSFER_OUT'}:
+                    traded_akeys.add(ak)
             for act in day_actions:
                 sym = str(act.get('symbol') or '').strip().upper()
-                if sym in akey_by_sym:
-                    traded_akeys.add(akey_by_sym[sym])
+                ak = _resolve_akey(act.get('account_id'), sym)
+                if ak:
+                    traded_akeys.add(ak)
             active_akeys = sorted(set(start_shares.keys()) | traded_akeys | unanchored_manual_akeys)
 
             for akey in active_akeys:
@@ -1332,8 +1590,8 @@ def replay_daily_close_range(
                     gross = qty * px
                     cash_bal -= gross + fee
                     trade_fees += fee
-                    if sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
+                    ak = _resolve_akey(ev.account_id, sym)
+                    if ak:
                         share_delta = qty - ((_to_dec(ev.fee) or Decimal(0)) if str(ev.fee_currency or '').upper() == sym else Decimal(0))
                         shares[ak] = max(Decimal(0), shares[ak] + share_delta)
                         day_trades_by_akey[ak].append(('BUY', share_delta, px, fee))
@@ -1343,8 +1601,8 @@ def replay_daily_close_range(
                     gross = qty * px
                     cash_bal += gross - fee
                     trade_fees += fee
-                    if sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
+                    ak = _resolve_akey(ev.account_id, sym)
+                    if ak:
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px, fee))
                         if fee > 0:
@@ -1370,23 +1628,24 @@ def replay_daily_close_range(
                                     'source': 'ledger',
                                     **ev_fx,
                                 })
-                    elif sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
-                        shares[ak] = max(Decimal(0), shares[ak] + sign * qty)
-                        ref_p = day_resolutions[ak].price or prev_resolutions[ak].price or px
-                        flow_val = sign * qty * ref_p
-                        net_flow += flow_val
-                        if flow_val != 0:
-                            day_external_flows.append({
-                                'occurred_at': ev_dt_bj.isoformat() if ev_dt_bj is not None else None,
-                                't': ev_dt_bj.strftime('%H:%M') if ev_dt_bj is not None else None,
-                                'currency': cur,
-                                'amount': _fmt_dec(flow_val) or '0',
-                                'kind': ev.kind.lower(),
-                                'symbol': sym,
-                                'source': 'ledger',
-                                **ev_fx,
-                            })
+                    else:
+                        ak = _resolve_akey(ev.account_id, sym)
+                        if ak:
+                            shares[ak] = max(Decimal(0), shares[ak] + sign * qty)
+                            ref_p = day_resolutions[ak].price or prev_resolutions[ak].price or px
+                            flow_val = sign * qty * ref_p
+                            net_flow += flow_val
+                            if flow_val != 0:
+                                day_external_flows.append({
+                                    'occurred_at': ev_dt_bj.isoformat() if ev_dt_bj is not None else None,
+                                    't': ev_dt_bj.strftime('%H:%M') if ev_dt_bj is not None else None,
+                                    'currency': cur,
+                                    'amount': _fmt_dec(flow_val) or '0',
+                                    'kind': ev.kind.lower(),
+                                    'symbol': sym,
+                                    'source': 'ledger',
+                                    **ev_fx,
+                                })
 
             for tg, rem_amt in transfer_groups.items():
                 if abs(rem_amt) > tol:
@@ -1435,23 +1694,25 @@ def replay_daily_close_range(
                         })
                     if is_transit:
                         in_transit_bal += amt
-                    elif sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
-                        shares[ak] = max(Decimal(0), shares[ak] + qty)
-                        day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
-                        if fee > 0 and act.get('id'):
-                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
+                    else:
+                        ak = _resolve_akey(act.get('account_id'), sym)
+                        if ak:
+                            shares[ak] = max(Decimal(0), shares[ak] + qty)
+                            day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                            if fee > 0 and act.get('id'):
+                                day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
                 elif at == 'buy_cash':
                     cash_bal -= amt + fee
                     trade_fees += fee
                     if is_transit:
                         in_transit_bal += amt
-                    elif sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
-                        shares[ak] = max(Decimal(0), shares[ak] + qty)
-                        day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
-                        if fee > 0 and act.get('id'):
-                            day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
+                    else:
+                        ak = _resolve_akey(act.get('account_id'), sym)
+                        if ak:
+                            shares[ak] = max(Decimal(0), shares[ak] + qty)
+                            day_trades_by_akey[ak].append(('BUY', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
+                            if fee > 0 and act.get('id'):
+                                day_trade_ev_keys_by_akey[ak].append(f"pa:{act['id']}")
                 elif at == 'sell_withdraw':
                     flow_amt = -max(Decimal(0), amt - fee)
                     net_flow += flow_amt
@@ -1469,8 +1730,8 @@ def replay_daily_close_range(
                             'source': act_src,
                             **act_fx,
                         })
-                    if sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
+                    ak = _resolve_akey(act.get('account_id'), sym)
+                    if ak:
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
                         if fee > 0 and act.get('id'):
@@ -1481,8 +1742,8 @@ def replay_daily_close_range(
                     else:
                         cash_bal += max(Decimal(0), amt - fee)
                     trade_fees += fee
-                    if sym in akey_by_sym:
-                        ak = akey_by_sym[sym]
+                    ak = _resolve_akey(act.get('account_id'), sym)
+                    if ak:
                         shares[ak] = max(Decimal(0), shares[ak] - qty)
                         day_trades_by_akey[ak].append(('SELL', qty, px if px > 0 else (amt / qty if qty > 0 else Decimal(0)), fee))
                         if fee > 0 and act.get('id'):
@@ -1524,6 +1785,7 @@ def replay_daily_close_range(
                         'asset_type': spec.asset_type,
                         'market': spec.market,
                         'market_symbol': spec.market_symbol,
+                        'account_raw_symbols': acct_raw_pairs_by_akey.get(akey, []),
                         'quantity': None,
                         'quantity_basis': 'manual_snapshot_unanchored',
                         'is_estimated': False,
@@ -1567,6 +1829,7 @@ def replay_daily_close_range(
                         'asset_type': spec.asset_type,
                         'market': spec.market,
                         'market_symbol': spec.market_symbol,
+                        'account_raw_symbols': acct_raw_pairs_by_akey.get(akey, []),
                         'quantity': _fmt_dec(q_close),
                         'quantity_basis': 'daily_replay',
                         'is_estimated': False,
@@ -1619,6 +1882,7 @@ def replay_daily_close_range(
                     'asset_type': spec.asset_type,
                     'market': spec.market,
                     'market_symbol': spec.market_symbol,
+                    'account_raw_symbols': acct_raw_pairs_by_akey.get(akey, []),
                     'quantity': _fmt_dec(q_close),
                     'quantity_basis': 'daily_replay',
                     'is_estimated': bool(res_today.is_estimated),
@@ -1955,6 +2219,110 @@ def preview_backfill(
             else None
         )
 
+        mapping_digest = compute_scope_mapping_digest_for_range(session, owner, cur, date_to, date_from=date_from)
+        specs_raw, e_all, a_all, m_all, _rm_all, lk_all = _discover_owner_currency_assets_detailed(
+            session, owner, cur, date_to
+        )
+        specs_all = filter_specs_for_range(specs_raw, e_all, a_all, m_all, lk_all, cur, date_from, date_to)
+        accts_by_id = {
+            a.id: a
+            for a in session.scalars(select(db.Account).where(db.Account.owner_id == owner)).all()
+        }
+        symbol_diagnostics: list[dict[str, Any]] = []
+        unmapped_sym_set: set[str] = set()
+        for sp in sorted(specs_all.values(), key=lambda x: (x.market, x.symbol)):
+            raw_disp = sorted(sp.raw_symbols)[0] if sp.raw_symbols else sp.symbol
+            acct_names = sorted({
+                f'{accts_by_id[aid].name} ({accts_by_id[aid].platform})'
+                for aid in sp.account_ids
+                if aid in accts_by_id
+            })
+            if sp.mapping_status in {'ambiguous', 'missing'} or not sp.market_symbol:
+                st = 'missing_mapping'
+                unmapped_sym_set.add(raw_disp)
+                unmapped_sym_set.update(sp.raw_symbols)
+                unmapped_sym_set.add(sp.symbol)
+            else:
+                st = 'mapped'
+            symbol_diagnostics.append({
+                'symbol': raw_disp,
+                'canonical_symbol': sp.symbol,
+                'market': sp.market,
+                'currency': sp.currency,
+                'provider_symbol': sp.market_symbol or None,
+                'mapping_status': sp.mapping_status,
+                'status': st,
+                'account_names': acct_names,
+            })
+
+        # Split problem days SEPARATELY by cause (even on the SAME day for different symbols!):
+        # `missing_mapping` vs `missing_price` are NEVER collapsed into one item!
+        cause_buckets: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        for p in all_problem_days:
+            d_iso = str(p['date'])
+            itype = str(p['issue_type'])
+            p_syms = [str(x) for x in (p.get('missing_symbols') or []) if str(x)]
+            if itype == 'missing_price':
+                day_unmapped = {s for s in p_syms if s in unmapped_sym_set}
+                day_mapped_miss = {s for s in p_syms if s not in unmapped_sym_set}
+                if day_unmapped:
+                    cause_buckets['missing_mapping'][d_iso].update(day_unmapped)
+                if day_mapped_miss or not day_unmapped:
+                    cause_buckets['missing_price'][d_iso].update(day_mapped_miss)
+            else:
+                cause_buckets[itype][d_iso].update(p_syms)
+
+        action_items: list[dict[str, Any]] = []
+        _cause_meta = {
+            'missing_mapping': ('存在未确认行情映射的标的', 'open_market_settings', '核对标的映射'),
+            'missing_price': ('缺少历史收盘价缓存', 'run_trial_backfill', '试算并补齐行情'),
+            'cash_conflict': ('存在现金或结算冲突日', 'open_imports', '打开导入核对来源'),
+            'unrecoverable_opening': ('早于首个可核验期初基线', 'open_imports', '补导早期期初账单'),
+        }
+        for c_type in ('missing_mapping', 'missing_price', 'cash_conflict', 'unrecoverable_opening', 'partial_valuation'):
+            day_map = cause_buckets.get(c_type)
+            if not day_map:
+                continue
+            title_c, kind_c, label_c = _cause_meta.get(
+                c_type, ('存在部分估值或待复核日期', 'view_evidence', '查看当日证据')
+            )
+            sorted_days = sorted(day_map.keys())
+            seg_start = sorted_days[0]
+            seg_prev = date.fromisoformat(seg_start)
+            seg_syms: set[str] = set(day_map[seg_start])
+            seg_days = 1
+            for d_iso in sorted_days[1:]:
+                cur_d = date.fromisoformat(d_iso)
+                if (cur_d - seg_prev).days == 1:
+                    seg_prev = cur_d
+                    seg_days += 1
+                    seg_syms.update(day_map[d_iso])
+                else:
+                    action_items.append({
+                        'issue_type': c_type,
+                        'title': title_c,
+                        'date_from': seg_start,
+                        'date_to': seg_prev.isoformat(),
+                        'day_count': seg_days,
+                        'symbols': sorted(seg_syms),
+                        'action_kind': kind_c,
+                        'action_label': label_c,
+                    })
+                    seg_start = d_iso
+                    seg_prev = cur_d
+                    seg_days = 1
+                    seg_syms = set(day_map[d_iso])
+            action_items.append({
+                'issue_type': c_type,
+                'title': title_c,
+                'date_from': seg_start,
+                'date_to': seg_prev.isoformat(),
+                'day_count': seg_days,
+                'symbols': sorted(seg_syms),
+                'action_kind': kind_c,
+                'action_label': label_c,
+            })
+
         total_problems = len(all_problem_days)
         return {
             'dry_run': True,
@@ -1969,6 +2337,7 @@ def preview_backfill(
             'fetch_prices': bool(fetch_prices),
             'input_version': inv['input_version'],
             'target_evidence_version': target_evidence_version,
+            'mapping_digest': mapping_digest,
             'confirmation_token': confirmation_token,
             'ledger_version': inv['ledger_version'],
             'calculation_version': inv['calculation_version'],
@@ -1981,6 +2350,8 @@ def preview_backfill(
             'day_states': day_states,
             'draft_clues': draft_clues,
             'checklist_items': checklist_items,
+            'symbol_diagnostics': symbol_diagnostics,
+            'action_items': action_items,
             'trial_summary': trial_summary,
             'trial_problem_days': all_problem_days[:TRIAL_PROBLEM_DAYS_LIMIT],
             'trial_problem_days_total': total_problems,

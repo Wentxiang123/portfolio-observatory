@@ -840,3 +840,76 @@ with db.Session.begin() as s:
     overflow.iw + 1,
   )
 })
+
+test('08.1–08.2: IBKR mapping-only change invalidates an offline trial at 390px', async ({ page }) => {
+  const dbUrl = process.env.B2_DB_URL?.trim()
+  const py = process.env.B2_PY?.trim()
+  if (!dbUrl || !py) throw new Error('Run with scripts/run_b2_playwright.py')
+  const cwd = path.resolve(process.cwd(), '../../services/api')
+  const fixture = (mode: 'seed' | 'remap') => execFileSync(py, ['-c', `
+import sys
+from datetime import datetime, timezone
+from uuid import uuid4
+from app import db
+owner, acct = 'b2_e2e_owner', 'step08_ibkr'
+with db.Session.begin() as s:
+    if sys.argv[1] == 'remap':
+        inst = s.query(db.Instrument).filter_by(owner_id=owner, account_id=acct, symbol='BRK B').one()
+        inst.provider_symbol = 'BRK-X'
+        inst.mapping_revision += 1
+    else:
+        s.add(db.Account(id=acct, owner_id=owner, name='IBKR 08', platform='IBKR', currency='USD'))
+        s.add(db.Instrument(owner_id=owner, account_id=acct, symbol='BRK B', currency='USD',
+                            asset_type='stock', market='US', provider_symbol='BRK-B', enabled=1))
+        bid = str(uuid4())
+        s.add(db.Batch(id=bid, owner_id=owner, account_id=acct, filename='step08.csv',
+                       sha256=uuid4().hex, storage_key='step08.csv', status='committed', version=1, payload={}))
+        for day, kind, sym, qty, px in [(1,'OPENING','USD',1000,1), (6,'BUY','BRK B',1,400)]:
+            s.add(db.Event(id=str(uuid4()), owner_id=owner, account_id=acct, batch_id=bid,
+                           source_id='step08_'+kind, occurred_at=datetime(2026,4,day,14,tzinfo=timezone.utc),
+                           kind=kind, symbol=sym, currency='USD', quantity=qty, price=px,
+                           fee=0, fee_currency='USD', active=1, evidence={}))
+        key = 'ledger:'+owner
+        row = s.get(db.Setting, key)
+        s.merge(db.Setting(key=key, value={'n': (row.value.get('n',0) if row else 0)+1}))
+`, mode], { cwd, env: { ...process.env, DATABASE_URL: dbUrl, PYTHONPATH: cwd } })
+  fixture('seed')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/analytics/backfills', async route => {
+    const body = route.request().postDataJSON()
+    if (body.fetch_prices !== false || body.allow_overwrite_invalidated_fine) return route.abort()
+    await route.continue()
+  })
+  await page.goto('/#analytics?tab=review&month=2026-04&currency=USD')
+  const gap = page.getByRole('region', { name: '数据缺口与补数入口' })
+  await gap.getByLabel(/允许联网补拉/).uncheck()
+  const trial = gap.getByRole('button', { name: '试算日线回填', exact: true })
+  const health = page.getByLabel('数据健康与待办中心')
+  const account = health.getByLabel('逐账户健康状态').locator(':scope > div').filter({ hasText: 'IBKR 08' })
+  await expect(account).toContainText('账单截止日未知')
+  await expect(account).toContainText('BRK B')
+  await expect(account).toContainText('缺价')
+  const issued = page.waitForResponse('**/api/analytics/backfills/preview')
+  await account.getByRole('button', { name: /试算/ }).click()
+  const req = (await issued).request().postDataJSON()
+  expect(req).toMatchObject({ from: '2026-04-06', to: '2026-04-30', currency: 'USD', fetch_prices: false })
+  const box = page.getByLabel('日线回填试算预览')
+  await expect(box).toContainText('BRK-B')
+  for (const panel of [health, box]) {
+    const overflow = await panel.evaluate(el => {
+      const right = el.getBoundingClientRect().right
+      const outside = Array.from(el.querySelectorAll('*')).filter(n => n.getBoundingClientRect().right > right)
+      return { px: el.scrollWidth - el.clientWidth, name: el.getAttribute('aria-label'),
+        nodes: outside.slice(0, 3).map(n => [n.tagName, n.className, n.textContent?.slice(0, 50)]) }
+    })
+    expect.soft(overflow.px, JSON.stringify(overflow)).toBeLessThanOrEqual(1)
+  }
+  fixture('remap')
+  const refused = page.waitForResponse('**/api/analytics/backfills')
+  await box.getByRole('button', { name: /确认启动日线回填/ }).click()
+  expect((await refused).status()).toBe(409)
+  await expect(gap).toContainText(/重新试算/)
+  await trial.click()
+  await expect(box).toContainText('BRK-X')
+  await expect(box).not.toContainText('BRK-B')
+})

@@ -61,6 +61,14 @@ export const qk = {
     ['owner', ownerScope(owner), 'analytics-lookthrough', currency, asOf] as const,
   analyticsVolatility: (owner: string, currency: string) =>
     ['owner', ownerScope(owner), 'analytics-volatility', currency] as const,
+  analyticsDataHealth: (
+    owner: string,
+    currency: string,
+    dateFrom: string,
+    dateTo: string,
+    refreshNonce: number,
+  ) =>
+    ['owner', ownerScope(owner), 'analytics-data-health', currency, dateFrom, dateTo, refreshNonce] as const,
   monthlyHighlights: (
     owner: string,
     dateFrom: string,

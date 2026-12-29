@@ -30,6 +30,7 @@ from sqlalchemy import select
 from .. import db, fx as fx_mod, market_sessions, pnl_calendar
 from ..position_events import load_dca_execs, load_position_actions
 from . import price_evidence as pe
+from . import symbol_mapping as sm
 from .schemas import (
     BehaviorData,
     BehaviorGroupMetrics,
@@ -120,7 +121,7 @@ class _TradeEvent:
     account_key: str
     symbol: str
     market: str
-    market_symbol: str
+    market_symbol: str | None
     currency: str
     action: str  # 'buy' | 'sell'
     occurred_at: datetime | None
@@ -133,6 +134,7 @@ class _TradeEvent:
     intent_label: str
     bucket: str  # 'manual' | 'dca'
     in_window: bool
+    legacy_bar_symbols: tuple[str, ...] = ()
     fee_in_trade_cur: Decimal | None = None
     fee_conversion_ok: bool = True
     fee_conversion_reason: str | None = None
@@ -459,6 +461,7 @@ def compute_behavior_checkup(
             a.id: a
             for a in session.scalars(select(db.Account).where(db.Account.owner_id == owner)).all()
         }
+        mapping_index = sm.load_owner_symbol_mapping_index(session, owner)
 
         excluded_reverted = 0
         excluded_non_executed = 0
@@ -506,8 +509,14 @@ def compute_behavior_checkup(
             atype = 'crypto' if (plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}) else (
                 'fund' if plat in {'ALIPAY', '支付宝', '天天基金'} else 'stock'
             )
-            mkt = pe.normalize_market_code(None, cur, atype)
-            msym = f'{sym}-{cur}' if (mkt == 'CRYPTO' and '-' not in sym) else sym
+            rmap = mapping_index.resolve(
+                account_id=ev.account_id,
+                raw_symbol=sym,
+                currency=cur,
+                asset_type_hint=atype,
+            )
+            mkt = rmap.market
+            msym = rmap.provider_symbol
             ev_meta = ev.evidence if isinstance(ev.evidence, dict) else {}
             if ev_meta.get('record_only'):
                 if in_win:
@@ -551,6 +560,7 @@ def compute_behavior_checkup(
                     intent_label=il,
                     bucket='manual',
                     in_window=in_win,
+                    legacy_bar_symbols=rmap.legacy_bar_symbols,
                     fee_conversion_ok=not fee_invalid,
                     fee_conversion_reason='invalid_fee_value' if fee_invalid else None,
                 )
@@ -611,10 +621,17 @@ def compute_behavior_checkup(
             is_dca = bool(linked_dca is not None or act_row.get('dca_plan_id'))
             bucket = 'dca' if is_dca else 'manual'
             atype = str(act_row.get('asset_type') or 'stock').lower()
-            mkt = pe.normalize_market_code(act_row.get('market'), cur, atype)
-            msym = str(act_row.get('market_symbol') or sym).strip().upper()
-            if mkt == 'CRYPTO' and '-' not in msym:
-                msym = f'{msym}-{cur}'
+            pa_acct_id = str(act_row.get('account_id') or '').strip() or None
+            rmap = mapping_index.resolve(
+                account_id=pa_acct_id,
+                raw_symbol=sym,
+                currency=cur,
+                market_hint=act_row.get('market'),
+                asset_type_hint=atype,
+                explicit_market_symbol=act_row.get('market_symbol'),
+            )
+            mkt = rmap.market
+            msym = rmap.provider_symbol
             raw_intent = act_row.get('intent_tag') or ('dca' if is_dca else '')
             ik, il = _normalize_intent(raw_intent)
 
@@ -654,6 +671,7 @@ def compute_behavior_checkup(
                     intent_label=il,
                     bucket=bucket,
                     in_window=in_win,
+                    legacy_bar_symbols=rmap.legacy_bar_symbols,
                     fee_conversion_ok=not fee_invalid,
                     fee_conversion_reason='invalid_fee_value' if fee_invalid else None,
                 )
@@ -699,10 +717,17 @@ def compute_behavior_checkup(
             if not sym or sym == cur:
                 continue
             atype = str(de.get('asset_type') or 'fund').lower()
-            mkt = pe.normalize_market_code(de.get('market'), cur, atype)
-            msym = str(de.get('market_symbol') or sym).strip().upper()
-            if mkt == 'CRYPTO' and '-' not in msym:
-                msym = f'{msym}-{cur}'
+            de_acct_id = str(de.get('account_id') or '').strip() or None
+            rmap = mapping_index.resolve(
+                account_id=de_acct_id,
+                raw_symbol=sym,
+                currency=cur,
+                market_hint=de.get('market'),
+                asset_type_hint=atype,
+                explicit_market_symbol=de.get('market_symbol'),
+            )
+            mkt = rmap.market
+            msym = rmap.provider_symbol
             ik, il = _normalize_intent(de.get('intent_tag') or 'dca')
 
             qty = _d(de.get('confirmed_quantity') if de.get('confirmed_quantity') not in (None, '') else de.get('quantity'))
@@ -741,6 +766,7 @@ def compute_behavior_checkup(
                     intent_label=il,
                     bucket='dca',
                     in_window=in_win,
+                    legacy_bar_symbols=rmap.legacy_bar_symbols,
                     fee_conversion_ok=not fee_invalid,
                     fee_conversion_reason='invalid_fee_value' if fee_invalid else None,
                 )
@@ -971,17 +997,19 @@ def compute_behavior_checkup(
         ]
 
         # 6. Post-trade +7 / +30 valid trading-day consistent-price-basis replay (read-only!)
-        bars_cache: dict[tuple[str, str], dict[date, db.HistoricalPriceBar]] = {}
+        bars_cache: dict[tuple[str, str | None, tuple[str, ...]], dict[date, db.HistoricalPriceBar]] = {}
         for tr in window_trades:
-            fk = (tr.market, tr.market_symbol)
+            fk = (tr.market, tr.market_symbol, tr.legacy_bar_symbols)
             if fk not in bars_cache:
                 max_target = _nth_valid_trading_day(tr.market, date_to, max(_REPLAY_HORIZONS))
-                bars_cache[fk] = pe.load_best_price_bars_by_bj_day(
+                bars_cache[fk] = sm.load_bars_for_mapping(
                     session,
-                    tr.market,
-                    tr.market_symbol,
-                    date_from - timedelta(days=2),
-                    min(max_target, today_bj),
+                    market=tr.market,
+                    provider_symbol=tr.market_symbol,
+                    legacy_bar_symbols=tr.legacy_bar_symbols,
+                    currency=tr.currency,
+                    date_from=date_from - timedelta(days=2),
+                    date_to=min(max_target, today_bj),
                 )
 
         replay_summaries: list[BehaviorReplayHorizonSummary] = []
@@ -995,7 +1023,7 @@ def compute_behavior_checkup(
 
                 for tr in act_trades:
                     assert tr.occurred_date is not None
-                    sym_bars = bars_cache.get((tr.market, tr.market_symbol), {})
+                    sym_bars = bars_cache.get((tr.market, tr.market_symbol, tr.legacy_bar_symbols), {})
                     rep = compute_single_trade_replay(
                         market=tr.market,
                         occurred_at=tr.occurred_at,

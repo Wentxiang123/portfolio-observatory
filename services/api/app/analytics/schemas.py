@@ -775,6 +775,32 @@ class BackfillOverlapDiff(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class BackfillSymbolDiagnostic(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    symbol: str
+    canonical_symbol: str
+    market: str
+    currency: str
+    provider_symbol: str | None = None
+    mapping_status: str
+    status: str
+    account_names: list[str] = Field(default_factory=list)
+
+
+class BackfillActionItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    issue_type: str
+    title: str
+    date_from: str | None = None
+    date_to: str | None = None
+    day_count: int = 0
+    symbols: list[str] = Field(default_factory=list)
+    action_kind: str
+    action_label: str
+
+
 class BackfillPreviewResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -811,6 +837,63 @@ class BackfillPreviewResponse(BaseModel):
     backfillable_days: int = 0
     overlap_diffs: list[BackfillOverlapDiff] = Field(default_factory=list)
     fx_warnings: list[str] = Field(default_factory=list)
+    mapping_digest: str = ''
+    symbol_diagnostics: list[BackfillSymbolDiagnostic] = Field(default_factory=list)
+    action_items: list[BackfillActionItem] = Field(default_factory=list)
+
+
+class DataHealthIssue(BaseModel):
+    code: str
+    severity: Literal['info', 'warn', 'error'] = 'warn'
+    title: str
+    detail: str
+    date_from: str | None = None
+    date_to: str | None = None
+    day_count: int = 0
+    symbols: list[str] = Field(default_factory=list)
+
+
+class DataHealthAction(BaseModel):
+    action_kind: str
+    label: str
+    currency: str | None = None
+    symbol: str | None = None
+    target_date: str | None = None
+    target_month: str | None = None
+    date_from: str | None = None
+    date_to: str | None = None
+
+
+class DataHealthAccountRow(BaseModel):
+    account_id: str
+    account_name: str
+    platform: str
+    currency: str
+    statement_verified_until: str | None = None
+    statement_period_status: Literal['verified', 'partial', 'unknown', 'manual_only']
+    price_coverage_status: Literal['complete', 'partial', 'missing', 'pending_today', 'empty', 'liquidated', 'unknown']
+    price_covered_days: int = 0
+    price_expected_days: int = 0
+    missing_price_symbols: list[str] = Field(default_factory=list)
+    unmapped_symbols: list[str] = Field(default_factory=list)
+    affected_metrics: list[str] = Field(default_factory=list)
+    issues: list[DataHealthIssue] = Field(default_factory=list)
+    actions: list[DataHealthAction] = Field(default_factory=list)
+
+
+class DataHealthResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    currency: str
+    date_from: str = Field(alias='from')
+    date_to: str = Field(alias='to')
+    today_bj: str
+    yesterday_bj: str
+    fetched_at: str
+    mapping_digest: str
+    rows: list[DataHealthAccountRow] = Field(default_factory=list)
+    portfolio_issues: list[DataHealthIssue] = Field(default_factory=list)
+    action_items: list[BackfillActionItem] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

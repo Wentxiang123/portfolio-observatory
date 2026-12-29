@@ -26,6 +26,15 @@ import {
   type ReviewGranularity,
 } from './periodReviewDates'
 import { qk } from './queries'
+import { DataHealthPanel } from './features/review/DataHealthPanel'
+import {
+  clampTrialRangeToReviewPeriod,
+  extractJobSymbolReports,
+  formatBackfillConflictMessage,
+  formatJobSymbolStatusLabel,
+  formatMappingStatusLabel,
+  type DataHealthResponse,
+} from './features/review/dataHealthModel'
 import { ImportReceiptCard } from './features/review/ImportReceiptCard'
 import { MonthlyHighlightsCard } from './features/review/MonthlyHighlightsCard'
 
@@ -289,6 +298,7 @@ export type AnalyticsPeriodReviewProps = {
   onOpenNews?: () => void
   onOpenImports: () => void
   onOpenManualQuote: () => void
+  onOpenMarketSettings?: () => void
   onOpenInsights: (currency?: string) => void
   onOpenTradeFilter: (params: { batch_id?: string; source_id?: string }) => void
 }
@@ -305,6 +315,7 @@ export function AnalyticsPeriodReview({
   onOpenNews,
   onOpenImports,
   onOpenManualQuote,
+  onOpenMarketSettings,
   onOpenInsights,
   onOpenTradeFilter,
 }: AnalyticsPeriodReviewProps) {
@@ -813,8 +824,11 @@ export function AnalyticsPeriodReview({
     }
   }
 
-  const handlePreviewBackfill = async () => {
-    if (!isRangeValid || !backfillFrom || !backfillTo || backfillFrom > backfillTo || backfillTo > effectiveTodayBj) {
+  const handlePreviewBackfill = async (overrideRange?: { from?: string; to?: string }) => {
+    if (previewLoading) return
+    const reqFrom = overrideRange?.from || backfillFrom
+    const reqTo = overrideRange?.to || backfillTo
+    if (!isRangeValid || !reqFrom || !reqTo || reqFrom > reqTo || reqTo > effectiveTodayBj) {
       setBackfillState((prev) => ({
         ...prev,
         contextKey: backfillContextKey,
@@ -825,8 +839,6 @@ export function AnalyticsPeriodReview({
     const ctxKey = backfillContextKey
     trialSeqRef.current += 1
     const nextTrialId = trialSeqRef.current
-    const reqFrom = backfillFrom
-    const reqTo = backfillTo
     const reqFetch = fetchPricesOpt
     const reqOverwrite = allowOverwriteInvalidatedFine
     setBackfillState((prev) => ({
@@ -930,11 +942,39 @@ export function AnalyticsPeriodReview({
               ...prev,
               enqueueLoading: false,
               preview: isConflict ? null : prev.preview,
-              error: e instanceof Error ? e.message : '提交日线回填任务失败',
+              error: isConflict
+                ? formatBackfillConflictMessage(e instanceof Error ? e.message : '')
+                : e instanceof Error
+                  ? e.message
+                  : '提交日线回填任务失败',
             }
           : prev,
       )
     }
+  }
+
+  const dataHealthQuery = useQuery({
+    queryKey: qk.analyticsDataHealth(ownerKey, activeCurrency, bounds.from, bounds.to, refreshNonce),
+    enabled: isRangeValid && Boolean(activeCurrency),
+    queryFn: () =>
+      api<DataHealthResponse>(
+        `/analytics/data-health?from=${encodeURIComponent(bounds.from)}&to=${encodeURIComponent(bounds.to)}&currency=${encodeURIComponent(activeCurrency)}`,
+      ),
+    staleTime: 15_000,
+  })
+
+  const handleRunHealthTrialBackfill = (dFrom?: string | null, dTo?: string | null) => {
+    if (previewLoading) return
+    const clamped = clampTrialRangeToReviewPeriod(
+      dFrom,
+      dTo,
+      bounds.from,
+      bounds.to,
+      defaultBfBounds.to || effectiveTodayBj,
+    )
+    updateBackfillOption({ backfillFrom: clamped.from, backfillTo: clamped.to })
+    gapPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    void handlePreviewBackfill({ from: clamped.from, to: clamped.to })
   }
 
   const expectedDays = activeEnvelope?.coverage.expected_days ?? bounds.days.length
@@ -2219,6 +2259,38 @@ export function AnalyticsPeriodReview({
               </div>
             )}
 
+            {/* Data Health & Todo Center (always independent of attribution availability) */}
+            <DataHealthPanel
+              data={dataHealthQuery.data ?? null}
+              loading={dataHealthQuery.isPending}
+              previewLoading={previewLoading}
+              error={dataHealthQuery.error instanceof Error ? dataHealthQuery.error.message : ''}
+              onViewEvidence={(targetDate) => openDrilldown('all', targetDate)}
+              onSwitchToYesterday={(yesterdayBj) => {
+                setGranularity('custom')
+                setCustomFrom(bounds.from <= yesterdayBj ? bounds.from : yesterdayBj)
+                setCustomTo(yesterdayBj)
+                bumpScopeEpoch()
+              }}
+              onObserveMonth={(targetMonth) => {
+                if (MONTH_RE.test(targetMonth)) {
+                  setGranularity('month')
+                  setManualMonth(targetMonth)
+                  setManualWeekAnchor('')
+                  bumpScopeEpoch()
+                }
+              }}
+              onOpenMarketSettings={() => {
+                if (onOpenMarketSettings) {
+                  onOpenMarketSettings()
+                } else {
+                  onOpenManualQuote()
+                }
+              }}
+              onRunTrialBackfill={handleRunHealthTrialBackfill}
+              onOpenImports={onOpenImports}
+            />
+
             {/* Gaps & Repair Entry Panel */}
             {hasPeriodIssues && (
               <section
@@ -2360,7 +2432,11 @@ export function AnalyticsPeriodReview({
                 )}
 
                 {backfillPreview && (
-                  <div className="period-backfill-preview" aria-label="日线回填试算预览">
+                  <div
+                    className="period-backfill-preview"
+                    aria-label="日线回填试算预览"
+                    style={{ maxWidth: '100%', boxSizing: 'border-box', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                  >
                     <div className="action-group" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
                       <div className="action-group" style={{ flexWrap: 'wrap' }}>
                         <span className="pill">只读试算（尚未写入）</span>
@@ -2394,12 +2470,62 @@ export function AnalyticsPeriodReview({
                         {enqueueLoading ? '提交任务中…' : '确认启动日线回填'}
                       </button>
                     </div>
-                    <p className="muted mono" style={{ fontSize: 11.5, margin: '6px 0 0' }}>
+                    <p
+                      className="muted mono"
+                      style={{ fontSize: 11.5, margin: '6px 0 0', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                    >
                       试算绑定版本：{backfillPreview.input_version} · 证据 {backfillPreview.target_evidence_version}
+                      {backfillPreview.mapping_digest ? ` · 映射 ${backfillPreview.mapping_digest}` : ''}
                       {hasInvalidatedFineCandidates && !backfillPreview.allow_overwrite_invalidated_fine
                         ? '（未勾选覆盖失效精细日结，将保留原精细日结）'
                         : ''}
                     </p>
+                    {(backfillPreview.symbol_diagnostics ?? []).length > 0 && (
+                      <div style={{ marginTop: 8, maxWidth: '100%' }} aria-label="试算逐标的行情映射诊断">
+                        <small className="muted">逐标的行情代码映射：</small>
+                        <div className="action-group" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4, maxWidth: '100%' }}>
+                          {(backfillPreview.symbol_diagnostics ?? []).map((sd, idx) => (
+                            <span
+                              key={`${sd.market}-${sd.symbol}-${sd.provider_symbol || idx}`}
+                              className={`pill ${sd.status === 'missing_mapping' ? 'warn' : 'green'}`}
+                              style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%' }}
+                              title={
+                                (sd.account_names ?? []).length > 0
+                                  ? `涉及账户：${(sd.account_names ?? []).join('、')}`
+                                  : undefined
+                              }
+                            >
+                              {sd.symbol}
+                              {sd.provider_symbol && sd.provider_symbol !== sd.symbol ? ` → ${sd.provider_symbol}` : ''}
+                              {`（${formatMappingStatusLabel(sd.mapping_status)}）`}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {(backfillPreview.action_items ?? []).length > 0 && (
+                      <ul className="muted" style={{ fontSize: 12, margin: '6px 0 0', paddingLeft: 18 }}>
+                        {(backfillPreview.action_items ?? []).map((ai, idx) => (
+                          <li key={`${ai.issue_type}-${ai.date_from || idx}-${idx}`}>
+                            <b>{ai.title}</b>
+                            {ai.date_from && ai.date_to
+                              ? `（${ai.date_from === ai.date_to ? ai.date_from : `${ai.date_from} ~ ${ai.date_to}`}，${ai.day_count} 天）`
+                              : ''}
+                            {(ai.symbols ?? []).length > 0 ? `：${(ai.symbols ?? []).join('、')}` : ''}
+                            {ai.action_kind === 'open_market_settings' && (
+                              <button
+                                type="button"
+                                className="text-button"
+                                style={{ marginLeft: 8, fontSize: 12 }}
+                                onClick={() => (onOpenMarketSettings ? onOpenMarketSettings() : onOpenManualQuote())}
+                              >
+                                {ai.action_label} →
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                     {backfillPreview.unrecoverable_openings.length > 0 && (
                       <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
                         不可恢复期初：{backfillPreview.unrecoverable_openings.map((u) => u.message || u.code).join('；')}
@@ -2453,6 +2579,30 @@ export function AnalyticsPeriodReview({
                           {backfillJob.error_message}
                         </p>
                       )}
+                      {(() => {
+                        const jobSymReports = extractJobSymbolReports(
+                          backfillJob.result_summary as Record<string, unknown> | undefined,
+                        )
+                        if (jobSymReports.length === 0) return null
+                        return (
+                          <div style={{ marginTop: 6 }} aria-label="回填逐标的结果">
+                            <div className="action-group" style={{ flexWrap: 'wrap', gap: 6 }}>
+                              {jobSymReports.map((sr, idx) => (
+                                <span
+                                  key={`${sr.market}-${sr.symbol}-${idx}`}
+                                  className={`pill ${sr.status === 'ok' ? 'green' : 'warn'}`}
+                                  title={sr.error || undefined}
+                                >
+                                  {sr.symbol}
+                                  {sr.provider_symbol && sr.provider_symbol !== sr.symbol ? ` → ${sr.provider_symbol}` : ''}
+                                  ：{formatJobSymbolStatusLabel(sr.status)}
+                                  {sr.bars_fetched > 0 ? `（+${sr.bars_fetched} 条）` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )
+                      })()}
                     </div>
                     {['succeeded', 'partial'].includes(backfillJob.status) && (
                       <button type="button" className="text-button" onClick={handleRefreshSnapshot}>

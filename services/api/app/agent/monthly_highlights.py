@@ -26,6 +26,7 @@ from ..analytics import performance as perf_mod
 from ..analytics import price_evidence as pe
 from ..analytics import queries as queries_mod
 from ..analytics import snapshot as snap_mod
+from ..analytics import symbol_mapping as sm
 from ..ingestion.models import ImportCommitGroup, ImportCommitItem, ImportSourceRow
 from ..news_desk import require_active_owner
 from ..position_events import load_dca_execs, load_position_actions
@@ -123,6 +124,7 @@ class ReviewTradeFact:
     source_id: str | None = None
     from_focus_import: bool = False
     account_id: str | None = None
+    legacy_bar_symbols: tuple[str, ...] = ()
     selection_tier: int = 4
     selection_reasons: list[str] = field(default_factory=list)
 
@@ -226,9 +228,7 @@ def _collect_review_trade_facts(
         a.id: a
         for a in session.scalars(select(db.Account).where(db.Account.owner_id == owner)).all()
     }
-    instruments_by_acct_sym: dict[tuple[str, str], db.Instrument] = {}
-    for inst in session.scalars(select(db.Instrument).where(db.Instrument.owner_id == owner)).all():
-        instruments_by_acct_sym[(inst.account_id, str(inst.symbol or '').strip().upper())] = inst
+    mapping_index = sm.load_owner_symbol_mapping_index(session, owner)
 
     # Resolve focus group's linked batch_id (owner-scoped!)
     focus_group_batch_id: str | None = None
@@ -335,17 +335,18 @@ def _collect_review_trade_facts(
             continue
 
         acct = accounts.get(ev.account_id)
-        inst = instruments_by_acct_sym.get((ev.account_id, sym))
         plat = str(acct.platform or '').upper() if acct else ''
-        atype = str(inst.asset_type).lower() if (inst and inst.asset_type) else (
-            'crypto' if (plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}) else (
-                'fund' if plat in {'ALIPAY', '支付宝', '天天基金'} else 'stock'
-            )
+        atype_hint = 'crypto' if (plat in {'OKX', 'BINANCE'} or cur in {'USDT', 'USDC'}) else (
+            'fund' if plat in {'ALIPAY', '支付宝', '天天基金'} else 'stock'
         )
-        mkt = pe.normalize_market_code(inst.market if inst else None, cur, atype)
-        msym = str(inst.provider_symbol or sym).strip().upper() if inst else sym
-        if mkt == 'CRYPTO' and '-' not in msym:
-            msym = f'{msym}-{cur}'
+        rmap = mapping_index.resolve(
+            account_id=ev.account_id,
+            raw_symbol=sym,
+            currency=cur,
+            asset_type_hint=atype_hint,
+        )
+        mkt = rmap.market
+        msym = rmap.provider_symbol or ''
 
         qty = _d(ev.quantity)
         px = _d(ev.price)
@@ -388,6 +389,7 @@ def _collect_review_trade_facts(
                 source_id=src_id,
                 from_focus_import=from_focus,
                 account_id=ev.account_id,
+                legacy_bar_symbols=rmap.legacy_bar_symbols,
             )
         )
 
@@ -435,10 +437,17 @@ def _collect_review_trade_facts(
         src_kind = 'record_only' if act_row.get('record_only') else ('dca' if is_dca else 'position_action')
 
         atype = str(act_row.get('asset_type') or 'stock').lower()
-        mkt = pe.normalize_market_code(act_row.get('market'), cur, atype)
-        msym = str(act_row.get('market_symbol') or sym).strip().upper()
-        if mkt == 'CRYPTO' and '-' not in msym:
-            msym = f'{msym}-{cur}'
+        pa_acct_id = str(act_row.get('account_id') or '').strip() or None
+        rmap_pa = mapping_index.resolve(
+            account_id=pa_acct_id,
+            raw_symbol=sym,
+            currency=cur,
+            market_hint=act_row.get('market'),
+            asset_type_hint=atype,
+            explicit_market_symbol=act_row.get('market_symbol'),
+        )
+        mkt = rmap_pa.market
+        msym = rmap_pa.provider_symbol or ''
 
         qty = _d(act_row.get('quantity'))
         px = _d(act_row.get('price'))
@@ -485,7 +494,8 @@ def _collect_review_trade_facts(
                 commit_group_id=cg_id,
                 source_id=src_id,
                 from_focus_import=from_focus,
-                account_id=str(act_row.get('account_id') or '').strip() or None,
+                account_id=pa_acct_id,
+                legacy_bar_symbols=rmap_pa.legacy_bar_symbols,
             )
         )
 
@@ -525,10 +535,17 @@ def _collect_review_trade_facts(
         if not sym or sym == cur:
             continue
         atype = str(de.get('asset_type') or 'fund').lower()
-        mkt = pe.normalize_market_code(de.get('market'), cur, atype)
-        msym = str(de.get('market_symbol') or sym).strip().upper()
-        if mkt == 'CRYPTO' and '-' not in msym:
-            msym = f'{msym}-{cur}'
+        de_acct_id = str(de.get('account_id') or '').strip() or None
+        rmap_de = mapping_index.resolve(
+            account_id=de_acct_id,
+            raw_symbol=sym,
+            currency=cur,
+            market_hint=de.get('market'),
+            asset_type_hint=atype,
+            explicit_market_symbol=de.get('market_symbol'),
+        )
+        mkt = rmap_de.market
+        msym = rmap_de.provider_symbol or ''
 
         qty = _d(de.get('confirmed_quantity') if de.get('confirmed_quantity') not in (None, '') else de.get('quantity'))
         px = _d(de.get('confirmed_price') if de.get('confirmed_price') not in (None, '') else de.get('price'))
@@ -566,7 +583,8 @@ def _collect_review_trade_facts(
                 fee=fee_val,
                 fee_currency=fee_cur,
                 fee_missing=fee_missing,
-                account_id=str(de.get('account_id') or '').strip() or None,
+                account_id=de_acct_id,
+                legacy_bar_symbols=rmap_de.legacy_bar_symbols,
             )
         )
 
@@ -1274,21 +1292,24 @@ def get_monthly_highlights(
         )
 
         # Load historical price bars ONLY up to `today_bj` (never reading future prices!)
-        bars_cache: dict[tuple[str, str], dict[date, db.HistoricalPriceBar]] = {}
+        # strictly via unified ResolvedSymbolMapping (currency-checked, no unmapped legacy fallback).
+        bars_cache: dict[tuple[str, str, tuple[str, ...]], dict[date, db.HistoricalPriceBar]] = {}
         for f in selected:
-            fk = (f.market, f.market_symbol)
+            fk = (f.market, f.market_symbol, f.legacy_bar_symbols)
             if fk not in bars_cache:
                 max_target = behavior_mod._nth_valid_trading_day_strict(
                     f.market, date_to, max(_REPLAY_HORIZONS)
                 )
                 end_bound = min(max_target, today_bj) if max_target is not None else today_bj
                 start_bound = min(date_from - timedelta(days=2), end_bound)
-                bars_cache[fk] = pe.load_best_price_bars_by_bj_day(
+                bars_cache[fk] = sm.load_bars_for_mapping(
                     s,
-                    f.market,
-                    f.market_symbol,
-                    start_bound,
-                    end_bound,
+                    market=f.market,
+                    provider_symbol=f.market_symbol or None,
+                    legacy_bar_symbols=f.legacy_bar_symbols,
+                    currency=f.currency,
+                    date_from=start_bound,
+                    date_to=end_bound,
                 )
 
         # Match cross-currency trade-side news links (±7 calendar days) along direct / lookthrough / macro paths
@@ -1296,7 +1317,7 @@ def get_monthly_highlights(
 
         highlights_out: list[dict[str, Any]] = []
         for f in selected:
-            sym_bars = bars_cache.get((f.market, f.market_symbol), {})
+            sym_bars = bars_cache.get((f.market, f.market_symbol, f.legacy_bar_symbols), {})
             replays_out: list[dict[str, Any]] = []
             for h in _REPLAY_HORIZONS:
                 rep = behavior_mod.compute_single_trade_replay(

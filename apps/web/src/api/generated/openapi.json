@@ -4445,6 +4445,81 @@
         }
       }
     },
+    "/api/analytics/data-health": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "Analytics Data Health",
+        "description": "Data Health & Todo Center: per-account statement verification, mapping gaps,\nmissing price ranges, and actionable remediation items (read-only).",
+        "operationId": "analytics_data_health_api_analytics_data_health_get",
+        "parameters": [
+          {
+            "name": "currency",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Currency"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataHealthResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/portfolio/live-pnl/subportfolio": {
       "get": {
         "summary": "Api Get Portfolio Live Subportfolio",
@@ -7467,6 +7542,68 @@
         ],
         "title": "B3ReadSwitchReq"
       },
+      "BackfillActionItem": {
+        "properties": {
+          "issue_type": {
+            "type": "string",
+            "title": "Issue Type"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "date_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date From"
+          },
+          "date_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date To"
+          },
+          "day_count": {
+            "type": "integer",
+            "title": "Day Count",
+            "default": 0
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Symbols"
+          },
+          "action_kind": {
+            "type": "string",
+            "title": "Action Kind"
+          },
+          "action_label": {
+            "type": "string",
+            "title": "Action Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "issue_type",
+          "title",
+          "action_kind",
+          "action_label"
+        ],
+        "title": "BackfillActionItem"
+      },
       "BackfillDraftClue": {
         "properties": {
           "source_id": {
@@ -8003,6 +8140,25 @@
             },
             "type": "array",
             "title": "Fx Warnings"
+          },
+          "mapping_digest": {
+            "type": "string",
+            "title": "Mapping Digest",
+            "default": ""
+          },
+          "symbol_diagnostics": {
+            "items": {
+              "$ref": "#/components/schemas/BackfillSymbolDiagnostic"
+            },
+            "type": "array",
+            "title": "Symbol Diagnostics"
+          },
+          "action_items": {
+            "items": {
+              "$ref": "#/components/schemas/BackfillActionItem"
+            },
+            "type": "array",
+            "title": "Action Items"
           }
         },
         "type": "object",
@@ -8015,6 +8171,62 @@
           "affected_days"
         ],
         "title": "BackfillPreviewResponse"
+      },
+      "BackfillSymbolDiagnostic": {
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "title": "Symbol"
+          },
+          "canonical_symbol": {
+            "type": "string",
+            "title": "Canonical Symbol"
+          },
+          "market": {
+            "type": "string",
+            "title": "Market"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "provider_symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Symbol"
+          },
+          "mapping_status": {
+            "type": "string",
+            "title": "Mapping Status"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "account_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Account Names"
+          }
+        },
+        "type": "object",
+        "required": [
+          "symbol",
+          "canonical_symbol",
+          "market",
+          "currency",
+          "mapping_status",
+          "status"
+        ],
+        "title": "BackfillSymbolDiagnostic"
       },
       "BackfillTrialProblemDay": {
         "properties": {
@@ -10837,6 +11049,330 @@
           "status"
         ],
         "title": "DailyBreakdownItem"
+      },
+      "DataHealthAccountRow": {
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "title": "Account Id"
+          },
+          "account_name": {
+            "type": "string",
+            "title": "Account Name"
+          },
+          "platform": {
+            "type": "string",
+            "title": "Platform"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "statement_verified_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement Verified Until"
+          },
+          "statement_period_status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "partial",
+              "unknown",
+              "manual_only"
+            ],
+            "title": "Statement Period Status"
+          },
+          "price_coverage_status": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "missing",
+              "pending_today",
+              "empty",
+              "liquidated",
+              "unknown"
+            ],
+            "title": "Price Coverage Status"
+          },
+          "price_covered_days": {
+            "type": "integer",
+            "title": "Price Covered Days",
+            "default": 0
+          },
+          "price_expected_days": {
+            "type": "integer",
+            "title": "Price Expected Days",
+            "default": 0
+          },
+          "missing_price_symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Price Symbols"
+          },
+          "unmapped_symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unmapped Symbols"
+          },
+          "affected_metrics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Affected Metrics"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/DataHealthIssue"
+            },
+            "type": "array",
+            "title": "Issues"
+          },
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/DataHealthAction"
+            },
+            "type": "array",
+            "title": "Actions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_id",
+          "account_name",
+          "platform",
+          "currency",
+          "statement_period_status",
+          "price_coverage_status"
+        ],
+        "title": "DataHealthAccountRow"
+      },
+      "DataHealthAction": {
+        "properties": {
+          "action_kind": {
+            "type": "string",
+            "title": "Action Kind"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Symbol"
+          },
+          "target_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Date"
+          },
+          "target_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Month"
+          },
+          "date_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date From"
+          },
+          "date_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date To"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action_kind",
+          "label"
+        ],
+        "title": "DataHealthAction"
+      },
+      "DataHealthIssue": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warn",
+              "error"
+            ],
+            "title": "Severity",
+            "default": "warn"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "date_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date From"
+          },
+          "date_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date To"
+          },
+          "day_count": {
+            "type": "integer",
+            "title": "Day Count",
+            "default": 0
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Symbols"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "title",
+          "detail"
+        ],
+        "title": "DataHealthIssue"
+      },
+      "DataHealthResponse": {
+        "properties": {
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "to": {
+            "type": "string",
+            "title": "To"
+          },
+          "today_bj": {
+            "type": "string",
+            "title": "Today Bj"
+          },
+          "yesterday_bj": {
+            "type": "string",
+            "title": "Yesterday Bj"
+          },
+          "fetched_at": {
+            "type": "string",
+            "title": "Fetched At"
+          },
+          "mapping_digest": {
+            "type": "string",
+            "title": "Mapping Digest"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/DataHealthAccountRow"
+            },
+            "type": "array",
+            "title": "Rows"
+          },
+          "portfolio_issues": {
+            "items": {
+              "$ref": "#/components/schemas/DataHealthIssue"
+            },
+            "type": "array",
+            "title": "Portfolio Issues"
+          },
+          "action_items": {
+            "items": {
+              "$ref": "#/components/schemas/BackfillActionItem"
+            },
+            "type": "array",
+            "title": "Action Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "currency",
+          "from",
+          "to",
+          "today_bj",
+          "yesterday_bj",
+          "fetched_at",
+          "mapping_digest"
+        ],
+        "title": "DataHealthResponse"
       },
       "DcaConfirmInput": {
         "properties": {

@@ -295,12 +295,20 @@ def enqueue_research_job(
                     if c_tev != cur_tev:
                         raise HTTPException(
                             status_code=409,
-                            detail='目标日结记录、重算标记或历史价格证据已变更，试算结果已过期，请重新试算后再确认。',
+                            detail='目标日结记录、标的映射、重算标记或历史价格证据已变更，试算结果已过期，请重新试算后再确认。',
                         )
                     eff_scope_payload['expected_target_evidence_version'] = c_tev
                     eff_scope_payload['confirmation_token'] = c_tok
                     eff_cursor['expected_target_evidence_version'] = c_tev
                     eff_scope_key = f'{eff_scope_key}|force={1 if eff_force else 0}|tev={c_tev}'
+                # Step 08.1: bind scope mapping_digest on every backfill job for reclaim & pre-write verification
+                from .analytics.backfill import compute_scope_mapping_digest_for_range as _calc_map_dig
+                b_cur_m = str(eff_scope_payload['currency']).strip().upper()
+                b_from_m = date.fromisoformat(str(eff_scope_payload['from']))
+                b_to_m = date.fromisoformat(str(eff_scope_payload['to']))
+                cur_map_dig = _calc_map_dig(s, owner_id, b_cur_m, b_to_m, date_from=b_from_m)
+                eff_scope_payload['expected_mapping_digest'] = cur_map_dig
+                eff_scope_key = f'{eff_scope_key}|map={cur_map_dig}'
                 if input_version is not None and str(input_version).strip():
                     eff_input_version = str(input_version).strip()
                 else:
@@ -879,6 +887,7 @@ def claim_research_job(
                 from .analytics.backfill import (
                     acquire_owner_input_lock,
                     compute_owner_input_version,
+                    compute_scope_mapping_digest_for_range,
                     compute_target_evidence_version,
                 )
 
@@ -896,6 +905,25 @@ def claim_research_job(
                     return True, None
                 sp_bf = dict(job.scope_payload or {})
                 cur_cursor_bf = dict(job.cursor or {})
+                exp_map_dig = str(sp_bf.get('expected_mapping_digest') or '').strip()
+                if exp_map_dig and sp_bf.get('currency') and sp_bf.get('to'):
+                    live_map_dig = compute_scope_mapping_digest_for_range(
+                        s,
+                        job.owner_id,
+                        str(sp_bf['currency']).strip().upper(),
+                        date.fromisoformat(str(sp_bf['to'])),
+                        date_from=date.fromisoformat(str(sp_bf['from'])) if sp_bf.get('from') else None,
+                    )
+                    if live_map_dig != exp_map_dig:
+                        job.status = 'failed'
+                        job.lease_token = None
+                        job.lease_owner = None
+                        job.lease_until = None
+                        job.finished_at = cur_now
+                        job.updated_at = cur_now
+                        job.error_code = 'mapping_changed'
+                        job.error_message = '标的映射已变更，原回填任务已失效，请重新试算后再提交。'
+                        return True, None
                 exp_tev = str(
                     cur_cursor_bf.get('expected_target_evidence_version')
                     or sp_bf.get('expected_target_evidence_version')
@@ -1280,7 +1308,11 @@ def commit_research_job_chunk(
                 return 'ledger_changed', None
 
             if row.kind == KIND_ANALYTICS_BACKFILL:
-                from .analytics.backfill import acquire_owner_input_lock, compute_owner_input_version
+                from .analytics.backfill import (
+                    acquire_owner_input_lock,
+                    compute_owner_input_version,
+                    compute_scope_mapping_digest_for_range,
+                )
 
                 acquire_owner_input_lock(s, row.owner_id)
                 cur_iv, _bf_lv, _bf_mr = compute_owner_input_version(s, row.owner_id)
@@ -1294,6 +1326,26 @@ def commit_research_job_chunk(
                     row.error_code = 'input_version_changed'
                     row.error_message = '账本或手填持仓版本已变更，已放弃本片写入（含价格缓存）。'
                     return 'input_version_changed', None
+                sp_map = dict(row.scope_payload or {})
+                exp_map_dig = str(sp_map.get('expected_mapping_digest') or '').strip()
+                if exp_map_dig and sp_map.get('currency') and sp_map.get('to'):
+                    live_map_dig = compute_scope_mapping_digest_for_range(
+                        s,
+                        row.owner_id,
+                        str(sp_map['currency']).strip().upper(),
+                        date.fromisoformat(str(sp_map['to'])),
+                        date_from=date.fromisoformat(str(sp_map['from'])) if sp_map.get('from') else None,
+                    )
+                    if live_map_dig != exp_map_dig:
+                        row.status = 'failed'
+                        row.lease_token = None
+                        row.lease_owner = None
+                        row.lease_until = None
+                        row.finished_at = commit_now
+                        row.updated_at = commit_now
+                        row.error_code = 'mapping_changed'
+                        row.error_message = '拉价或执行期间标的映射已变更，已放弃本片写入（含价格缓存与旧日结），请重新试算。'
+                        return 'mapping_changed', None
 
             # All fencing & version checks passed: persist checkpoint outputs atomically.
             for target_day, snap in outcome.fx_writes:
@@ -1688,51 +1740,40 @@ def execute_analytics_backfill_chunk(
 
     chunk_end = min(end_all, cur_date + timedelta(days=chunk_days - 1))
 
-    # 1. Short read-only lookup of owner assets for this chunk
-    specs, _evs, _acts, _ms = run_readonly_analytics_session(
-        claimed.owner_id,
-        lambda s: bf._discover_owner_currency_assets(s, claimed.owner_id, cur, chunk_end),
-    )
+    # 1. Short read-only lookup of owner assets (filtered to active/opening in [start_all, end_all])
+    #    & mapping digest check (covers job reclaim too!)
+    def _load_specs_and_check_mapping(s):
+        sp_all, evs, acts, ms_rows, _rmaps, lk = bf._discover_owner_currency_assets_detailed(
+            s, claimed.owner_id, cur, end_all
+        )
+        sp_active = bf.filter_specs_for_range(sp_all, evs, acts, ms_rows, lk, cur, start_all, end_all)
+        return sp_active, bf.compute_scope_mapping_digest_for_range(s, claimed.owner_id, cur, end_all, date_from=start_all)
 
-    # 2. Fetch missing daily price evidence strictly outside DB transactions
+    specs, live_map_digest = run_readonly_analytics_session(
+        claimed.owner_id,
+        _load_specs_and_check_mapping,
+    )
+    expected_map_digest = str(scope.get('expected_mapping_digest') or '').strip()
+    if expected_map_digest and live_map_digest != expected_map_digest:
+        return ChunkOutcome(
+            next_cursor=cursor,
+            result_summary=summary,
+            done=False,
+            stop_source=True,
+            error_code='mapping_changed',
+            error_message='标的映射已变更，原回填任务已失效，请重新试算并确认后再提交。',
+        )
+
+    # 2. Fetch missing daily price evidence per symbol strictly outside DB transactions
     fetched_bars: list[Any] = []
     fetch_warnings: list[str] = []
+    chunk_symbol_reports: list[dict[str, Any]] = []
     if fetch_prices and specs:
         owner_tok = request_owner.set(claimed.owner_id)
         try:
-            fetched_bars, fetch_warnings = bf.ensure_price_evidence_for_assets(
+            fetched_bars, fetch_warnings, chunk_symbol_reports = bf.ensure_price_evidence_with_reports(
                 specs, cur_date, chunk_end, fetch_bars_fn=fetch_bars_fn
             )
-        except OutboundHttpError as exc:
-            if exc.kind == 'rate_limited':
-                return ChunkOutcome(
-                    next_cursor=cursor,
-                    result_summary=summary,
-                    done=False,
-                    retryable_error=True,
-                    retry_after_sec=exc.retry_after_sec if exc.retry_after_sec is not None else 30.0,
-                    error_code='rate_limited',
-                    error_message='上游日线接口触发限流（HTTP 429），已按 Retry-After 延迟重试。',
-                )
-            if exc.kind == 'format_changed':
-                return ChunkOutcome(
-                    next_cursor=cursor,
-                    result_summary=summary,
-                    done=False,
-                    stop_source=True,
-                    error_code='format_changed',
-                    error_message='上游日线响应格式变化，已暂停该来源并保留已有结果。',
-                )
-            if exc.kind in {'timeout', 'network_error', 'upstream_5xx'}:
-                return ChunkOutcome(
-                    next_cursor=cursor,
-                    result_summary=summary,
-                    done=False,
-                    retryable_error=True,
-                    error_code=exc.kind,
-                    error_message=_sanitize_error_message(exc.safe_message),
-                )
-            fetch_warnings.append(_sanitize_error_message(exc.safe_message) or '日线抓取受限')
         except Exception as exc:
             return ChunkOutcome(
                 next_cursor=cursor,
@@ -1765,6 +1806,49 @@ def execute_analytics_backfill_chunk(
         ),
     )
     docs_by_day = replay['docs_by_day']
+    # When fetch_prices=False (or to cross-check replay missing days), build/augment symbol_reports
+    # so missing_price & missing_mapping are ALWAYS preserved even without network fetching!
+    missing_akeys_in_chunk: set[str] = set()
+    for _d_iso, _doc in docs_by_day.items():
+        if not isinstance(_doc, dict):
+            continue
+        for _a in (_doc.get('assets') or []):
+            if isinstance(_a, dict) and _a.get('status') == 'missing' and _a.get('asset_key'):
+                missing_akeys_in_chunk.add(str(_a['asset_key']))
+
+    if not chunk_symbol_reports and specs:
+        for _akey, _sp in sorted(specs.items()):
+            _raw_disp = sorted(_sp.raw_symbols)[0] if _sp.raw_symbols else _sp.symbol
+            if _sp.mapping_status in {'ambiguous', 'missing'} or not _sp.market_symbol:
+                _st = 'missing_mapping'
+                _err = '存在未确认或冲突的行情代码映射，未自动改写。'
+            elif _akey in missing_akeys_in_chunk:
+                _st = 'missing_price'
+                _err = '本地缺少区间收盘价缓存（未联网拉取）。'
+            else:
+                _st = 'ok'
+                _err = ''
+            chunk_symbol_reports.append({
+                'symbol': _raw_disp,
+                'market': _sp.market,
+                'provider_symbol': _sp.market_symbol or None,
+                'mapping_status': _sp.mapping_status,
+                'status': _st,
+                'bars_fetched': 0,
+                'error': _err,
+            })
+    elif chunk_symbol_reports and missing_akeys_in_chunk:
+        # Downgrade 'ok' fetch report to 'missing_price' if replay still had missing valuation days in this chunk
+        missing_provider_keys = {
+            (specs[ak].market, specs[ak].market_symbol)
+            for ak in missing_akeys_in_chunk
+            if ak in specs and specs[ak].market_symbol
+        }
+        for sr in chunk_symbol_reports:
+            if sr.get('status') == 'ok' and (sr.get('market'), sr.get('provider_symbol')) in missing_provider_keys:
+                sr['status'] = 'missing_price'
+                sr['error'] = sr.get('error') or '部分交易日仍缺少收盘价证据。'
+
     chunk_span = (chunk_end - cur_date).days + 1
     unrecoverable_days = max(0, chunk_span - len(docs_by_day))
 
@@ -1786,13 +1870,43 @@ def execute_analytics_backfill_chunk(
     for item in replay.get('unrecoverable_openings') or []:
         if item not in prev_unrec and len(prev_unrec) < 20:
             prev_unrec.append(item)
+    # Merge symbol_reports across chunks strictly by severity rank so earlier `missing_price` /
+    # `upstream_failed` / `missing_mapping` is NEVER overwritten by a later chunk's `ok`!
+    _sr_sev = {
+        'ok': 0,
+        'missing_price': 1,
+        'missing_mapping': 2,
+        'upstream_failed': 3,
+    }
+    prev_sym_reports: dict[str, dict[str, Any]] = {
+        f"{r.get('market')}:{r.get('symbol')}:{r.get('provider_symbol') or ''}": dict(r)
+        for r in (summary.get('symbol_reports') or [])
+        if isinstance(r, dict)
+    }
+    for sr in chunk_symbol_reports:
+        k = f"{sr.get('market')}:{sr.get('symbol')}:{sr.get('provider_symbol') or ''}"
+        prev = prev_sym_reports.get(k)
+        if prev is None:
+            prev_sym_reports[k] = dict(sr)
+        else:
+            prev['bars_fetched'] = int(prev.get('bars_fetched') or 0) + int(sr.get('bars_fetched') or 0)
+            old_rank = _sr_sev.get(str(prev.get('status') or 'ok'), 0)
+            new_rank = _sr_sev.get(str(sr.get('status') or 'ok'), 0)
+            if new_rank > old_rank:
+                prev['status'] = sr['status']
+                prev['error'] = sr.get('error') or prev.get('error') or ''
+            elif new_rank == old_rank and sr.get('error') and not prev.get('error'):
+                prev['error'] = sr['error']
+
     next_summary = {
         **summary,
         'currency': cur,
+        'mapping_digest': live_map_digest,
         'first_verifiable_date': replay.get('first_verifiable_date'),
         'last_completed_date': chunk_end.isoformat(),
         'unrecoverable_days': int(summary.get('unrecoverable_days') or 0) + unrecoverable_days,
         'unrecoverable_openings': prev_unrec,
+        'symbol_reports': list(prev_sym_reports.values()),
         'warnings': prev_warnings,
     }
     return ChunkOutcome(
