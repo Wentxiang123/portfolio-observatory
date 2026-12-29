@@ -1,4 +1,7 @@
-﻿param([switch]$NoDialog)
+﻿param(
+    [switch]$NoDialog,
+    [switch]$FunctionsOnly
+)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -49,6 +52,228 @@ function Test-LocalPort([int]$Port) {
         $client.Close()
     } catch {}
     return $false
+}
+
+function Get-ExpectedWebTitle([string]$ProjectRoot) {
+    $indexPath = Join-Path $ProjectRoot 'apps\web\index.html'
+    if (Test-Path -LiteralPath $indexPath) {
+        try {
+            $html = [System.IO.File]::ReadAllText($indexPath, [System.Text.Encoding]::UTF8)
+            if ($html -match '<title>\s*([^<]+?)\s*</title>') {
+                return $Matches[1].Trim()
+            }
+        } catch {}
+    }
+    return ([string]::new([char[]]@(0x6301, 0x4ED3, 0x89C2, 0x6D4B, 0x7AD9)))
+}
+
+function Invoke-LocalHttpGet([string]$Url, [int]$TimeoutMs = 5000) {
+    $resp = $null
+    $reader = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.AllowAutoRedirect = $false
+        $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.KeepAlive = $false
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $statusCode = [int]$resp.StatusCode
+        $stream = $resp.GetResponseStream()
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        $body = $reader.ReadToEnd()
+        if ($statusCode -ne 200) {
+            return [PSCustomObject]@{
+                Ok         = $false
+                StatusCode = $statusCode
+                Content    = $body
+                Error      = "Unexpected HTTP status $statusCode (redirects/non-200 rejected)."
+            }
+        }
+        return [PSCustomObject]@{
+            Ok         = $true
+            StatusCode = $statusCode
+            Content    = $body
+            Error      = ''
+        }
+    } catch [System.Net.WebException] {
+        $code = 0
+        if ($_.Exception.Response -ne $null) {
+            try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+            try { $_.Exception.Response.Close() } catch {}
+        }
+        return [PSCustomObject]@{
+            Ok         = $false
+            StatusCode = $code
+            Content    = ''
+            Error      = $_.Exception.Message
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Ok         = $false
+            StatusCode = 0
+            Content    = ''
+            Error      = $_.Exception.Message
+        }
+    } finally {
+        if ($reader -ne $null) { try { $reader.Dispose() } catch {} }
+        if ($resp -ne $null) { try { $resp.Close() } catch {} }
+    }
+}
+
+function Test-ApiHealth([int]$Port, [string]$ExpectedVersion, [int]$TimeoutMs = 5000) {
+    $res = Invoke-LocalHttpGet -Url "http://127.0.0.1:$Port/api/health" -TimeoutMs $TimeoutMs
+    if (!$res.Ok) {
+        $wrong = ($res.StatusCode -in @(301, 302, 303, 307, 308, 400, 401, 403, 404, 405))
+        return [PSCustomObject]@{
+            Ok           = $false
+            WrongService = $wrong
+            Error        = if ($res.StatusCode -gt 0) { "HTTP $($res.StatusCode): $($res.Error)" } else { $res.Error }
+        }
+    }
+    try {
+        $health = $res.Content | ConvertFrom-Json
+        if (
+            $health.status -eq 'ok' -and
+            $health.mode -eq 'local-single-user' -and
+            $health.version -eq $ExpectedVersion
+        ) {
+            return [PSCustomObject]@{ Ok = $true; WrongService = $false; Error = '' }
+        }
+        return [PSCustomObject]@{
+            Ok           = $false
+            WrongService = $true
+            Error        = "Unexpected API on port $Port (status=$($health.status), mode=$($health.mode), version=$($health.version))."
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Ok           = $false
+            WrongService = $true
+            Error        = "Unexpected non-JSON response on port ${Port}: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Test-WebHealth([int]$Port, [string]$ExpectedTitle = '', [int]$TimeoutMs = 5000) {
+    $res = Invoke-LocalHttpGet -Url "http://127.0.0.1:$Port/" -TimeoutMs $TimeoutMs
+    if (!$res.Ok) {
+        $wrong = ($res.StatusCode -in @(301, 302, 303, 307, 308, 400, 401, 403, 404, 405))
+        return [PSCustomObject]@{
+            Ok           = $false
+            WrongService = $wrong
+            Error        = if ($res.StatusCode -gt 0) { "HTTP $($res.StatusCode): $($res.Error)" } else { $res.Error }
+        }
+    }
+    $hasMainEntry = ($res.Content -match 'src="/src/main\.tsx(\?[^"]*)?"')
+    $titleNeedle = if ([string]::IsNullOrWhiteSpace($ExpectedTitle)) {
+        [string]::new([char[]]@(0x6301, 0x4ED3, 0x89C2, 0x6D4B, 0x7AD9))
+    } else {
+        $ExpectedTitle.Trim()
+    }
+    $hasTitle = ($res.Content.IndexOf($titleNeedle, [System.StringComparison]::Ordinal) -ge 0)
+    if ($hasMainEntry -and $hasTitle) {
+        return [PSCustomObject]@{ Ok = $true; WrongService = $false; Error = '' }
+    }
+    return [PSCustomObject]@{
+        Ok           = $false
+        WrongService = $true
+        Error        = "Unexpected web app on port $Port (missing project entry or title)."
+    }
+}
+
+function Wait-PlatformReady {
+    param(
+        [int]$ApiPort = 8000,
+        [int]$WebPort = 5173,
+        [string]$ExpectedVersion,
+        [string]$ExpectedWebTitle = '',
+        [int]$TimeoutSec = 45,
+        [int]$PollIntervalMs = 500,
+        [int]$HttpTimeoutMs = 5000,
+        [bool]$ApiPreExisting = $false,
+        [bool]$WebPreExisting = $false,
+        $ApiProcess = $null,
+        $WebProcess = $null
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $apiReady = $false
+    $webReady = $false
+    $apiWrongHits = 0
+    $webWrongHits = 0
+    $lastApiErr = "Port $ApiPort not listening yet."
+    $lastWebErr = "Port $WebPort not listening yet."
+
+    while ((Get-Date) -lt $deadline) {
+        if ($ApiProcess -ne $null -and $ApiProcess.HasExited) {
+            throw "Backend API process exited prematurely (exit_code=$($ApiProcess.ExitCode))."
+        }
+        if ($WebProcess -ne $null -and $WebProcess.HasExited) {
+            throw "Frontend Web process exited prematurely (exit_code=$($WebProcess.ExitCode))."
+        }
+
+        if (!$apiReady) {
+            if (Test-LocalPort $ApiPort) {
+                $chk = Test-ApiHealth -Port $ApiPort -ExpectedVersion $ExpectedVersion -TimeoutMs $HttpTimeoutMs
+                if ($chk.Ok) {
+                    $apiReady = $true
+                    $lastApiErr = ''
+                } else {
+                    $lastApiErr = $chk.Error
+                    if ($chk.WrongService -and $ApiPreExisting) {
+                        $apiWrongHits += 1
+                        if ($apiWrongHits -ge 2) {
+                            throw "Wrong service already listening on API port ${ApiPort}: $lastApiErr"
+                        }
+                    } else {
+                        $apiWrongHits = 0
+                    }
+                }
+            }
+        }
+        if (!$webReady) {
+            if (Test-LocalPort $WebPort) {
+                $chk = Test-WebHealth -Port $WebPort -ExpectedTitle $ExpectedWebTitle -TimeoutMs $HttpTimeoutMs
+                if ($chk.Ok) {
+                    $webReady = $true
+                    $lastWebErr = ''
+                } else {
+                    $lastWebErr = $chk.Error
+                    if ($chk.WrongService -and $WebPreExisting) {
+                        $webWrongHits += 1
+                        if ($webWrongHits -ge 2) {
+                            throw "Wrong service already listening on Web port ${WebPort}: $lastWebErr"
+                        }
+                    } else {
+                        $webWrongHits = 0
+                    }
+                }
+            }
+        }
+
+        if ($apiReady -and $webReady) {
+            # Final simultaneous verification so a side that died while the other booted is NEVER treated as ready!
+            $finalApi = Test-ApiHealth -Port $ApiPort -ExpectedVersion $ExpectedVersion -TimeoutMs $HttpTimeoutMs
+            $finalWeb = Test-WebHealth -Port $WebPort -ExpectedTitle $ExpectedWebTitle -TimeoutMs $HttpTimeoutMs
+            if ($finalApi.Ok -and $finalWeb.Ok) {
+                return [PSCustomObject]@{ ApiReady = $true; WebReady = $true }
+            }
+            if (!$finalApi.Ok) {
+                $apiReady = $false
+                $lastApiErr = $finalApi.Error
+            }
+            if (!$finalWeb.Ok) {
+                $webReady = $false
+                $lastWebErr = $finalWeb.Error
+            }
+        }
+        Start-Sleep -Milliseconds $PollIntervalMs
+    }
+
+    $details = @()
+    if (!$apiReady) { $details += "API($ApiPort): $lastApiErr" }
+    if (!$webReady) { $details += "Web($WebPort): $lastWebErr" }
+    throw "Platform startup timed out (apiReady=$apiReady, webReady=$webReady). $($details -join '; ')"
 }
 
 function Invoke-ProcessCaptured([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDir, [hashtable]$ExtraEnv) {
@@ -188,6 +413,10 @@ function Invoke-InteractiveSchemaUpgrade([string]$DbVer, [string]$HeadVer, [stri
     return $true
 }
 
+if ($FunctionsOnly) {
+    return
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Local\PortfolioObservatoryLauncherMutex')
 $hasLock = $false
 try {
@@ -218,53 +447,53 @@ try {
     }
 
     # 2. Start Backend API (127.0.0.1:8000) if not already listening
-    if (!(Test-LocalPort 8000)) {
+    $apiPreExisting = Test-LocalPort 8000
+    $apiProc = $null
+    if (!$apiPreExisting) {
         $pyExe = Join-Path $root 'services\api\.venv\Scripts\python.exe'
         $apiDir = Join-Path $root 'services\api'
         $apiLogOut = Join-Path $logDir 'api-launcher.out.log'
         $apiLogErr = Join-Path $logDir 'api-launcher.err.log'
         $env:PYTHONPATH = $apiDir
-        Start-Process -FilePath $pyExe `
+        $apiProc = Start-Process -FilePath $pyExe `
             -ArgumentList '-m', 'uvicorn', 'app.main:app', '--app-dir', $apiDir, '--host', '127.0.0.1', '--port', '8000', '--no-access-log' `
             -WorkingDirectory $root `
             -WindowStyle Hidden `
+            -PassThru `
             -RedirectStandardOutput $apiLogOut `
-            -RedirectStandardError $apiLogErr | Out-Null
+            -RedirectStandardError $apiLogErr
     }
 
     # 3. Start Frontend Web (127.0.0.1:5173) if not already listening
-    if (!(Test-LocalPort 5173)) {
+    $webPreExisting = Test-LocalPort 5173
+    $webProc = $null
+    if (!$webPreExisting) {
         $webDir = Join-Path $root 'apps\web'
         $webLogOut = Join-Path $logDir 'web-launcher.out.log'
         $webLogErr = Join-Path $logDir 'web-launcher.err.log'
-        Start-Process -FilePath 'cmd.exe' `
+        $webProc = Start-Process -FilePath 'cmd.exe' `
             -ArgumentList '/c', 'npm.cmd run dev -- --host 127.0.0.1 --port 5173' `
             -WorkingDirectory $webDir `
             -WindowStyle Hidden `
+            -PassThru `
             -RedirectStandardOutput $webLogOut `
-            -RedirectStandardError $webLogErr | Out-Null
+            -RedirectStandardError $webLogErr
     }
 
-    # 4. Wait briefly for backend & frontend to become ready (up to 25s)
-    $deadline = (Get-Date).AddSeconds(25)
-    $apiReady = $false
-    $webReady = $false
-    while ((Get-Date) -lt $deadline) {
-        $apiReady = Test-LocalPort 8000
-        $webReady = Test-LocalPort 5173
-        if ($apiReady -and $webReady) {
-            break
-        }
-        Start-Sleep -Milliseconds 400
-    }
+    # 4. Wait for backend & frontend HTTP health checks with retries (up to 45s, bypassing system proxy)
+    $expectedVersion = (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
+    $expectedWebTitle = Get-ExpectedWebTitle -ProjectRoot $root
+    [void](Wait-PlatformReady `
+        -ApiPort 8000 `
+        -WebPort 5173 `
+        -ExpectedVersion $expectedVersion `
+        -ExpectedWebTitle $expectedWebTitle `
+        -TimeoutSec 45 `
+        -ApiPreExisting $apiPreExisting `
+        -WebPreExisting $webPreExisting `
+        -ApiProcess $apiProc `
+        -WebProcess $webProc)
 
-    if (!$apiReady -or !$webReady) { throw "Platform startup timed out (apiReady=$apiReady, webReady=$webReady)." }
-    $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/health' -TimeoutSec 5
-    if ($health.status -ne 'ok' -or $health.mode -ne 'local-single-user' -or $health.version -ne (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()) {
-        throw 'Unexpected API on port 8000.'
-    }
-    $web = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5173/' -TimeoutSec 5
-    if ($web.Content -notmatch 'src="/src/main\.tsx(\?[^"]*)?"') { throw 'Unexpected web app on port 5173.' }
     # 5. Open platform in default browser
     Start-Process 'http://127.0.0.1:5173'
 } catch {
